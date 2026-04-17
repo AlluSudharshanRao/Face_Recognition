@@ -1,0 +1,49 @@
+# Documentation
+
+This directory is the **canonical documentation** for the project (except the root [`README.md`](../README.md), which stays a short entry point).
+
+Reference PDFs and Word sources live under [`references/`](references/README.md).
+
+## Start here
+
+| Audience | Document |
+| -------- | -------- |
+| **New to the repo** | [**Design overview — onboarding**](design-overview.md) (full vision + Stage 0 detail + reading order) |
+
+## Information architecture (Diátaxis)
+
+We follow the [Diátaxis](https://diataxis.fr/) model so readers know *what kind* of document they are reading:
+
+| Type | Purpose | Documents |
+| ---- | ------- | --------- |
+| **Tutorial** | Learning-oriented, hands-on first success | [Getting started](getting-started.md) |
+| **Reference** | Information-oriented, exact facts (env, fields) | [Configuration](configuration.md), [Glossary](glossary.md) |
+| **Explanation** | Understanding-oriented, rationale and architecture | [Design overview](design-overview.md), [Architecture](architecture.md) |
+| **How-to** | Task-oriented procedures (operate, debug, extend) | [how-to/](how-to/README.md) — add guides here as workflows stabilize |
+
+## All pages
+
+| Document | Type | Description |
+| -------- | ---- | ----------- |
+| [Design overview](design-overview.md) | Explanation | HLD + LLD, onboarding, pointers to the rest |
+| [Getting started](getting-started.md) | Tutorial | Prerequisites, layout, Stage 0 config gate |
+| [Configuration](configuration.md) | Reference | Environment variables and Kafka message fields |
+| [Architecture](architecture.md) | Explanation | Component diagram, `fr_core` role, doc map |
+| [Implementation roadmap](implementation-roadmap.md) | Reference / plan | Stages 0–8 and verification gates |
+| [Glossary](glossary.md) | Reference | Domain and infrastructure terms |
+| [references/README.md](references/README.md) | Reference | Inventory of PDF/DOCX specifications |
+
+## Repository-level files (outside `docs/`)
+
+| File | Purpose |
+| ---- | ------- |
+| [`../CHANGELOG.md`](../CHANGELOG.md) | [Keep a Changelog](https://keepachangelog.com/) — user-facing changes |
+| [`../LICENSE`](../LICENSE) | SPDX: MIT (update copyright line if you fork) |
+| [`../SECURITY.md`](../SECURITY.md) | Vulnerability reporting |
+
+## Conventions
+
+- **Secrets:** never commit real credentials. Use [`.env.example`](../.env.example) for names and safe placeholders only.
+- **Wire formats:** authoritative definitions live in code (`src/fr_core/schemas.py`); [Configuration](configuration.md) mirrors them for readers.
+- **Versions:** document notable behavior or config changes in [`CHANGELOG.md`](../CHANGELOG.md) under `[Unreleased]` until a release is tagged.
+- **Doc types:** follow [Diátaxis](https://diataxis.fr/) — tutorials teach a path; reference pages are tables and facts; explanation pages are rationale and architecture; how-tos live under [`how-to/`](how-to/README.md).
