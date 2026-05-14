@@ -9,7 +9,22 @@ from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class AppSettings(BaseSettings):
+COMMON_SETTINGS_CONFIG = SettingsConfigDict(
+    env_file=(".env", ".env.local"),
+    env_file_encoding="utf-8",
+    extra="ignore",
+)
+
+
+class DatabaseSettings(BaseSettings):
+    """Minimal database configuration for tooling like migrations."""
+
+    model_config = COMMON_SETTINGS_CONFIG
+
+    database_url: str = Field(validation_alias="DATABASE_URL")
+
+
+class AppSettings(DatabaseSettings):
     """Application configuration loaded from the environment.
 
     Required URLs and credentials are validated eagerly so services fail fast
@@ -18,15 +33,10 @@ class AppSettings(BaseSettings):
     tests when you need a fresh load per invocation.
     """
 
-    model_config = SettingsConfigDict(
-        env_file=(".env", ".env.local"),
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
+    model_config = COMMON_SETTINGS_CONFIG
 
     app_env: Literal["local", "staging", "prod"] = Field(default="local", validation_alias="APP_ENV")
 
-    database_url: str = Field(validation_alias="DATABASE_URL")
     redis_url: str = Field(validation_alias="REDIS_URL")
     kafka_brokers: str = Field(validation_alias="KAFKA_BROKERS")
     kafka_topic_frames_incoming: str = Field(
