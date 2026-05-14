@@ -19,7 +19,7 @@ We follow the [Diátaxis](https://diataxis.fr/) model so readers know *what kind
 | **Tutorial** | Learning-oriented, hands-on first success | [Getting started](getting-started.md) |
 | **Reference** | Information-oriented, exact facts (env, fields) | [Configuration](configuration.md), [Glossary](glossary.md) |
 | **Explanation** | Understanding-oriented, rationale and architecture | [Design overview](design-overview.md), [Architecture](architecture.md) |
-| **How-to** | Task-oriented procedures (operate, debug, extend) | [how-to/](how-to/README.md) — add guides here as workflows stabilize |
+| **How-to** | Task-oriented procedures (operate, debug, extend) | [Run local stack (Stage 1)](how-to/run-local-stack.md), [how-to index](how-to/README.md) |
 
 ## All pages
 

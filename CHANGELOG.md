@@ -9,18 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `CHANGELOG.md`, `LICENSE` (MIT), `SECURITY.md`
-- `docs/glossary.md`, Diátaxis-style index in `docs/README.md`, `docs/how-to/README.md` (placeholder)
-- `.github/pull_request_template.md`
-- `pyproject.toml`: SPDX license metadata (`license = { text = "MIT" }`)
+- **Stage 1:** `infra/docker-compose.yml` (Postgres 16 + pgvector, Redis 7, MinIO, Redpanda), `infra/postgres/init/01-extensions.sql`, bucket and Kafka topic init services, `infra/README.md`, [docs/how-to/run-local-stack.md](docs/how-to/run-local-stack.md)
 
 ### Changed
 
-- Root `README.md`: links to changelog, security, glossary
+- `README.md`, `docs/getting-started.md`, `docs/implementation-roadmap.md`, `docs/README.md`, `docs/how-to/README.md` for Stage 1
 
 ### Removed
 
 - `CONTRIBUTING.md` and `docs/contributing.md` (personal org project; no external contributor guide)
+- `infra/.gitkeep` (replaced by real Compose layout)
 
 ## [0.1.0] - 2026-04-16
 

@@ -2,9 +2,12 @@
 
 This folder holds **task-oriented** documentation: short procedures that answer “How do I …?” for operators and developers.
 
-Add a new file when a workflow is stable and repeatable, for example:
+| Guide | Description |
+| ----- | ----------- |
+| [Run local stack](run-local-stack.md) | Start and verify Docker Compose (Stage 1) |
 
-- `run-local-stack.md` — after Stage 1 Docker Compose exists  
+Add more files when a workflow is stable and repeatable, for example:
+
 - `add-database-migration.md` — after Alembic is introduced  
 - `rotate-secrets.md` — when deployment practices are defined  
 

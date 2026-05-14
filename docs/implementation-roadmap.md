@@ -24,6 +24,7 @@ This roadmap matches the staged plan used for development: each stage ends with 
 ## Current status
 
 - **Stage 0** — implemented: shared package, `.env.example`, config gate.
+- **Stage 1** — implemented: `infra/docker-compose.yml` (Postgres+pgvector, Redis, MinIO, Redpanda), init SQL + bucket/topic bootstrap, [how-to: run local stack](how-to/run-local-stack.md).
 
 ## Verification commands
 

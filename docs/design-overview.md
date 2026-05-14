@@ -79,9 +79,9 @@ flowchart LR
 
 ---
 
-## 3. High-level design — implemented today (Stage 0)
+## 3. High-level design — implemented so far (Stages 0–1)
 
-**Stage 0 does not run the pipeline.** It establishes **contracts** and **tooling** so later services do not fork settings or message shapes.
+**Stages 0–1 do not run the application pipeline yet** (no ingestion API or ML worker). Stage 0 establishes **contracts** and **tooling**; Stage 1 runs **local dependencies** in Docker (Postgres, Redis, MinIO, Kafka-compatible broker) so development matches the intended topology.
 
 | Capability | Status |
 | ---------- | ------ |
@@ -89,7 +89,7 @@ flowchart LR
 | Typed, validated **application settings** (`AppSettings`) | Done |
 | Typed **Kafka message** model for post-ingestion jobs (`FrameIncomingMessage`) | Done |
 | CLI **config gate** (`python -m fr_core.config_check`) | Done |
-| Docker Compose / live Postgres, Redis, MinIO, Kafka | Not yet (Stage 1) |
+| Docker Compose / live Postgres, Redis, MinIO, Kafka | Done ([`infra/docker-compose.yml`](../infra/docker-compose.yml), [run local stack](how-to/run-local-stack.md)) |
 | HTTP ingestion API, ML worker, notifications | Not yet (Stages 3–7) |
 
 ---
@@ -145,7 +145,7 @@ All paths below are relative to the **repository root**.
 
 ## 5. Low-level design — upcoming components (planned)
 
-These artifacts are **not** in the tree yet; names may change when implemented.
+These artifacts are **not** in the tree yet (beyond Stage 1); names may change when implemented.
 
 | Stage | Typical deliverables |
 | ----- | --------------------- |
@@ -164,4 +164,4 @@ These artifacts are **not** in the tree yet; names may change when implemented.
 
 ## 6. One-paragraph summary for newcomers
 
-The **full project** is a multi-service face-recognition pipeline backed by object storage, a Kafka-compatible queue, PostgreSQL (with pgvector), Redis, and notifications—specified in depth under **`docs/references/`**. **Today**, the repo implements **Stage 0** only: the **`fr_core`** package centralizes **environment configuration** (`AppSettings`), the **post-ingestion Kafka message** shape (`FrameIncomingMessage`), and a **`config_check`** CLI that verifies configuration is complete and safe to print **before** any services or infrastructure are added.
+The **full project** is a multi-service face-recognition pipeline backed by object storage, a Kafka-compatible queue, PostgreSQL (with pgvector), Redis, and notifications—specified in depth under **`docs/references/`**. **So far**, the repo implements **Stage 0** (`fr_core`: `AppSettings`, `FrameIncomingMessage`, `config_check` CLI) and **Stage 1** ([`infra/docker-compose.yml`](../infra/docker-compose.yml): local Postgres+pgvector, Redis, MinIO, Redpanda with buckets and the `frames.incoming` topic). **Application services** (ingestion API, ML worker, notifier) are not implemented yet.

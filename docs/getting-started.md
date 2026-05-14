@@ -43,7 +43,17 @@ The codebase validates required environment variables before services rely on th
 
 3. **Fail-fast test:** temporarily remove `.env` or delete a required variable. Re-run `config_check`; it must exit with code `1` and report validation errors.
 
+## Stage 1 — local infrastructure (Docker)
+
+1. Start Postgres, Redis, MinIO, and Redpanda:
+
+   ```powershell
+   docker compose -f infra/docker-compose.yml up -d
+   ```
+
+2. Follow **[How to run the local stack](how-to/run-local-stack.md)** for verification (pgvector, Redis, MinIO buckets, Kafka topic, `config_check`).
+
 ## Next steps
 
 - Read [Configuration reference](configuration.md) to understand each variable.
-- Follow [Implementation roadmap](implementation-roadmap.md) for Stage 1 (Docker Compose) onward.
+- Follow [Implementation roadmap](implementation-roadmap.md) for Stage 2 (database migrations) onward.

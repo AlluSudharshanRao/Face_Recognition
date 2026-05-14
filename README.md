@@ -28,13 +28,23 @@ copy .env.example .env
 
 Expect `config_check: OK` and a JSON summary without secrets.
 
+## Local stack (Stage 1)
+
+With Docker running:
+
+```powershell
+docker compose -f infra/docker-compose.yml up -d
+```
+
+Details and verification: [docs/how-to/run-local-stack.md](docs/how-to/run-local-stack.md).
+
 ## Repository structure
 
 | Path | Purpose |
 | ---- | ------- |
 | `src/fr_core/` | Shared `AppSettings`, `FrameIncomingMessage`, `config_check` CLI |
 | `docs/` | Human-readable documentation and moved reference assets |
-| `infra/` | Local infrastructure definitions (Stage 1: Docker Compose) |
+| `infra/` | [`docker-compose.yml`](infra/docker-compose.yml) — local Postgres+pgvector, Redis, MinIO, Redpanda ([how-to](docs/how-to/run-local-stack.md)) |
 
 ## License
 
