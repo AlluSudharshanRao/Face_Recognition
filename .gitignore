@@ -39,3 +39,7 @@ Desktop.ini
 
 # IDE state (local/editor metadata — not part of the application)
 .cursor/
+
+# Postman workspace (local API client metadata — not part of the application)
+.postman/
+postman/
