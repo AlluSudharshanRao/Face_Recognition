@@ -1,5 +1,7 @@
 # How to run the local stack (Stage 1)
 
+> Stage reference: [stage-1-local-stack.md](../stages/stage-1-local-stack.md)
+
 This procedure starts **PostgreSQL (with pgvector)**, **Redis**, **MinIO**, and **Redpanda** using Compose. It matches [`.env.example`](../../.env.example) defaults for local development.
 
 ## Prerequisites
@@ -24,6 +26,14 @@ docker compose -f infra/docker-compose.yml ps
 One-off init containers (`minio-init`, `redpanda-init`) should show `Exited (0)` after success.
 
 ## Verify PostgreSQL + pgvector
+
+Quick gate (recommended):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File infra/verify-stage1.ps1
+```
+
+Manual checks (if you want to troubleshoot individual components):
 
 ```powershell
 docker compose -f infra/docker-compose.yml exec postgres psql -U app -d app -c "SELECT extname, extversion FROM pg_extension WHERE extname = 'vector';"

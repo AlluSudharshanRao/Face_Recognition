@@ -1,5 +1,7 @@
 # How to add or apply database migrations (Stage 2)
 
+> Stage reference: [stage-2-database.md](../stages/stage-2-database.md)
+
 Stage 2 introduces Alembic for versioned PostgreSQL schema changes. The migration environment reads `DATABASE_URL` from `.env` / `.env.local`, so local development can use the same connection string as application services.
 
 ## Prerequisites

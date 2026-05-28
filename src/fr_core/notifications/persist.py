@@ -1,0 +1,66 @@
+"""Persist notifications rows (one per committed event)."""
+
+from __future__ import annotations
+
+import uuid
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from fr_core.db.models import Event, Notification, NotificationStatus
+from fr_core.notifications.dispatcher import NotificationDispatcher
+from fr_core.settings import AppSettings
+
+
+def notification_exists_for_event(session: Session, *, event_id: uuid.UUID) -> bool:
+    q = select(Notification.id).where(Notification.event_id == event_id).limit(1)
+    return session.execute(q).first() is not None
+
+
+def _build_payload(event: Event) -> dict[str, Any]:
+    return {
+        "event_id": str(event.id),
+        "request_id": event.request_id,
+        "device_id": event.device_id,
+        "camera_name": event.camera_name,
+        "recognition_status": event.recognition_status.value,
+        "matched_identity_id": str(event.matched_identity_id) if event.matched_identity_id else None,
+        "confidence": float(event.confidence) if event.confidence is not None else None,
+        "observed_at": event.observed_at.isoformat(),
+        "raw_s3_key": event.raw_s3_key,
+        "location": event.location,
+    }
+
+
+def persist_and_dispatch_notification(
+    session: Session,
+    *,
+    event_id: uuid.UUID,
+    settings: AppSettings,
+    dispatcher: NotificationDispatcher,
+) -> uuid.UUID | None:
+    """Create one notification per event, dispatch via stub, mark sent. Idempotent on event_id."""
+    if notification_exists_for_event(session, event_id=event_id):
+        return None
+
+    event = session.get(Event, event_id)
+    if event is None:
+        raise ValueError(f"event not found: {event_id}")
+
+    payload = _build_payload(event)
+    result = dispatcher.dispatch(destination=settings.notification_destination, payload=payload)
+
+    row = Notification(
+        event_id=event_id,
+        channel=result.channel,
+        destination=settings.notification_destination,
+        status=NotificationStatus.SENT,
+        provider_message_id=result.provider_message_id,
+        payload_json=payload,
+        sent_at=datetime.now(tz=UTC),
+    )
+    session.add(row)
+    session.flush()
+    return row.id

@@ -1,67 +1,86 @@
 # Face recognition pipeline
 
-Local-first implementation of a face-recognition notification pipeline (ingestion -> queue -> ML -> storage/state -> notifications), aligned with the architecture specs in `docs/references/`.
+Local-first implementation of a face-recognition notification pipeline (ingestion → queue → ML → storage/state → notifications), aligned with the architecture specs in `docs/references/`.
 
 ## Documentation
 
-Canonical docs live under [`docs/`](docs/README.md) (Diataxis-style index: tutorials, reference, explanation).
+Canonical docs: [`docs/README.md`](docs/README.md).
 
-New to the project? Read [Design overview - onboarding](docs/design-overview.md) first.
+| Audience | Start here |
+| -------- | ---------- |
+| New to the repo | [Design overview](docs/design-overview.md) |
+| Per-stage deep dive (diagrams, API examples) | [Stage reference](docs/stages/README.md) (Stages 0–8) |
+| HTTP / Kafka / Redis contracts | [Technical reference](docs/reference/README.md) |
+| End-to-end sequence | [Full pipeline](docs/reference/full-pipeline-sequence.md) |
+| Hands-on tutorial | [Getting started](docs/getting-started.md) |
+| Env vars and wire formats | [Configuration](docs/configuration.md) |
+| Operations | [How-to index](docs/how-to/README.md) |
 
-- [Getting started](docs/getting-started.md) - Python environment, Stage 0 config gate, and Stage 2 migrations
-- [Configuration](docs/configuration.md) - environment variables, Kafka message fields, and migration commands
-- [Glossary](docs/glossary.md) - domain terms
-- [Architecture](docs/architecture.md) - system context and links to full specs
-- [Implementation roadmap](docs/implementation-roadmap.md) - staged delivery and gates
-- [Changelog](CHANGELOG.md) - notable changes
-- [Reference PDFs / DOCX](docs/references/README.md) - original design documents
+Also: [Glossary](docs/glossary.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/implementation-roadmap.md) · [Problems & solutions](docs/problems-and-solutions.md) · [Changelog](CHANGELOG.md)
 
-## Quick start (Stage 0)
+## Quick start (full local path)
 
 ```powershell
 cd "C:\Users\sudha\OneDrive\Desktop\Face recognition"
 python -m venv .venv
-.\.venv\Scripts\pip install -e .
+.\.venv\Scripts\pip install -e ".[test]"
 copy .env.example .env
+
+# Stage 0
 .\.venv\Scripts\python -m fr_core.config_check
-```
 
-Expect `config_check: OK` and a JSON summary without secrets.
-
-## Local stack (Stage 1)
-
-With Docker running:
-
-```powershell
+# Stage 1
 docker compose -f infra/docker-compose.yml up -d
-```
 
-Details and verification: [docs/how-to/run-local-stack.md](docs/how-to/run-local-stack.md).
-
-## Database migrations (Stage 2)
-
-With the local stack running:
-
-```powershell
+# Stage 2
 .\.venv\Scripts\python -m alembic upgrade head
+
+# Stage 3 — terminal A
+.\.venv\Scripts\python -m fr_ingest
+
+# Stage 5 — enroll (optional, for match tests)
+.\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\sample.jpg
+
+# Stages 4–7 — terminal B (after POSTing a frame to :8000)
+.\.venv\Scripts\python -m fr_worker
+
+# Stage 8 — full E2E + failure drills (stack must be up)
+.\.venv\Scripts\python -m fr_e2e all
 ```
 
-This creates the initial tables for identities, events, notifications, audit logs, and feedback. Workflow details: [docs/how-to/add-database-migration.md](docs/how-to/add-database-migration.md).
+See [Getting started](docs/getting-started.md) for curl examples and verification steps.
 
 ## Repository structure
 
 | Path | Purpose |
 | ---- | ------- |
-| `src/fr_core/` | Shared `AppSettings`, `FrameIncomingMessage`, `config_check` CLI |
-| `src/fr_core/db/` | Shared SQLAlchemy metadata and Stage 2 ORM models |
-| `alembic/` | Versioned database migrations |
-| `docs/` | Human-readable documentation and moved reference assets |
-| `infra/` | [`docker-compose.yml`](infra/docker-compose.yml) - local Postgres+pgvector, Redis, MinIO, Redpanda ([how-to](docs/how-to/run-local-stack.md)) |
+| `src/fr_core/` | Settings, schemas, DB models, embeddings, voting, notifications, `config_check`, `enroll` |
+| `src/fr_ingest/` | FastAPI ingestion — `POST /ingest/frame` |
+| `src/fr_worker/` | Kafka worker — fetch, match, vote, notify |
+| `alembic/` | Database migrations |
+| `infra/` | [docker-compose.yml](infra/docker-compose.yml) — Postgres+pgvector, Redis, MinIO, Redpanda |
+| `src/fr_e2e/` | Stage 8 E2E CLI (`python -m fr_e2e`) |
+| `tests/` | `pytest -m unit` / `-m integration` |
+| `docs/` | Documentation and reference PDFs/DOCX |
+
+## Implemented stages
+
+| Stage | Status |
+| ----- | ------ |
+| 0 – Config & contracts | Done |
+| 1 – Local stack | Done |
+| 2 – Database | Done |
+| 3 – Ingestion API | Done |
+| 4 – Worker fetch | Done |
+| 5 – Embeddings / pgvector | Done |
+| 6 – Temporal voting / events | Done |
+| 7 – Notifications (log stub) | Done |
+| 8 – E2E & failure drills | Done |
 
 ## License
 
-This project is licensed under the MIT License - see [LICENSE](LICENSE). Update the copyright line if you fork or publish under a different entity.
+MIT — see [LICENSE](LICENSE).
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for how to report vulnerabilities responsibly.
+See [SECURITY.md](SECURITY.md) for responsible disclosure.

@@ -37,5 +37,5 @@ htmlcov/
 Thumbs.db
 Desktop.ini
 
-# Cursor (local IDE state — not part of the application)
+# IDE state (local/editor metadata — not part of the application)
 .cursor/

@@ -1,81 +1,116 @@
 # Getting started
 
-See [Design overview](design-overview.md) for how this repository fits into the full system and what the implemented stages include.
+See [Design overview](design-overview.md) for the full system picture, [Stage reference](stages/README.md) for in-depth per-stage docs (diagrams and examples), and [Full pipeline sequence](reference/full-pipeline-sequence.md) for the end-to-end flow.
 
 ## Prerequisites
 
 - Python 3.11+
 - Git (recommended)
-- Docker Desktop (required starting at Stage 1 for local Postgres, Redis, MinIO, and Redpanda/Kafka)
+- Docker Desktop (Stages 1+)
+- PowerShell or bash for commands below
 
 ## Repository layout
 
 ```text
 .
-|-- docs/                 # Documentation
-|-- infra/                # Docker Compose and local infra (Stage 1+)
+|-- src/fr_core/          # Settings, schemas, DB models, embeddings, voting, notifications
+|-- src/fr_ingest/        # FastAPI ingestion (Stage 3)
+|-- src/fr_worker/        # Kafka worker (Stages 4-7)
 |-- alembic/              # Database migrations (Stage 2+)
-|-- src/fr_core/          # Shared settings, schemas, and small CLI gates
-|-- .env.example          # Template for local secrets (copy to .env)
-|-- pyproject.toml        # Python package metadata and dependencies
-`-- README.md             # Project overview and quick links
+|-- infra/                # Docker Compose (Stage 1)
+|-- tests/                # unit + integration (pytest markers)
+|-- docs/                 # Documentation (you are here)
+`-- .env.example          # Copy to .env
 ```
 
-## Stage 0 - configuration gate
+## 1. Python environment (Stage 0)
 
-The codebase validates required environment variables before services rely on them.
+```powershell
+cd "C:\Users\sudha\OneDrive\Desktop\Face recognition"
+python -m venv .venv
+.\.venv\Scripts\pip install -e ".[test]"
+copy .env.example .env
+.\.venv\Scripts\python -m fr_core.config_check
+```
 
-1. Create and activate a virtual environment, then install the package in editable mode:
+Expect `config_check: OK` and redacted JSON (no secrets).
 
-   ```powershell
-   cd "C:\Users\sudha\OneDrive\Desktop\Face recognition"
-   python -m venv .venv
-   .\.venv\Scripts\pip install -e .
-   ```
+Detail: [Stage 0](stages/stage-0-config.md).
 
-2. Copy the environment template and run the check:
+## 2. Local stack (Stage 1)
 
-   ```powershell
-   copy .env.example .env
-   .\.venv\Scripts\python -m fr_core.config_check
-   ```
+```powershell
+docker compose -f infra/docker-compose.yml up -d
+powershell -ExecutionPolicy Bypass -File infra/verify-stage1.ps1
+```
 
-   You should see `config_check: OK` and a JSON summary without passwords or keys.
+Detail: [Run local stack](how-to/run-local-stack.md).
 
-3. Fail-fast test: temporarily remove `.env` or delete a required variable. Re-run `config_check`; it must exit with code `1` and report validation errors.
+## 3. Database migrations (Stage 2)
 
-## Stage 1 - local infrastructure (Docker)
+```powershell
+.\.venv\Scripts\python -m alembic upgrade head
+.\.venv\Scripts\python -m alembic current
+```
 
-1. Start Postgres, Redis, MinIO, and Redpanda:
+Detail: [Add database migration](how-to/add-database-migration.md).
 
-   ```powershell
-   docker compose -f infra/docker-compose.yml up -d
-   ```
+## 4. Ingestion API (Stage 3)
 
-2. Follow [How to run the local stack](how-to/run-local-stack.md) for verification (pgvector, Redis, MinIO buckets, Kafka topic, `config_check`).
+Terminal A:
 
-## Stage 2 - database migrations
+```powershell
+.\.venv\Scripts\python -m fr_ingest
+```
 
-1. Reinstall the package so the new dependencies are available:
+Terminal B — POST a valid JPEG (SOI `FF D8`, EOI `FF D9`):
 
-   ```powershell
-   .\.venv\Scripts\pip install -e .
-   ```
+```powershell
+curl -X POST http://localhost:8000/ingest/frame `
+  -F "device_id=dev1" -F "camera_name=front" -F "timestamp_ms=1710000000000" `
+  -F "frame=@your.jpg;type=image/jpeg"
+```
 
-2. Apply the initial schema to local Postgres:
+Expect **202** with `request_id` and `s3_key`.
 
-   ```powershell
-   .\.venv\Scripts\python -m alembic upgrade head
-   ```
+Detail: [Run ingestion API](how-to/run-ingestion-api.md).
 
-3. Confirm the migration version and created tables:
+## 5. Enroll a known identity (Stage 5)
 
-   ```powershell
-   .\.venv\Scripts\python -m alembic current
-   docker compose -f infra/docker-compose.yml exec postgres psql -U app -d app -c "\dt"
-   ```
+```powershell
+.\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\your.jpg
+```
+
+Detail: [Enroll and match](how-to/enroll-and-match.md).
+
+## 6. Worker — full pipeline (Stages 4–7)
+
+```powershell
+.\.venv\Scripts\python -m fr_worker
+```
+
+For a bounded run (CI-style):
+
+```powershell
+$env:WORKER_MAX_MESSAGES = "1"
+.\.venv\Scripts\python -m fr_worker
+```
+
+The worker runs fetch → match → voting → notification in one pass. Check `audit_log`, `events`, and `notifications` in Postgres.
+
+Detail: [Run worker](how-to/run-worker.md), [Temporal voting](how-to/temporal-voting.md), [Notifications](how-to/notifications.md).
+
+## 7. Run tests
+
+```powershell
+.\.venv\Scripts\python -m pytest -m unit
+.\.venv\Scripts\python -m pytest -m integration
+```
+
+Integration tests require Docker stack + `.env` (see CI in `.github/workflows/ci.yml`).
 
 ## Next steps
 
-- Read [Configuration reference](configuration.md) to understand each variable.
-- Follow [Implementation roadmap](implementation-roadmap.md) for Stage 3 (ingestion API) onward.
+- [Configuration reference](configuration.md) — all environment variables.
+- [Implementation roadmap](implementation-roadmap.md) — Stage 8 and gates.
+- [How-to index](how-to/README.md) — operational procedures.

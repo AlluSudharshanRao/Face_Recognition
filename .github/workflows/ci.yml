@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .[test]
+      - name: Unit tests
+        run: |
+          python -m pytest -m unit
+
+  integration-localstack:
+    runs-on: windows-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .[test]
+      - name: Start local stack
+        run: |
+          docker compose -f infra/docker-compose.yml up -d
+      - name: Verify Stage 1 gate
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File infra/verify-stage1.ps1
+      - name: Alembic migrations
+        shell: pwsh
+        run: |
+          copy .env.example .env
+          python -m alembic upgrade head
+      - name: Integration tests
+        shell: pwsh
+        run: |
+          copy .env.example .env
+          python -m pytest -m integration
+

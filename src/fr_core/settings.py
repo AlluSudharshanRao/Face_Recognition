@@ -5,8 +5,10 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from fr_core.db.models import NotificationChannel
 
 
 COMMON_SETTINGS_CONFIG = SettingsConfigDict(
@@ -60,6 +62,51 @@ class AppSettings(DatabaseSettings):
 
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
 
+    ingest_max_upload_bytes: int = Field(
+        default=5_242_880,
+        validation_alias="INGEST_MAX_UPLOAD_BYTES",
+        description="Maximum JPEG upload size in bytes (default 5 MiB).",
+    )
+    ingest_idempotency_ttl_seconds: int = Field(
+        default=86_400,
+        validation_alias="INGEST_IDEMPOTENCY_TTL_SECONDS",
+        description="How long duplicate Idempotency-Key responses are cached in Redis.",
+    )
+    jwt_audience: str | None = Field(default=None, validation_alias="JWT_AUDIENCE")
+    jwt_issuer: str | None = Field(default=None, validation_alias="JWT_ISSUER")
+
+    embedding_dim: int = Field(default=128, validation_alias="EMBEDDING_DIM")
+    embedding_model_name: str = Field(
+        default="deterministic-v1",
+        validation_alias="EMBEDDING_MODEL_NAME",
+    )
+    match_min_similarity: float = Field(
+        default=0.92,
+        validation_alias="MATCH_MIN_SIMILARITY",
+        description="Minimum cosine similarity (0–1) to accept a known identity match.",
+    )
+
+    vote_window_size: int = Field(default=5, validation_alias="VOTE_WINDOW_SIZE")
+    vote_window_seconds: int = Field(default=30, validation_alias="VOTE_WINDOW_SECONDS")
+    vote_min_matches: int = Field(default=3, validation_alias="VOTE_MIN_MATCHES")
+    event_cooldown_seconds: int = Field(default=60, validation_alias="EVENT_COOLDOWN_SECONDS")
+
+    notification_channel: NotificationChannel = Field(
+        default=NotificationChannel.LOG,
+        validation_alias="NOTIFICATION_CHANNEL",
+    )
+    notification_destination: str = Field(
+        default="local://log",
+        validation_alias="NOTIFICATION_DESTINATION",
+    )
+
+    @field_validator("notification_channel", mode="before")
+    @classmethod
+    def _coerce_notification_channel(cls, value: object) -> object:
+        if isinstance(value, str):
+            return NotificationChannel(value.lower())
+        return value
+
     @model_validator(mode="after")
     def _jwt_when_required(self) -> AppSettings:
         if self.auth_mode == "required" and not (self.jwt_public_key_pem and self.jwt_public_key_pem.strip()):
@@ -78,6 +125,16 @@ class AppSettings(DatabaseSettings):
             "s3_bucket_raw": self.s3_bucket_raw,
             "auth_mode": self.auth_mode,
             "log_level": self.log_level,
+            "ingest_max_upload_bytes": str(self.ingest_max_upload_bytes),
+            "ingest_idempotency_ttl_seconds": str(self.ingest_idempotency_ttl_seconds),
+            "embedding_model_name": self.embedding_model_name,
+            "embedding_dim": str(self.embedding_dim),
+            "match_min_similarity": str(self.match_min_similarity),
+            "vote_window_size": str(self.vote_window_size),
+            "vote_min_matches": str(self.vote_min_matches),
+            "event_cooldown_seconds": str(self.event_cooldown_seconds),
+            "notification_channel": self.notification_channel.value,
+            "notification_destination": self.notification_destination,
         }
 
 

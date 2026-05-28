@@ -1,53 +1,75 @@
 # Architecture overview
 
-For onboarding and a combined **high-level / low-level** narrative (including what is implemented today), read **[Design overview](design-overview.md)** first.
+For onboarding and a combined **high-level / low-level** narrative, read **[Design overview](design-overview.md)** first. Per-stage gates and file lists: **[Stage reference](stages/README.md)**.
 
 ## Purpose
 
-This project implements a **local-first** pipeline for a face-recognition doorbell–style system: an edge device captures images; **ingestion, ML, identity matching, event state, and notifications** are implemented as services with cloud-parity dependencies (PostgreSQL + pgvector, Redis, Kafka-compatible queue, S3-compatible object storage).
+This project implements a **local-first** pipeline for a face-recognition doorbell–style system: an edge device captures images; **ingestion, ML, identity matching, event state, and notifications** run as Python services against cloud-parity dependencies (PostgreSQL + pgvector, Redis, Kafka-compatible queue, S3-compatible object storage).
 
-Detailed production topology, stack tables, and security guidance are in the reference documents:
+Detailed production topology, stack tables, and security guidance are in:
 
 - [`references/FACE RECOGNITION_on_cloud.pdf`](references/FACE%20RECOGNITION_on_cloud.pdf)
 - [`references/face_recognition_cloud_pipeline.docx`](references/face_recognition_cloud_pipeline.docx)
 
-## Logical components
+## Logical components (implemented)
 
 ```mermaid
 flowchart LR
   edge[Edge_device]
-  ingest[Ingestion_API]
-  queue[Kafka_compatible]
-  worker[ML_worker]
-  obj[S3_compatible]
+  ingest[fr_ingest]
+  queue[Kafka_Redpanda]
+  worker[fr_worker]
+  obj[MinIO_S3]
   db[(PostgreSQL_pgvector)]
   cache[(Redis)]
-  notify[Notification_service]
 
-  edge -->|HTTPS_multipart| ingest
-  ingest -->|put_object| obj
-  ingest -->|publish| queue
+  edge -->|HTTPS| ingest
+  ingest --> obj
+  ingest --> queue
   queue --> worker
-  worker -->|get_object| obj
+  worker --> obj
   worker --> db
   worker --> cache
-  worker --> notify
 ```
+
+| Component | Package / path | Responsibility |
+| --------- | -------------- | -------------- |
+| Shared library | `fr_core` | Settings, schemas, DB models, embeddings, voting, notifications |
+| Ingestion API | `fr_ingest` | `POST /ingest/frame` → MinIO + Kafka |
+| ML worker | `fr_worker` | Consume → fetch → match → vote → event → notify |
+| Object store | MinIO (local) | Raw frames (`S3_BUCKET_RAW`) |
+| Database | Postgres 16 + pgvector | Persistent state |
+| Cache | Redis 7 | Ingest idempotency, vote windows, cooldowns |
+
+## Worker processing stages
+
+Each Kafka message triggers one `process_incoming()` call:
+
+| Order | Audit stage | Function |
+| ----- | ----------- | -------- |
+| 1 | `stage4.worker` | Fetch JPEG from MinIO |
+| 2 | `stage5.match` | Embed + pgvector search |
+| 3 | `stage6.voting` | Redis consensus; maybe insert `events` |
+| 4 | `stage7.notify` | One `notifications` row + log dispatch (new events only) |
 
 ## Shared library: `fr_core`
 
-`src/fr_core` is the **single source of truth** for:
+Single source of truth for:
 
-- **Settings** — env var names and validation (`AppSettings`).
-- **Wire formats** — e.g. `FrameIncomingMessage` for the `frames.incoming` topic.
+- **Settings** — `AppSettings` / `DatabaseSettings`
+- **Wire formats** — `FrameIncomingMessage`
+- **Persistence models** — `src/fr_core/db/models.py`
+- **Cross-cutting domains** — `embeddings/`, `voting/`, `notifications/`
 
-Application services (ingestion API, ML worker, notifier) should import these types instead of duplicating field names.
+Application services import these types instead of duplicating field names.
 
 ## Documentation map
 
 | Topic | Location |
 | ----- | -------- |
-| Local setup | [Getting started](getting-started.md) |
+| Tutorial | [Getting started](getting-started.md) |
+| Per-stage reference | [stages/README.md](stages/README.md) |
 | Env vars | [Configuration](configuration.md) |
 | Build phases | [Implementation roadmap](implementation-roadmap.md) |
+| Operations | [how-to/README.md](how-to/README.md) |
 | Original specs | [references/README.md](references/README.md) |

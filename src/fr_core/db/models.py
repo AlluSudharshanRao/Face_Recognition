@@ -8,11 +8,24 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Numeric, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from fr_core.db.metadata import metadata
+
+# Default embedding dimension for Stage 5 (deterministic stub; ONNX models may differ later).
+DEFAULT_EMBEDDING_DIM = 128
+
+
+def _pg_enum(enum_cls: type[enum.Enum], name: str) -> Enum:
+    """Map Python enums to Postgres enum labels (values, not member names)."""
+    return Enum(
+        enum_cls,
+        name=name,
+        values_callable=lambda members: [m.value for m in members],
+    )
 
 
 class Base(DeclarativeBase):
@@ -75,7 +88,7 @@ class Identity(Base):
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     display_name: Mapped[str] = mapped_column(String(200))
     status: Mapped[IdentityStatus] = mapped_column(
-        Enum(IdentityStatus, name="identity_status"),
+        _pg_enum(IdentityStatus, "identity_status"),
         default=IdentityStatus.ACTIVE,
     )
     primary_s3_key: Mapped[str | None] = mapped_column(String(512))
@@ -93,6 +106,39 @@ class Identity(Base):
 
     events: Mapped[list["Event"]] = relationship(back_populates="matched_identity")
     feedback_entries: Mapped[list["Feedback"]] = relationship(back_populates="identity")
+    embeddings: Mapped[list["IdentityEmbedding"]] = relationship(
+        back_populates="identity",
+        cascade="all, delete-orphan",
+    )
+
+
+class IdentityEmbedding(Base):
+    """Face embedding for vector similarity search (pgvector)."""
+
+    __tablename__ = "identity_embeddings"
+    __table_args__ = (
+        UniqueConstraint("identity_id", "model_name", name="uq_identity_embeddings_identity_model"),
+        Index("ix_identity_embeddings_model_name", "model_name"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    identity_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("identities.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    model_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    embedding: Mapped[list[float]] = mapped_column(Vector(DEFAULT_EMBEDDING_DIM), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    identity: Mapped[Identity] = relationship(back_populates="embeddings")
 
 
 class Event(Base):
@@ -109,9 +155,9 @@ class Event(Base):
     device_id: Mapped[str] = mapped_column(String(100))
     camera_name: Mapped[str] = mapped_column(String(100))
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    event_type: Mapped[EventType] = mapped_column(Enum(EventType, name="event_type"))
+    event_type: Mapped[EventType] = mapped_column(_pg_enum(EventType, "event_type"))
     recognition_status: Mapped[RecognitionStatus] = mapped_column(
-        Enum(RecognitionStatus, name="recognition_status"),
+        _pg_enum(RecognitionStatus, "recognition_status"),
         default=RecognitionStatus.PENDING,
     )
     matched_identity_id: Mapped[uuid.UUID | None] = mapped_column(
@@ -153,11 +199,11 @@ class Notification(Base):
         ForeignKey("events.id", ondelete="CASCADE"),
     )
     channel: Mapped[NotificationChannel] = mapped_column(
-        Enum(NotificationChannel, name="notification_channel"),
+        _pg_enum(NotificationChannel, "notification_channel"),
     )
     destination: Mapped[str] = mapped_column(String(200))
     status: Mapped[NotificationStatus] = mapped_column(
-        Enum(NotificationStatus, name="notification_status"),
+        _pg_enum(NotificationStatus, "notification_status"),
         default=NotificationStatus.PENDING,
     )
     provider_message_id: Mapped[str | None] = mapped_column(String(200))
@@ -192,7 +238,7 @@ class AuditLog(Base):
         ForeignKey("events.id", ondelete="SET NULL"),
     )
     stage: Mapped[str] = mapped_column(String(100))
-    status: Mapped[AuditStatus] = mapped_column(Enum(AuditStatus, name="audit_status"))
+    status: Mapped[AuditStatus] = mapped_column(_pg_enum(AuditStatus, "audit_status"))
     message: Mapped[str | None] = mapped_column(Text())
     detail_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(
@@ -220,7 +266,7 @@ class Feedback(Base):
         ForeignKey("identities.id", ondelete="SET NULL"),
     )
     feedback_type: Mapped[FeedbackType] = mapped_column(
-        Enum(FeedbackType, name="feedback_type"),
+        _pg_enum(FeedbackType, "feedback_type"),
     )
     actor: Mapped[str | None] = mapped_column(String(200))
     notes: Mapped[str | None] = mapped_column(Text())

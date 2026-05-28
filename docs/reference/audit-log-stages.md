@@ -1,0 +1,99 @@
+# Audit log stages
+
+Table: `audit_log`. Each worker pass on a `request_id` may append multiple rows (one per pipeline stage).
+
+## Columns (conceptual)
+
+| Column | Purpose |
+| ------ | ------- |
+| `request_id` | Correlates to ingestion 202 / Kafka message |
+| `stage` | Pipeline step identifier |
+| `status` | `started`, `succeeded`, `failed`, `skipped` |
+| `message` | Human-readable summary |
+| `detail_json` | Structured metadata (JSONB) |
+| `event_id` | Optional FK when linked to `events` |
+
+## Worker stages
+
+### `stage4.worker` — Object fetch
+
+| status | Meaning |
+| ------ | ------- |
+| `started` | Fetch begun |
+| `succeeded` | Bytes read from MinIO; `detail_json.bytes` set |
+| `failed` | S3 error |
+| `skipped` | N/A (fetch uses replay path without duplicate started) |
+
+**Example `detail_json` (success):**
+
+```json
+{ "s3_key": "raw/dev1/front/2024/03/09/abc.jpg", "bytes": 8432 }
+```
+
+### `stage5.match` — Embedding search
+
+**Example (matched):**
+
+```json
+{
+  "s3_key": "raw/...",
+  "matched": true,
+  "identity_id": "550e8400-e29b-41d4-a716-446655440000",
+  "display_name": "Alice",
+  "similarity": 0.9567,
+  "model_name": "deterministic-v1"
+}
+```
+
+**Example (unknown):**
+
+```json
+{
+  "s3_key": "raw/...",
+  "matched": false,
+  "model_name": "deterministic-v1",
+  "min_similarity": 0.92
+}
+```
+
+### `stage6.voting` — Temporal consensus
+
+**Example (consensus matched):**
+
+```json
+{
+  "s3_key": "raw/...",
+  "vote_result": "commit_match",
+  "vote_count": 3,
+  "event_id": "...",
+  "identity_id": "...",
+  "event_created": true
+}
+```
+
+`vote_result` values: `pending`, `commit_match`, `commit_unknown`, `cooldown`.
+
+### `stage7.notify` — Notification
+
+**Example (dispatched):**
+
+```json
+{
+  "event_id": "...",
+  "notification_id": "...",
+  "channel": "log"
+}
+```
+
+## Idempotency rule
+
+Before writing `started` for stage *S*, worker checks for an existing row with same `request_id`, `stage=S`, `status=succeeded`. If found, stage *S* writes `skipped` (or re-runs read-only logic for match replay).
+
+Query pattern:
+
+```sql
+SELECT stage, status, message, detail_json
+FROM audit_log
+WHERE request_id = 'YOUR_REQUEST_ID'
+ORDER BY id ASC;
+```

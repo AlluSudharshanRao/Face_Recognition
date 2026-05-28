@@ -13,4 +13,9 @@ Domain and infrastructure terms used across this repository.
 | **Redis** | In-memory store for ephemeral state: voting windows, cooldowns, rate limits. |
 | **Stage gate** | A checklist that must pass before starting the next implementation stage. |
 | **Temporal voting** | Aggregating recognition results over several consecutive frames before committing an identity/event. |
-| **`fr_core`** | Shared Python package: settings, schemas, small CLIs used by multiple services. |
+| **Cooldown** | Redis-backed window after an event commit; suppresses duplicate events for the same identity/camera. |
+| **`request_id`** | Correlation id for one uploaded frame; returned in HTTP 202 and used in `audit_log`. |
+| **`audit_log`** | Append-only trace of pipeline stages (`stage4.worker` … `stage7.notify`) per `request_id`. |
+| **`fr_core`** | Shared Python package: settings, schemas, DB models, embeddings, voting, notifications. |
+| **`fr_ingest`** | FastAPI ingestion service (Stage 3). |
+| **`fr_worker`** | Kafka consumer implementing Stages 4–7. |

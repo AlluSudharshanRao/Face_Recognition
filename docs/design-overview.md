@@ -1,6 +1,6 @@
 # Design overview - onboarding
 
-This document is the starting point for anyone new to the repository. It explains the complete system we are building, what exists in code today, and where to read next.
+This document is the starting point for anyone new to the repository. It explains the complete system we are building, what exists in code today (Stages 0–8), and where to read next.
 
 ---
 
@@ -8,12 +8,17 @@ This document is the starting point for anyone new to the repository. It explain
 
 Read in this order:
 
-1. This file - mental model of the full system plus the current implementation slice.
-2. [Architecture](architecture.md) - diagram and pointers to shared library usage.
-3. [Implementation roadmap](implementation-roadmap.md) - staged delivery (Stages 0-8) and gates.
-4. [Configuration](configuration.md) and [`.env.example`](../.env.example) - environment variables plus the Kafka message field reference.
-5. [Glossary](glossary.md) - domain and infrastructure terms.
-6. [references/README.md](references/README.md) - original product specs (PDF/DOCX) for production depth.
+1. This file — mental model of the full system plus the current implementation slice.
+2. [Full pipeline sequence](reference/full-pipeline-sequence.md) — end-to-end sequence diagram (Stages 0–8).
+3. [Stage reference](stages/README.md) — in-depth page per stage (diagrams, examples, gates).
+4. [Technical reference](reference/README.md) — HTTP API, Kafka JSON, Redis keys, audit stages, S3 layout.
+5. [Architecture](architecture.md) — component map.
+6. [Implementation roadmap](implementation-roadmap.md) — staged delivery (Stages 0–8) and gates.
+7. [Getting started](getting-started.md) — hands-on tutorial.
+8. [Configuration](configuration.md) and [`.env.example`](../.env.example) — environment variables.
+9. [How-to index](how-to/README.md) — operational runbooks.
+10. [Glossary](glossary.md) — domain terms.
+11. [references/README.md](references/README.md) — original product specs (PDF/DOCX).
 
 ---
 
@@ -39,7 +44,7 @@ flowchart LR
   obj[S3_compatible]
   db[(PostgreSQL_pgvector)]
   cache[(Redis)]
-  notify[Notification_service]
+  notify[Notification_module]
 
   edge -->|HTTPS_multipart| ingest
   ingest -->|put_object| obj
@@ -54,121 +59,127 @@ flowchart LR
 | Layer | Responsibility | Representative technology |
 | ----- | -------------- | ------------------------- |
 | Edge | Capture JPEG + metadata; call ingestion | ESP32-CAM, HTTPS client |
-| Ingestion API | Auth (JWT when enabled), validate JPEG, cheap checks, write raw frame to object store, publish metadata + `s3_key` to queue, return `202 Accepted` | FastAPI, S3 SDK, Kafka producer |
+| Ingestion API | Auth (JWT when enabled), validate JPEG, write raw frame to object store, publish metadata + `s3_key` to queue, return `202 Accepted` | FastAPI (`fr_ingest`) |
 | Queue | Decouple bursty uploads from ML processing | Kafka, Redpanda |
-| ML worker | Consume job -> fetch object -> detect -> quality -> align -> embed -> vector search -> voting/rules -> persist | Python, ONNX, OpenCV / InsightFace |
+| ML worker | Fetch → embed → match → vote → event → notify | Python (`fr_worker`) |
 | Object store | Raw frames, crops, thumbnails, model artifacts | MinIO (local), S3 (cloud) |
-| PostgreSQL + pgvector | Events, identities, notifications, audit, feedback, vector similarity | Managed Postgres or local container |
-| Redis | Sliding windows, event state, cooldowns, optional rate limits | Redis 7 |
-| Notifications | Build payload; dispatch FCM / APNs / SMS (or log stub locally) | Dedicated service or module |
+| PostgreSQL + pgvector | Events, identities, embeddings, notifications, audit, feedback | Postgres 16 + pgvector |
+| Redis | Idempotency, sliding vote windows, cooldowns | Redis 7 |
+| Notifications | Build payload; dispatch (log stub locally; FCM/SMS later) | `fr_core.notifications` |
 
 ### 2.3 Primary data flows
 
-1. Upload path: Edge -> `POST /ingest/frame` -> validate -> put object in raw bucket -> publish JSON to `frames.incoming` -> respond `202` + `request_id`.
-2. Processing path: Consumer reads message -> fetch object by `s3_key` -> run ML pipeline -> write audit/vector/event data -> update Redis state -> trigger or enqueue notification.
-3. Improvement path: Owner marks correct/wrong -> feedback stored -> thresholds drive re-embedding or retraining later.
+1. **Upload path:** Edge → `POST /ingest/frame` → validate → put object in raw bucket → publish JSON to `frames.incoming` → respond `202` + `request_id`.
+2. **Processing path:** Consumer reads message → fetch object by `s3_key` → embed → pgvector search → record vote in Redis → on consensus insert `events` → dispatch notification → write `audit_log` per stage.
+3. **Improvement path (future):** Owner marks correct/wrong → `feedback` stored → thresholds drive re-embedding or retraining.
 
 ### 2.4 Source of truth by concern
 
 | Concern | Where it lives |
 | ------- | -------------- |
-| Product / production topology, ML stages S1-S10, security, CI/CD | [`references/`](references/README.md) (PDF/DOCX) |
+| Product / production topology, ML stages S1–S10, security, CI/CD | [`references/`](references/README.md) (PDF/DOCX) |
 | Env var names and validation rules | `src/fr_core/settings.py` + [Configuration](configuration.md) |
 | Kafka payload after ingestion | `src/fr_core/schemas.py` (`FrameIncomingMessage`) |
 | Staged implementation order | [Implementation roadmap](implementation-roadmap.md) |
+| Per-stage detail | [Stage reference](stages/README.md) |
 
 ---
 
-## 3. High-level design - implemented so far (Stages 0-2)
+## 3. Implemented pipeline (Stages 0–8)
 
-Stages 0-2 do not run the application pipeline yet (no ingestion API or ML worker). Stage 0 establishes contracts and tooling, Stage 1 runs local dependencies in Docker, and Stage 2 adds the first versioned database schema so later services share one persistence model.
+Stages 0–8 implement the full local path from configuration through notifications, plus a Stage 8 E2E CLI and dependency failure drills.
+
+| Stage | Summary | Detail |
+| ----- | ------- | ------ |
+| **0** | `AppSettings`, `FrameIncomingMessage`, `config_check` | [stage-0](stages/stage-0-config.md) |
+| **1** | Docker Compose: Postgres, Redis, MinIO, Redpanda | [stage-1](stages/stage-1-local-stack.md) |
+| **2** | Alembic + ORM schema | [stage-2](stages/stage-2-database.md) |
+| **3** | FastAPI ingestion → MinIO + Kafka | [stage-3](stages/stage-3-ingestion.md) |
+| **4** | Worker fetch → `audit_log` | [stage-4](stages/stage-4-worker-fetch.md) |
+| **5** | Embeddings + pgvector enroll/match | [stage-5](stages/stage-5-embeddings.md) |
+| **6** | Redis voting + `events` rows | [stage-6](stages/stage-6-voting.md) |
+| **7** | Log notification + `notifications` rows | [stage-7](stages/stage-7-notifications.md) |
+| **8** | E2E CLI + failure drills | [stage-8](stages/stage-8-e2e.md) |
+
+### 3.1 Worker audit stages (single `process_incoming` call)
+
+| Audit `stage` | Stage | Behavior |
+| ------------- | ----- | -------- |
+| `stage4.worker` | 4 | Fetch JPEG from MinIO |
+| `stage5.match` | 5 | Embed; pgvector search; `matched` true/false |
+| `stage6.voting` | 6 | Redis vote; maybe insert `events` |
+| `stage7.notify` | 7 | One notification per new event (log stub) |
+
+Idempotency: each audit stage skips if a prior `succeeded` row exists for the same `request_id` + `stage`.
+
+### 3.2 Capability matrix
 
 | Capability | Status |
 | ---------- | ------ |
-| Installable Python package (`pyproject.toml`, `src/` layout) | Done |
-| Typed, validated application settings (`AppSettings`) | Done |
-| Typed Kafka message model for post-ingestion jobs (`FrameIncomingMessage`) | Done |
-| CLI config gate (`python -m fr_core.config_check`) | Done |
-| Docker Compose / live Postgres, Redis, MinIO, Kafka | Done ([`infra/docker-compose.yml`](../infra/docker-compose.yml), [run local stack](how-to/run-local-stack.md)) |
-| Alembic migrations + core DB schema (`identities`, `events`, `notifications`, `audit_log`, `feedback`) | Done ([`alembic/`](../alembic), [add migration workflow](how-to/add-database-migration.md)) |
-| HTTP ingestion API, ML worker, notifications | Not yet (Stages 3-7) |
+| Config gate and shared settings | Done |
+| Local infra (Compose) | Done |
+| DB migrations + core tables | Done |
+| HTTP ingestion + Kafka produce | Done |
+| Worker consumer + audit trail | Done |
+| pgvector enroll/match (deterministic stub embedder) | Done |
+| Temporal voting + events | Done |
+| Notification persistence (log channel) | Done |
+| ONNX / real face detector, production push/SMS | Not yet |
 
 ---
 
 ## 4. Low-level design - `fr_core`
 
-All paths below are relative to the repository root.
+Shared library used by ingestion, worker, Alembic, and CLIs.
 
-### 4.1 Packaging (`pyproject.toml`)
-
-- Build: `setuptools`, packages discovered under `src/`.
-- Runtime deps: `pydantic`, `pydantic-settings`, `sqlalchemy`, `psycopg`, `alembic`.
-- Python: `>=3.11`.
-- Install: `pip install -e .` from the repo root so `import fr_core` works in a venv.
-
-### 4.2 Module map
+### 4.1 Module map
 
 | Module | Role |
 | ------ | ---- |
-| `src/fr_core/settings.py` | `AppSettings`, `DatabaseSettings`, `get_settings()`, URL redaction for logs |
-| `src/fr_core/schemas.py` | `FrameIncomingMessage` - wire format for `frames.incoming` |
-| `src/fr_core/config_check.py` | Runnable gate: instantiate settings, print redacted JSON or exit 1 |
-| `src/fr_core/db/models.py` | Shared SQLAlchemy enums and ORM models for Stage 2 tables |
-| `src/fr_core/db/metadata.py` | Naming conventions for tables, indexes, and constraints |
-| `src/fr_core/__init__.py` | Package version string |
+| `settings.py` | `AppSettings`, `DatabaseSettings`, `get_settings()` |
+| `schemas.py` | `FrameIncomingMessage` |
+| `config_check.py` | `python -m fr_core.config_check` |
+| `db/models.py` | ORM models (all core tables) |
+| `db/metadata.py` | SQLAlchemy naming conventions |
+| `embeddings/` | Embedder, enroll, pgvector search |
+| `voting/` | Temporal voter, Redis store |
+| `notifications/` | Dispatcher + persist helpers |
+| `enroll.py` | CLI to enroll identities |
 
-### 4.3 `AppSettings` and `DatabaseSettings`
+### 4.2 `fr_ingest`
 
-- Sources: process environment plus optional `.env` and `.env.local` (UTF-8); unknown env keys are ignored.
-- `AppSettings` validates the full service configuration.
-- `DatabaseSettings` reads only `DATABASE_URL`, which lets Alembic run without requiring Kafka, Redis, or S3 variables.
-- `AppSettings.redacted_summary()` returns only safe fields for stdout and strips URL userinfo.
-- `get_settings()` uses `@lru_cache` so services parse settings once per process.
+| Module | Role |
+| ------ | ---- |
+| `app.py` | `POST /ingest/frame` |
+| `jpeg.py`, `s3_keys.py`, `auth.py`, `idempotency.py` | Validation and hardening |
+| `deps.py` | S3, Kafka, Redis clients |
 
-### 4.4 `FrameIncomingMessage`
+### 4.3 `fr_worker`
 
-- Pydantic `BaseModel` for JSON on Kafka topic `frames.incoming`.
-- `s3_key` references the object in the raw bucket; image bytes are not placed on the topic.
-- Fields: `request_id`, `device_id`, `camera_name`, `timestamp_ms`, `s3_key`, optional `location`, optional `quality_hints`.
+| Module | Role |
+| ------ | ---- |
+| `worker.py` | Kafka loop; stages 4–7 in `process_incoming()` |
+| `db.py` | SQLAlchemy session + audit helpers |
+| `events.py` | Persist `events` after voting commit |
+| `deps.py` | S3 and Kafka consumer |
 
-### 4.5 Stage 2 database schema
+### 4.4 Packaging
 
-Stage 2 adds shared ORM models plus an initial Alembic revision for these tables:
-
-- `identities`: known people enrolled for matching
-- `events`: recognition outcomes and object-storage references
-- `notifications`: delivery records tied to events
-- `audit_log`: stage-by-stage processing trace entries
-- `feedback`: human corrections and labeling actions
-
-The models define shared enums, foreign keys, and indexes so future services use one persistence contract.
-
-### 4.6 Migration workflow
-
-- Entrypoint: `python -m alembic upgrade head`
-- Environment: `alembic/env.py`
-- Revisions: `alembic/versions/`
-- Verification: [How to add or apply database migrations](how-to/add-database-migration.md)
+- Python `>=3.11`; install: `pip install -e ".[test]"`.
+- See [Configuration](configuration.md) for the full env var list.
 
 ---
 
-## 5. Low-level design - upcoming components (planned)
+## 5. Stage 8 — E2E and failure drills
 
-These artifacts are not in the tree yet beyond Stage 2; names may change when implemented.
-
-| Stage | Typical deliverables |
-| ----- | -------------------- |
-| 3 | FastAPI ingestion - `POST /ingest/frame`, S3 put, Kafka produce |
-| 4 | ML worker consumer - detect, quality gates, `audit_log` |
-| 5 | Embeddings + pgvector search - enroll, match, thresholding |
-| 6 | Redis temporal voting + event state machine + `events` rows |
-| 7 | Notification stub + `notifications` persistence |
-| 8 | E2E simulator script + dependency failure drills |
-
-Future runtime flow: Ingestion validates multipart upload -> writes object under a deterministic key convention -> produces `FrameIncomingMessage` JSON. Worker consumes -> fetches object -> runs ML stages -> writes DB and Redis -> notifier creates `notifications` rows and dispatches or logs.
+| Deliverable | Location |
+| ----------- | -------- |
+| Happy-path runner | `python -m fr_e2e happy` |
+| Dependency failure drills | `python -m fr_e2e drills` |
+| Detail | [stage-8-e2e.md](stages/stage-8-e2e.md), [run-e2e how-to](how-to/run-e2e.md) |
 
 ---
 
 ## 6. One-paragraph summary for newcomers
 
-The full project is a multi-service face-recognition pipeline backed by object storage, a Kafka-compatible queue, PostgreSQL (with pgvector), Redis, and notifications, specified in depth under `docs/references/`. So far, the repo implements Stage 0 (`fr_core`: `AppSettings`, `FrameIncomingMessage`, `config_check` CLI), Stage 1 ([`infra/docker-compose.yml`](../infra/docker-compose.yml): local Postgres+pgvector, Redis, MinIO, Redpanda with buckets and the `frames.incoming` topic), and Stage 2 (`alembic/`, `src/fr_core/db/models.py`: versioned schema for `identities`, `events`, `notifications`, `audit_log`, `feedback`). Application services (ingestion API, ML worker, notifier) are not implemented yet.
+This repo implements a **local-first face-recognition pipeline**: edge devices upload JPEGs to **`fr_ingest`**, which stores frames in **MinIO** and publishes **`FrameIncomingMessage`** jobs to **Kafka**; **`fr_worker`** consumes jobs, fetches images, matches enrolled faces with **pgvector**, applies **Redis temporal voting** to commit **`events`**, and writes **`notifications`** via a **log stub**. Shared contracts live in **`fr_core`**; infrastructure runs via **`infra/docker-compose.yml`**; schema is versioned with **Alembic**. Read [Stage reference](stages/README.md) for gates and verification per stage.

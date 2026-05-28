@@ -2,6 +2,8 @@
 
 Runtime configuration is loaded from the process environment and optional local files `.env` / `.env.local` (see `AppSettings` in `src/fr_core/settings.py`). Values are validated at startup; missing required fields cause an immediate error.
 
+Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys) · [Stage reference](stages/README.md)
+
 `DATABASE_URL` is also read by the Stage 2 Alembic environment via `DatabaseSettings`, so migrations can run without requiring every non-database variable to be set.
 
 ## Environment variables
@@ -22,7 +24,42 @@ Runtime configuration is loaded from the process environment and optional local 
 | `S3_BUCKET_MODELS` | Yes | - | Bucket for model artifacts. |
 | `AUTH_MODE` | No | `required` | `required`: JWT public key must be set. `disabled`: local-only shortcut until ingestion JWT is implemented. |
 | `JWT_PUBLIC_KEY_PEM` | When `AUTH_MODE=required` | - | PEM-encoded public key for RS256 verification (multiline or `\n` escapes). |
+| `JWT_AUDIENCE` | No | - | Optional expected JWT `aud` claim for ingestion. |
+| `JWT_ISSUER` | No | - | Optional expected JWT `iss` claim for ingestion. |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity for application code. |
+| `INGEST_MAX_UPLOAD_BYTES` | No | `5242880` | Max allowed JPEG upload size (bytes). |
+| `INGEST_IDEMPOTENCY_TTL_SECONDS` | No | `86400` | Redis cache TTL for `Idempotency-Key` replays. |
+| `EMBEDDING_DIM` | No | `128` | Face embedding vector size (must match DB migration). |
+| `EMBEDDING_MODEL_NAME` | No | `deterministic-v1` | Model tag stored with each enrolled embedding. |
+| `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity (0–1) to accept a known identity match. |
+| `VOTE_WINDOW_SIZE` | No | `5` | Max recent votes stored per device/camera in Redis. |
+| `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
+| `VOTE_MIN_MATCHES` | No | `3` | Agreeing votes required before committing an event. |
+| `EVENT_COOLDOWN_SECONDS` | No | `60` | Cooldown after a committed event (per identity/camera). |
+| `NOTIFICATION_CHANNEL` | No | `log` | Notification channel (`log` stub for local dev). |
+| `NOTIFICATION_DESTINATION` | No | `local://log` | Destination string stored on `notifications` rows. |
+
+### Worker-only environment variables
+
+| Variable | Required | Default | Description |
+| -------- | -------- | ------- | ----------- |
+| `WORKER_GROUP_ID` | No | timestamped | Kafka consumer group id. |
+| `WORKER_MAX_MESSAGES` | No | unlimited | Exit after N valid messages (0 = unlimited). |
+| `WORKER_IDLE_TIMEOUT_S` | No | `30` when `MAX_MESSAGES` set | Stop polling after N seconds. |
+| `WORKER_AUTO_OFFSET_RESET` | No | `earliest` | `earliest` or `latest` for new consumer groups. |
+
+## Worker audit stages
+
+Each processed frame writes rows to `audit_log` with these `stage` values:
+
+| `stage` | When |
+| ------- | ---- |
+| `stage4.worker` | Object store fetch |
+| `stage5.match` | Embedding + pgvector search |
+| `stage6.voting` | Redis vote / event commit / cooldown |
+| `stage7.notify` | Notification dispatch |
+
+See [Stage reference](stages/README.md) for behavior and idempotency rules.
 
 ## Security notes
 
@@ -58,6 +95,7 @@ The initial schema creates these tables:
 | Table | Purpose |
 | ----- | ------- |
 | `identities` | Known people enrolled for matching |
+| `identity_embeddings` | pgvector face embeddings per identity and model (Stage 5) |
 | `events` | Recognition outcomes and object-storage references for an observed event |
 | `notifications` | Delivery records tied to an `event` |
 | `audit_log` | Stage-by-stage processing trace entries |

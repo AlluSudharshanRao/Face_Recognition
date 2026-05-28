@@ -7,6 +7,7 @@ Docker Compose stack: **PostgreSQL 16 + pgvector**, **Redis 7**, **MinIO**, **Re
 ```powershell
 docker compose -f infra/docker-compose.yml up -d
 docker compose -f infra/docker-compose.yml ps
+powershell -ExecutionPolicy Bypass -File infra/verify-stage1.ps1
 ```
 
 Stop containers (keep volumes):
@@ -34,3 +35,5 @@ docker compose -f infra/docker-compose.yml down -v
 Buckets `frames-raw`, `frames-crops`, `frames-events`, `models` are created by `minio-init`. Topic `frames.incoming` (3 partitions) is created by `redpanda-init`.
 
 Full verification steps: [Run local stack](../docs/how-to/run-local-stack.md).
+
+Stage reference: [Stage 1 — Local stack](../docs/stages/stage-1-local-stack.md).

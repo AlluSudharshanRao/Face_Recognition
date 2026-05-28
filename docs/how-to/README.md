@@ -1,14 +1,20 @@
 # How-to guides
 
-This folder holds task-oriented documentation: short procedures that answer "How do I ...?" for operators and developers.
+Task-oriented documentation: short procedures that answer "How do I …?" for operators and developers.
 
-| Guide | Description |
-| ----- | ----------- |
-| [Run local stack](run-local-stack.md) | Start and verify Docker Compose (Stage 1) |
-| [Add database migration](add-database-migration.md) | Apply or create Alembic revisions (Stage 2) |
+**Conceptual detail per stage:** [Stage reference](../stages/README.md).
 
-Add more files when a workflow is stable and repeatable, for example:
+| Guide | Stage(s) | Description |
+| ----- | -------- | ----------- |
+| [Run local stack](run-local-stack.md) | 1 | Start and verify Docker Compose |
+| [Add database migration](add-database-migration.md) | 2 | Apply or create Alembic revisions |
+| [Run ingestion API](run-ingestion-api.md) | 3 | Start FastAPI ingestion service |
+| [Run worker](run-worker.md) | 4–7 | Kafka worker (full pipeline) |
+| [Enroll and match](enroll-and-match.md) | 5 | Enroll identities; pgvector matching |
+| [Temporal voting](temporal-voting.md) | 6 | Redis voting, cooldown, `events` |
+| [Notifications](notifications.md) | 7 | Log stub; `notifications` rows |
+| [Run E2E and failure drills](run-e2e.md) | 8 | `python -m fr_e2e` happy path + dependency drills |
 
-- `rotate-secrets.md` - when deployment practices are defined
+Stage 0 (config gate) is covered in [Getting started](../getting-started.md#1-python-environment-stage-0).
 
-Documentation style (Diataxis, changelog expectations) is summarized under the conventions section in [docs/README.md](../README.md#conventions).
+Documentation style (Diataxis, changelog expectations): [docs/README.md](../README.md#conventions).

@@ -9,17 +9,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Stage 1:** `infra/docker-compose.yml` (Postgres 16 + pgvector, Redis 7, MinIO, Redpanda), `infra/postgres/init/01-extensions.sql`, bucket and Kafka topic init services, `infra/README.md`, [docs/how-to/run-local-stack.md](docs/how-to/run-local-stack.md)
-- **Stage 2:** Alembic migration stack (`alembic.ini`, `alembic/`), shared SQLAlchemy metadata/models in `src/fr_core/db/`, initial schema for `identities`, `events`, `notifications`, `audit_log`, and `feedback`, plus [docs/how-to/add-database-migration.md](docs/how-to/add-database-migration.md)
+- **Stage 1:** `infra/docker-compose.yml` (Postgres 16 + pgvector, Redis 7, MinIO, Redpanda), init SQL, bucket/topic bootstrap, `infra/verify-stage1.ps1`, [run local stack](docs/how-to/run-local-stack.md)
+- **Stage 2:** Alembic stack, `src/fr_core/db/` ORM models, initial schema migration, [add database migration](docs/how-to/add-database-migration.md)
+- **Stage 3:** `fr_ingest` FastAPI service — `POST /ingest/frame`, JPEG validation, S3 put, Kafka produce, JWT auth, Redis idempotency, [run ingestion API](docs/how-to/run-ingestion-api.md)
+- **Stage 4:** `fr_worker` — Kafka consumer, MinIO fetch, `audit_log` with idempotent stages, [run worker](docs/how-to/run-worker.md)
+- **Stage 5:** `identity_embeddings` migration, deterministic embedder, enroll CLI (`python -m fr_core.enroll`), pgvector search, [enroll and match](docs/how-to/enroll-and-match.md)
+- **Stage 6:** Redis temporal voting, cooldown, `events` persistence, [temporal voting](docs/how-to/temporal-voting.md)
+- **Stage 7:** Log notification dispatcher, one `notifications` row per event, [notifications](docs/how-to/notifications.md)
+- **Docs:** [Stage reference](docs/stages/README.md) (in-depth Stages 0–7), [technical reference](docs/reference/README.md) (API, Kafka, Redis, audit, sequences), CI workflow, integration/unit tests per stage
+- **Tests:** `pytest` markers `unit` and `integration`; stage integration tests through Stage 7
 
 ### Changed
 
-- `README.md`, `docs/getting-started.md`, `docs/implementation-roadmap.md`, `docs/design-overview.md`, `docs/configuration.md`, `docs/README.md`, `docs/how-to/README.md` for Stage 1-2
+- `README.md`, `docs/getting-started.md`, `docs/design-overview.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/implementation-roadmap.md`, `docs/README.md`, `docs/how-to/README.md` — aligned with Stages 0–7
+- `pyproject.toml` — runtime deps for FastAPI, boto3, Kafka, Redis, pgvector, JWT
+- `.env.example` — variables for ingestion hardening, embeddings, voting, notifications
+
+### Fixed
+
+- SQLAlchemy Postgres enums bind **values** (`active`, `succeeded`) not member names (`ACTIVE`, `SUCCEEDED`) via `_pg_enum()` in `models.py`
 
 ### Removed
 
-- `CONTRIBUTING.md` and `docs/contributing.md` (personal org project; no external contributor guide)
-- `infra/.gitkeep` (replaced by real Compose layout)
+- `CONTRIBUTING.md` and `docs/contributing.md` (personal org project)
+- `infra/.gitkeep` (replaced by Compose layout)
 
 ## [0.1.0] - 2026-04-16
 
@@ -29,5 +42,3 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pyproject.toml`, `.env.example`, `.gitignore`
 - Documentation under `docs/` (design overview, getting started, configuration, architecture, roadmap)
 - Reference materials under `docs/references/` (PDF/DOCX)
-
-<!-- After the first public release, add compare/version links at the bottom of this file. -->

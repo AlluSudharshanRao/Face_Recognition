@@ -1,0 +1,135 @@
+# Stage 5 — Embeddings and pgvector search
+
+## Purpose
+
+Answer **who is in the frame?** by comparing a face embedding against enrolled identities in PostgreSQL using **pgvector** cosine distance. Local development uses a **deterministic hash embedder** (no ONNX) so tests are stable without GPU models.
+
+## Gate
+
+| Scenario | Expected |
+| -------- | -------- |
+| Enroll reference image | Row in `identities` + `identity_embeddings` |
+| Ingest **same** bytes | `stage5.match` → `matched: true` with correct `identity_id` |
+| Ingest **different** bytes | `matched: false` (below `MATCH_MIN_SIMILARITY`) |
+
+## Architecture
+
+```mermaid
+flowchart LR
+  body[JPEG bytes] --> embed[DeterministicEmbedder]
+  embed --> vec[128-d vector]
+  vec --> search[search_best_match]
+  search --> pg[(identity_embeddings)]
+```
+
+## Sequence
+
+```mermaid
+sequenceDiagram
+  participant W as fr_worker
+  participant E as Embedder
+  participant PG as PostgreSQL
+
+  W->>W: stage5.match STARTED
+  W->>E: embed(jpeg_bytes)
+  E-->>W: unit vector[128]
+  W->>PG: ORDER BY embedding <=> query LIMIT 1
+  PG-->>W: best identity + distance
+  alt similarity >= MATCH_MIN_SIMILARITY
+    W->>PG: audit matched true
+  else
+    W->>PG: audit matched false
+  end
+```
+
+## Enroll (CLI)
+
+Creates `identities` row + one embedding per `EMBEDDING_MODEL_NAME`:
+
+```powershell
+.\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\alice.jpg
+```
+
+**Stdout:** UUID of new identity, e.g. `550e8400-e29b-41d4-a716-446655440000`
+
+Re-running enroll for same identity/model **updates** the embedding row (upsert by unique constraint).
+
+## Matching logic
+
+```python
+# Conceptual
+similarity = 1.0 - cosine_distance(query, stored_embedding)
+if similarity >= MATCH_MIN_SIMILARITY:
+    return MatchResult(identity_id, display_name, similarity)
+return None  # unknown
+```
+
+Only **active** identities participate (`identity_status = active`).
+
+## Audit: `stage5.match`
+
+**Matched:**
+
+```json
+{
+  "matched": true,
+  "identity_id": "550e8400-e29b-41d4-a716-446655440000",
+  "display_name": "Alice",
+  "similarity": 0.9567,
+  "model_name": "deterministic-v1"
+}
+```
+
+**Unknown:**
+
+```json
+{
+  "matched": false,
+  "min_similarity": 0.92,
+  "model_name": "deterministic-v1"
+}
+```
+
+## Configuration
+
+| Variable | Default | Notes |
+| -------- | ------- | ----- |
+| `EMBEDDING_DIM` | 128 | Must match migration `Vector(128)` |
+| `EMBEDDING_MODEL_NAME` | `deterministic-v1` | Tag on embedding rows |
+| `MATCH_MIN_SIMILARITY` | 0.92 | Tune false accept/reject tradeoff |
+
+## Production note
+
+Replace `DeterministicEmbedder` with ONNX/InsightFace in `get_embedder()` without changing:
+
+- Kafka message shape
+- S3 key layout  
+- `identity_embeddings.model_name` versioning strategy
+
+## SQL: inspect embeddings
+
+```sql
+SELECT i.display_name, e.model_name, e.created_at
+FROM identity_embeddings e
+JOIN identities i ON i.id = e.identity_id;
+```
+
+## Failure modes
+
+| Situation | Result |
+| --------- | ------ |
+| No enrolled identities | Always `matched: false` |
+| Similar embeddings in DB (test pollution) | Use unique JPEG seeds per test |
+| Stage 5 already succeeded | Re-embeds for voting without duplicate audits |
+
+How-to: [Enroll and match](../how-to/enroll-and-match.md)
+
+## Tests
+
+- `tests/unit/test_embeddings.py`
+- `tests/integration/test_vector_store.py`
+- `tests/integration/test_stage5_match.py`
+
+## Next
+
+[Stage 6 — Temporal voting](stage-6-voting.md)
