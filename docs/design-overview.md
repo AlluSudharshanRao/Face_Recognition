@@ -71,7 +71,7 @@ flowchart LR
 
 1. **Upload path:** Edge → `POST /ingest/frame` → validate → put object in raw bucket → publish JSON to `frames.incoming` → respond `202` + `request_id`.
 2. **Processing path:** Consumer reads message → fetch object by `s3_key` → embed → pgvector search → record vote in Redis → on consensus insert `events` → dispatch notification → write `audit_log` per stage.
-3. **Improvement path (future):** Owner marks correct/wrong → `feedback` stored → thresholds drive re-embedding or retraining.
+3. **Improvement path (future):** Owner marks correct/wrong → `feedback` stored → thresholds drive re-embedding or retraining. See [Feedback and retraining (planned)](future/feedback-and-retraining.md).
 
 ### 2.4 Source of truth by concern
 
@@ -125,6 +125,8 @@ Idempotency: each audit stage skips if a prior `succeeded` row exists for the sa
 | Temporal voting + events | Done |
 | Notification persistence (log channel) | Done |
 | ONNX / real face detector, production push/SMS | Not yet |
+| Feedback API, re-embedding loop, model retraining | Schema only — [planned doc](future/feedback-and-retraining.md) |
+| MLflow + Prometheus + Grafana (local) | [Observability how-to](how-to/observability.md) |
 
 ---
 

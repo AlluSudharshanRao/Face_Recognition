@@ -1,0 +1,142 @@
+"""Prometheus metrics for ingestion and worker services."""
+
+from __future__ import annotations
+
+import logging
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from fr_core.settings import AppSettings
+
+logger = logging.getLogger("fr_core.metrics")
+
+# Lazy singletons so imports work without prometheus-client installed.
+_COUNTERS: dict | None = None
+_HISTOGRAM: object | None = None
+_WORKER_COUNTERS: dict | None = None
+
+
+def _ingest_metrics():
+    global _COUNTERS, _HISTOGRAM
+    if _COUNTERS is not None:
+        return _COUNTERS, _HISTOGRAM
+    from prometheus_client import Counter, Histogram
+
+    _COUNTERS = Counter(
+        "fr_ingest_http_requests_total",
+        "HTTP requests to fr_ingest",
+        ["method", "path", "status"],
+    )
+    _HISTOGRAM = Histogram(
+        "fr_ingest_http_request_duration_seconds",
+        "HTTP request latency for fr_ingest",
+        ["method", "path"],
+        buckets=(0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    )
+    return _COUNTERS, _HISTOGRAM
+
+
+def _worker_metrics():
+    global _WORKER_COUNTERS
+    if _WORKER_COUNTERS is not None:
+        return _WORKER_COUNTERS
+    from prometheus_client import Counter
+
+    _WORKER_COUNTERS = {
+        "processed": Counter(
+            "fr_worker_messages_processed_total",
+            "Kafka messages processed successfully",
+            ["device_id"],
+        ),
+        "skipped": Counter(
+            "fr_worker_messages_skipped_total",
+            "Kafka messages skipped (malformed or filtered)",
+        ),
+        "events": Counter(
+            "fr_worker_events_committed_total",
+            "Events committed after temporal voting",
+            ["result"],
+        ),
+        "errors": Counter(
+            "fr_worker_processing_errors_total",
+            "Processing failures in fr_worker",
+        ),
+    }
+    return _WORKER_COUNTERS
+
+
+def metrics_enabled(settings: AppSettings) -> bool:
+    return settings.metrics_enabled
+
+
+def observe_http_request(
+    *,
+    method: str,
+    path: str,
+    status_code: int,
+    duration_seconds: float,
+    settings: AppSettings,
+) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        counter, histogram = _ingest_metrics()
+        counter.labels(method=method, path=path, status=str(status_code)).inc()
+        histogram.labels(method=method, path=path).observe(duration_seconds)
+    except Exception:
+        logger.debug("failed to record ingest metrics", exc_info=True)
+
+
+def record_worker_processed(device_id: str, settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["processed"].labels(device_id=device_id).inc()
+    except Exception:
+        logger.debug("failed to record worker processed metric", exc_info=True)
+
+
+def record_worker_skipped(settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["skipped"].inc()
+    except Exception:
+        logger.debug("failed to record worker skipped metric", exc_info=True)
+
+
+def record_worker_event_committed(vote_result: str, settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["events"].labels(result=vote_result).inc()
+    except Exception:
+        logger.debug("failed to record worker event metric", exc_info=True)
+
+
+def record_worker_error(settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["errors"].inc()
+    except Exception:
+        logger.debug("failed to record worker error metric", exc_info=True)
+
+
+def start_worker_metrics_server(settings: AppSettings) -> None:
+    """Expose /metrics on WORKER_METRICS_PORT (default 9101)."""
+    if not metrics_enabled(settings):
+        return
+    try:
+        from prometheus_client import start_http_server
+
+        start_http_server(settings.worker_metrics_port)
+        logger.info("worker metrics listening on port %s", settings.worker_metrics_port)
+    except Exception:
+        logger.warning("failed to start worker metrics server", exc_info=True)
+
+
+def render_prometheus_metrics() -> tuple[bytes, str]:
+    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+    return generate_latest(), CONTENT_TYPE_LATEST

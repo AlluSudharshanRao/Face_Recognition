@@ -23,6 +23,13 @@ from fr_worker import db
 from fr_worker.deps import build_consumer, get_app_settings, get_s3_client
 from fr_worker.events import persist_committed_event
 from fr_ingest.logging_setup import configure_logging
+from fr_core.observability.metrics import (
+    record_worker_error,
+    record_worker_event_committed,
+    record_worker_processed,
+    record_worker_skipped,
+    start_worker_metrics_server,
+)
 
 logger = logging.getLogger("fr_worker")
 
@@ -247,6 +254,7 @@ def _apply_temporal_voting(
     }
 
     if decision.result == VoteResult.COMMIT_MATCH:
+        record_worker_event_committed("commit_match", settings)
         event_id, created = persist_committed_event(session, incoming, decision=decision, match=match)
         detail["event_id"] = str(event_id)
         detail["identity_id"] = str(decision.identity_id)
@@ -261,6 +269,7 @@ def _apply_temporal_voting(
                 dispatcher=dispatcher,
             )
     elif decision.result == VoteResult.COMMIT_UNKNOWN:
+        record_worker_event_committed("commit_unknown", settings)
         event_id, created = persist_committed_event(session, incoming, decision=decision, match=match)
         detail["event_id"] = str(event_id)
         detail["event_created"] = created
@@ -331,6 +340,7 @@ def run(
 ) -> int:
     settings = get_app_settings()
     configure_logging(settings.log_level)
+    start_worker_metrics_server(settings)
 
     group_id = group_id or os.getenv("WORKER_GROUP_ID") or f"fr-worker-{int(time.time())}"
     max_messages = max_messages if max_messages is not None else int(os.getenv("WORKER_MAX_MESSAGES", "0") or "0")
@@ -369,15 +379,22 @@ def run(
                 incoming = FrameIncomingMessage.model_validate(payload)
             except (JSONDecodeError, ValueError):
                 logger.warning("skipping malformed kafka message")
+                record_worker_skipped(settings)
                 consumer.commit(message=msg, asynchronous=False)
                 continue
 
             if request_id_filter and incoming.request_id != request_id_filter:
+                record_worker_skipped(settings)
                 consumer.commit(message=msg, asynchronous=False)
                 continue
 
-            process_incoming(incoming, settings=settings, s3=s3)
+            try:
+                process_incoming(incoming, settings=settings, s3=s3)
+            except Exception:
+                record_worker_error(settings)
+                raise
             consumer.commit(message=msg, asynchronous=False)
+            record_worker_processed(incoming.device_id, settings)
             processed += 1
             logger.info(
                 "processed message",

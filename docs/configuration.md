@@ -48,6 +48,20 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `WORKER_IDLE_TIMEOUT_S` | No | `30` when `MAX_MESSAGES` set | Stop polling after N seconds. |
 | `WORKER_AUTO_OFFSET_RESET` | No | `earliest` | `earliest` or `latest` for new consumer groups. |
 
+### Observability (MLflow, Prometheus)
+
+Install extras: `pip install -e ".[observability]"`. See [Observability how-to](how-to/observability.md).
+
+| Variable | Required | Default | Description |
+| -------- | -------- | ------- | ----------- |
+| `METRICS_ENABLED` | No | `true` | Expose Prometheus metrics from ingest (`/metrics`) and worker (port `WORKER_METRICS_PORT`). |
+| `WORKER_METRICS_PORT` | No | `9101` | Host port for worker Prometheus scrape endpoint. |
+| `MLFLOW_ENABLED` | No | `false` | Log enrollment runs to MLflow when `true`. |
+| `MLFLOW_TRACKING_URI` | No | `http://localhost:5000` | MLflow tracking server URL. |
+| `MLFLOW_EXPERIMENT_NAME` | No | `face-recognition` | MLflow experiment name. |
+| `MLFLOW_S3_ENDPOINT_URL` | No | same as `S3_ENDPOINT` | S3 endpoint for MLflow artifacts (MinIO locally). |
+| `MLFLOW_LOG_MATCHES` | No | `false` | Log each worker match as an MLflow run (verbose). |
+
 ## Worker audit stages
 
 Each processed frame writes rows to `audit_log` with these `stage` values:
@@ -99,4 +113,4 @@ The initial schema creates these tables:
 | `events` | Recognition outcomes and object-storage references for an observed event |
 | `notifications` | Delivery records tied to an `event` |
 | `audit_log` | Stage-by-stage processing trace entries |
-| `feedback` | Human corrections and labeling actions |
+| `feedback` | Human corrections and labeling actions (schema only; [planned implementation](future/feedback-and-retraining.md)) |

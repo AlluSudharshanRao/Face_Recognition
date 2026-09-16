@@ -100,6 +100,29 @@ class AppSettings(DatabaseSettings):
         validation_alias="NOTIFICATION_DESTINATION",
     )
 
+    metrics_enabled: bool = Field(default=True, validation_alias="METRICS_ENABLED")
+    worker_metrics_port: int = Field(default=9101, validation_alias="WORKER_METRICS_PORT")
+
+    mlflow_enabled: bool = Field(default=False, validation_alias="MLFLOW_ENABLED")
+    mlflow_tracking_uri: str = Field(
+        default="http://localhost:5000",
+        validation_alias="MLFLOW_TRACKING_URI",
+    )
+    mlflow_experiment_name: str = Field(
+        default="face-recognition",
+        validation_alias="MLFLOW_EXPERIMENT_NAME",
+    )
+    mlflow_s3_endpoint_url: str | None = Field(
+        default=None,
+        validation_alias="MLFLOW_S3_ENDPOINT_URL",
+        description="S3 endpoint for MLflow artifacts; defaults to S3_ENDPOINT.",
+    )
+    mlflow_log_matches: bool = Field(
+        default=False,
+        validation_alias="MLFLOW_LOG_MATCHES",
+        description="Log each match as an MLflow run (verbose; off by default).",
+    )
+
     @field_validator("notification_channel", mode="before")
     @classmethod
     def _coerce_notification_channel(cls, value: object) -> object:
@@ -135,6 +158,10 @@ class AppSettings(DatabaseSettings):
             "event_cooldown_seconds": str(self.event_cooldown_seconds),
             "notification_channel": self.notification_channel.value,
             "notification_destination": self.notification_destination,
+            "metrics_enabled": str(self.metrics_enabled),
+            "worker_metrics_port": str(self.worker_metrics_port),
+            "mlflow_enabled": str(self.mlflow_enabled),
+            "mlflow_tracking_uri": self.mlflow_tracking_uri,
         }
 
 

@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from contextlib import asynccontextmanager
 
@@ -23,6 +23,7 @@ from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
 from fr_ingest.logging_setup import configure_logging
 from fr_ingest.middleware import RequestContextMiddleware
 from fr_ingest.s3_keys import raw_frame_key
+from fr_core.observability.metrics import render_prometheus_metrics
 
 logger = logging.getLogger("fr_ingest.ingest")
 _bearer = HTTPBearer(auto_error=False)
@@ -50,6 +51,17 @@ def create_app() -> FastAPI:
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/metrics")
+    def metrics() -> Response:
+        try:
+            body, content_type = render_prometheus_metrics()
+        except ImportError:
+            return Response(
+                content=b"# Install observability extras: pip install -e \".[observability]\"\n",
+                media_type="text/plain; version=0.0.4",
+            )
+        return Response(content=body, media_type=content_type)
 
     @app.post("/ingest/frame", status_code=202)
     async def ingest_frame(

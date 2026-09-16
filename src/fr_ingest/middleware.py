@@ -11,6 +11,9 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
 
+from fr_core.observability.metrics import observe_http_request
+from fr_core.settings import get_settings
+
 logger = logging.getLogger("fr_ingest.http")
 
 
@@ -32,8 +35,16 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
             )
             raise
 
-        duration_ms = int((time.perf_counter() - start) * 1000)
+        duration_s = time.perf_counter() - start
+        duration_ms = int(duration_s * 1000)
         response.headers["X-Request-ID"] = request_id
+        observe_http_request(
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            duration_seconds=duration_s,
+            settings=get_settings(),
+        )
         logger.info(
             "request completed",
             extra={

@@ -82,7 +82,7 @@ erDiagram
 | `events` | 6+ | Committed recognition outcomes |
 | `notifications` | 7+ | Delivery audit trail |
 | `audit_log` | 4+ | Per-request pipeline trace |
-| `feedback` | — | Human labels (schema ready; UI later) |
+| `feedback` | — | Human labels (schema only; see [feedback/retraining plan](../future/feedback-and-retraining.md)) |
 
 ## Example: inspect after migrate
 

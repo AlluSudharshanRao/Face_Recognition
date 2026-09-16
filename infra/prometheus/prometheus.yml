@@ -1,0 +1,44 @@
+# Prometheus config for local face-recognition stack.
+# Application metrics are scraped from the host (fr_ingest / fr_worker run outside Compose).
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  # fr_ingest exposes GET /metrics (default port 8000 on host)
+  - job_name: fr_ingest
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["host.docker.internal:8000"]
+        labels:
+          service: fr_ingest
+
+  # fr_worker exposes Prometheus metrics on WORKER_METRICS_PORT (default 9101)
+  - job_name: fr_worker
+    static_configs:
+      - targets: ["host.docker.internal:9101"]
+        labels:
+          service: fr_worker
+
+  # MLflow has no /metrics endpoint; probe /health via blackbox_exporter.
+  - job_name: mlflow
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
+    static_configs:
+      - targets:
+          - http://mlflow:5000/health
+        labels:
+          service: mlflow
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115

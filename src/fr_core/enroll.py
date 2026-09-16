@@ -8,6 +8,7 @@ import uuid
 from pathlib import Path
 
 from fr_core.embeddings import enroll_identity, get_embedder
+from fr_core.observability.mlflow_tracking import log_enroll_run
 from fr_core.settings import AppSettings
 from fr_worker.db import session_scope
 
@@ -35,6 +36,13 @@ def main(argv: list[str] | None = None) -> int:
             model_name=settings.embedding_model_name,
         )
 
+    log_enroll_run(
+        settings=settings,
+        display_name=args.name,
+        image_path=args.image,
+        identity_id=identity_id,
+        image_bytes=len(image_bytes),
+    )
     print(str(identity_id))
     return 0
 

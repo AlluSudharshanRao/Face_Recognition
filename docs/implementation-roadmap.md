@@ -49,3 +49,17 @@ This roadmap matches the staged plan used for development: each stage ends with 
 | Unit tests | `python -m pytest -m unit` |
 
 Copy-paste procedures: [Getting started](getting-started.md), [How-to index](how-to/README.md).
+
+---
+
+## Planned (not started): feedback and retraining
+
+Stages 0–8 do **not** include human feedback APIs, automatic re-embedding, or model retraining. The `feedback` table exists in Postgres (Stage 2 schema only).
+
+| Planned focus | Detail |
+| ------------- | ------ |
+| Feedback API + persistence | Submit confirm/reject/label/ignore on events |
+| Feedback processor | Re-embed, threshold tuning from feedback |
+| Training export + retrain | ONNX/production model lifecycle |
+
+Full specification: **[Feedback and retraining (planned)](future/feedback-and-retraining.md)**.

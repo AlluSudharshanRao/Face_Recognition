@@ -1,4 +1,4 @@
-# Local stack for Stage 1 — Postgres (pgvector), Redis, MinIO, Redpanda (Kafka API).
+# Local stack — Postgres (pgvector), Redis, MinIO, Redpanda, MLflow, Prometheus, Grafana.
 # From repo root:  docker compose -f infra/docker-compose.yml up -d
 # Stop / remove:    docker compose -f infra/docker-compose.yml down
 
@@ -67,6 +67,7 @@ services:
         mc mb --ignore-existing local/frames-crops
         mc mb --ignore-existing local/frames-events
         mc mb --ignore-existing local/models
+        mc mb --ignore-existing local/mlflow
         echo "MinIO buckets ready."
     restart: "no"
 
@@ -124,8 +125,83 @@ services:
         echo "Kafka topic frames.incoming ready."
     restart: "no"
 
+  mlflow:
+    # ghcr.io/mlflow/mlflow is often blocked; install MLflow on first start via pip.
+    image: python:3.12-slim-bookworm
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "5000:5000"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        set -e
+        pip install --no-cache-dir 'setuptools<81' 'mlflow==2.14.1' psycopg2-binary boto3
+        exec mlflow server \
+          --host 0.0.0.0 --port 5000 \
+          --backend-store-uri postgresql://app:app@postgres:5432/mlflow \
+          --default-artifact-root s3://mlflow/artifacts
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/health')",
+        ]
+      interval: 15s
+      timeout: 10s
+      retries: 20
+      start_period: 120s
+
+  blackbox:
+    image: prom/blackbox-exporter:v0.25.0
+    ports:
+      - "9115:9115"
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.enable-lifecycle
+    depends_on:
+      - mlflow
+      - blackbox
+
+  grafana:
+    image: grafana/grafana:11.2.0
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+
 volumes:
   postgres_data:
   redis_data:
   minio_data:
   redpanda_data:
+  prometheus_data:
+  grafana_data:

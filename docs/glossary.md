@@ -19,3 +19,6 @@ Domain and infrastructure terms used across this repository.
 | **`fr_core`** | Shared Python package: settings, schemas, DB models, embeddings, voting, notifications. |
 | **`fr_ingest`** | FastAPI ingestion service (Stage 3). |
 | **`fr_worker`** | Kafka consumer implementing Stages 4–7. |
+| **`feedback`** | Human correction on an event (confirm/reject/label/ignore). Table exists; API and processing loops are [planned](future/feedback-and-retraining.md). |
+| **Re-embedding loop** | Updating `identity_embeddings` from confirmed crops or feedback (not implemented). |
+| **Retraining loop** | Offline train → deploy new model artifact (not implemented). |
