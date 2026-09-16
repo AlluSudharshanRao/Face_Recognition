@@ -36,7 +36,7 @@ echo stage1-verify | mc pipe local/frames-raw/stage1-verify.txt
 mc cat local/frames-raw/stage1-verify.txt | { read -r line; [ "$line" = "stage1-verify" ]; }
 '@
 
-# Reuse the minio/mc image but override its entrypoint.
+# Reuse the pgsty/mc image but override its entrypoint.
 & docker compose -f $ComposeFile run --rm --no-deps --entrypoint /bin/sh minio-init -c $mcScript
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "    OK"

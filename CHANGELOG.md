@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Docs:** [Feedback and retraining (planned)](docs/future/feedback-and-retraining.md) — current gaps, schema reference, proposed Stages 9–12
 - **Observability:** MLflow (MinIO artifacts + Postgres backend), Prometheus, Grafana in Compose; `fr_ingest`/`fr_worker` metrics; optional MLflow on enroll — [how-to](docs/how-to/observability.md)
+- **Infra:** Switch object storage images to community forks `pgsty/minio` and `pgsty/mc` (upstream Hub images no longer published)
 - **Stage 1:** `infra/docker-compose.yml` (Postgres 16 + pgvector, Redis 7, MinIO, Redpanda), init SQL, bucket/topic bootstrap, `infra/verify-stage1.ps1`, [run local stack](docs/how-to/run-local-stack.md)
 - **Stage 2:** Alembic stack, `src/fr_core/db/` ORM models, initial schema migration, [add database migration](docs/how-to/add-database-migration.md)
 - **Stage 3:** `fr_ingest` FastAPI service — `POST /ingest/frame`, JPEG validation, S3 put, Kafka produce, JWT auth, Redis idempotency, [run ingestion API](docs/how-to/run-ingestion-api.md)
