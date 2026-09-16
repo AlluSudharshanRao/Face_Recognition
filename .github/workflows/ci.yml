@@ -20,8 +20,9 @@ jobs:
         run: |
           python -m pytest -m unit
 
+  # Compose images are Linux-only; Windows runners pull windows/amd64 manifests and fail.
   integration-localstack:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     needs: unit
     steps:
       - uses: actions/checkout@v4
@@ -31,22 +32,17 @@ jobs:
       - name: Install
         run: |
           python -m pip install --upgrade pip
-          pip install -e .[test]
+          pip install -e ".[test]"
       - name: Start local stack
-        run: |
-          docker compose -f infra/docker-compose.yml up -d
+        run: docker compose -f infra/docker-compose.yml up -d
       - name: Verify Stage 1 gate
         shell: pwsh
-        run: |
-          powershell -ExecutionPolicy Bypass -File infra/verify-stage1.ps1
+        run: ./infra/verify-stage1.ps1
       - name: Alembic migrations
-        shell: pwsh
         run: |
-          copy .env.example .env
+          cp .env.example .env
           python -m alembic upgrade head
       - name: Integration tests
-        shell: pwsh
         run: |
-          copy .env.example .env
+          cp .env.example .env
           python -m pytest -m integration
-
