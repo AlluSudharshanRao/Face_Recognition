@@ -11,7 +11,7 @@ from confluent_kafka import Consumer, KafkaException
 
 from fr_core.db.models import AuditStatus
 from fr_core.embeddings import get_embedder, search_best_match
-from fr_core.embeddings.embedder import Embedder
+from fr_core.embeddings.embedder import Embedder, FaceNotFoundError
 from fr_core.embeddings.match import MatchResult
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
@@ -93,7 +93,10 @@ def _match_identity(
 ) -> MatchResult | None:
     """Embed frame and search pgvector; write stage5 audit rows."""
     if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_MATCH):
-        vector = embedder.embed(body)
+        try:
+            vector = embedder.embed(body)
+        except FaceNotFoundError:
+            return None
         return search_best_match(
             session,
             vector,
@@ -110,7 +113,25 @@ def _match_identity(
         detail_json={"s3_key": incoming.s3_key},
     )
 
-    vector = embedder.embed(body)
+    try:
+        vector = embedder.embed(body)
+    except FaceNotFoundError as exc:
+        db.write_audit(
+            session,
+            request_id=incoming.request_id,
+            stage=STAGE_MATCH,
+            status=AuditStatus.SUCCEEDED,
+            message="no face detected",
+            detail_json={
+                "s3_key": incoming.s3_key,
+                "matched": False,
+                "no_face": True,
+                "model_name": settings.embedding_model_name,
+                "reason": str(exc),
+            },
+        )
+        return None
+
     match = search_best_match(
         session,
         vector,
@@ -356,6 +377,7 @@ def run(
     consumer = build_consumer(settings, group_id=group_id, auto_offset_reset=auto_offset_reset)
     consumer.subscribe([settings.kafka_topic_frames_incoming])
     s3 = get_s3_client(settings)
+    embedder = get_embedder(settings)
 
     processed = 0
     deadline = time.time() + idle_timeout_s if idle_timeout_s is not None else None
@@ -389,7 +411,7 @@ def run(
                 continue
 
             try:
-                process_incoming(incoming, settings=settings, s3=s3)
+                process_incoming(incoming, settings=settings, s3=s3, embedder=embedder)
             except Exception:
                 record_worker_error(settings)
                 raise

@@ -2,22 +2,26 @@
 
 ## Purpose
 
-Answer **who is in the frame?** by comparing a face embedding against enrolled identities in PostgreSQL using **pgvector** cosine distance. Local development uses a **deterministic hash embedder** (no ONNX) so tests are stable without GPU models.
+Answer **who is in the frame?** by comparing a face embedding against enrolled identities in PostgreSQL using **pgvector** cosine distance. Local CI uses a **deterministic hash embedder**; production-like local runs can switch to **InsightFace** (`EMBEDDING_BACKEND=insightface`).
 
 ## Gate
 
 | Scenario | Expected |
 | -------- | -------- |
 | Enroll reference image | Row in `identities` + `identity_embeddings` |
-| Ingest **same** bytes | `stage5.match` → `matched: true` with correct `identity_id` |
-| Ingest **different** bytes | `matched: false` (below `MATCH_MIN_SIMILARITY`) |
+| Ingest **same** bytes (stub) / same face (InsightFace) | `stage5.match` → `matched: true` with correct `identity_id` |
+| Ingest **different** bytes / different person | `matched: false` (below `MATCH_MIN_SIMILARITY`) |
+| No face (InsightFace only) | `stage5.match` → `no_face: true`, treated as unknown |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  body[JPEG bytes] --> embed[DeterministicEmbedder]
-  embed --> vec[128-d vector]
+  body[JPEG bytes] --> factory[get_embedder]
+  factory --> stub[DeterministicEmbedder]
+  factory --> ifa[InsightFaceEmbedder]
+  stub --> vec[512-d vector]
+  ifa --> vec
   vec --> search[search_best_match]
   search --> pg[(identity_embeddings)]
 ```
@@ -32,7 +36,7 @@ sequenceDiagram
 
   W->>W: stage5.match STARTED
   W->>E: embed(jpeg_bytes)
-  E-->>W: unit vector[128]
+  E-->>W: unit vector[512]
   W->>PG: ORDER BY embedding <=> query LIMIT 1
   PG-->>W: best identity + distance
   alt similarity >= MATCH_MIN_SIMILARITY
@@ -94,17 +98,19 @@ Only **active** identities participate (`identity_status = active`).
 
 | Variable | Default | Notes |
 | -------- | ------- | ----- |
-| `EMBEDDING_DIM` | 128 | Must match migration `Vector(128)` |
+| `EMBEDDING_BACKEND` | `deterministic` | `deterministic` or `insightface` (`pip install -e ".[ml]"`) |
+| `EMBEDDING_DIM` | 512 | Must match migration `Vector(512)` |
 | `EMBEDDING_MODEL_NAME` | `deterministic-v1` | Tag on embedding rows |
-| `MATCH_MIN_SIMILARITY` | 0.92 | Tune false accept/reject tradeoff |
+| `EMBEDDING_INSIGHTFACE_MODEL` | `buffalo_l` | InsightFace pack name |
+| `MATCH_MIN_SIMILARITY` | 0.92 | Use ~0.40 for InsightFace |
 
 ## Production note
 
-Replace `DeterministicEmbedder` with ONNX/InsightFace in `get_embedder()` without changing:
+Switch backends via `get_embedder()` / `EMBEDDING_BACKEND` without changing:
 
 - Kafka message shape
 - S3 key layout  
-- `identity_embeddings.model_name` versioning strategy
+- `identity_embeddings.model_name` versioning strategy (re-enroll when changing models)
 
 ## SQL: inspect embeddings
 

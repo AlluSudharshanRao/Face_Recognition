@@ -15,8 +15,8 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from fr_core.db.metadata import metadata
 
-# Default embedding dimension for Stage 5 (deterministic stub; ONNX models may differ later).
-DEFAULT_EMBEDDING_DIM = 128
+# Default embedding dimension (InsightFace buffalo_* = 512; deterministic stub uses same width).
+DEFAULT_EMBEDDING_DIM = 512
 
 
 def _pg_enum(enum_cls: type[enum.Enum], name: str) -> Enum:

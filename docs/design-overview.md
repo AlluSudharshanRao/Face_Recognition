@@ -124,7 +124,8 @@ Idempotency: each audit stage skips if a prior `succeeded` row exists for the sa
 | pgvector enroll/match (deterministic stub embedder) | Done |
 | Temporal voting + events | Done |
 | Notification persistence (log channel) | Done |
-| ONNX / real face detector, production push/SMS | Not yet |
+| Optional InsightFace real embedder (`EMBEDDING_BACKEND=insightface`) | Done |
+| ONNX sync from `S3_BUCKET_MODELS`, production push/SMS | Not yet |
 | Feedback API, re-embedding loop, model retraining | Schema only — [planned doc](future/feedback-and-retraining.md) |
 | MLflow + Prometheus + Grafana (local) | [Observability how-to](how-to/observability.md) |
 

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import argparse
 import sys
-import uuid
 from pathlib import Path
 
 from fr_core.embeddings import enroll_identity, get_embedder
+from fr_core.embeddings.embedder import FaceNotFoundError
 from fr_core.observability.mlflow_tracking import log_enroll_run
 from fr_core.settings import AppSettings
 from fr_worker.db import session_scope
@@ -27,14 +27,18 @@ def main(argv: list[str] | None = None) -> int:
     image_bytes = args.image.read_bytes()
     embedder = get_embedder(settings)
 
-    with session_scope() as session:
-        identity_id = enroll_identity(
-            session,
-            display_name=args.name,
-            image_bytes=image_bytes,
-            embedder=embedder,
-            model_name=settings.embedding_model_name,
-        )
+    try:
+        with session_scope() as session:
+            identity_id = enroll_identity(
+                session,
+                display_name=args.name,
+                image_bytes=image_bytes,
+                embedder=embedder,
+                model_name=settings.embedding_model_name,
+            )
+    except FaceNotFoundError as exc:
+        print(f"enroll failed: {exc}", file=sys.stderr)
+        return 2
 
     log_enroll_run(
         settings=settings,

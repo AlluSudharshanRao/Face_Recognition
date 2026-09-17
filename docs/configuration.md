@@ -29,9 +29,12 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity for application code. |
 | `INGEST_MAX_UPLOAD_BYTES` | No | `5242880` | Max allowed JPEG upload size (bytes). |
 | `INGEST_IDEMPOTENCY_TTL_SECONDS` | No | `86400` | Redis cache TTL for `Idempotency-Key` replays. |
-| `EMBEDDING_DIM` | No | `128` | Face embedding vector size (must match DB migration). |
+| `EMBEDDING_BACKEND` | No | `deterministic` | `deterministic` (stub) or `insightface` (requires `.[ml]`). |
+| `EMBEDDING_DIM` | No | `512` | Face embedding vector size (must match DB `vector(512)`). |
 | `EMBEDDING_MODEL_NAME` | No | `deterministic-v1` | Model tag stored with each enrolled embedding. |
-| `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity (0–1) to accept a known identity match. |
+| `EMBEDDING_INSIGHTFACE_MODEL` | No | `buffalo_l` | InsightFace model pack when backend is `insightface`. |
+| `EMBEDDING_DET_SIZE` | No | `640` | Detector input size for InsightFace. |
+| `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). |
 | `VOTE_WINDOW_SIZE` | No | `5` | Max recent votes stored per device/camera in Redis. |
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
 | `VOTE_MIN_MATCHES` | No | `3` | Agreeing votes required before committing an event. |

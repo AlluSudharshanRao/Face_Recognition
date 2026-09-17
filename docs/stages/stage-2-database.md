@@ -78,7 +78,7 @@ erDiagram
 | Table | Used from stage | Purpose |
 | ----- | --------------- | ------- |
 | `identities` | 5+ | Enrolled people |
-| `identity_embeddings` | 5+ | pgvector (128-dim default) |
+| `identity_embeddings` | 5+ | pgvector (512-dim default) |
 | `events` | 6+ | Committed recognition outcomes |
 | `notifications` | 7+ | Delivery audit trail |
 | `audit_log` | 4+ | Per-request pipeline trace |

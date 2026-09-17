@@ -211,9 +211,9 @@ Enum(enum_cls, name=name, values_callable=lambda members: [m.value for m in memb
 
 **Root cause:** Stage 5 gate is “enroll + match + reject,” not “production accuracy.”
 
-**Solution:** `DeterministicEmbedder` — SHA256-derived unit vectors, stable for CI. Same image bytes → same vector. Documented as **stub** in [stage-5](stages/stage-5-embeddings.md).
+**Solution:** `DeterministicEmbedder` — SHA256-derived unit vectors, stable for CI. Same image bytes → same vector. Documented as **stub** in [stage-5](stages/stage-5-embeddings.md). For real faces set `EMBEDDING_BACKEND=insightface` after `pip install -e ".[ml]"`.
 
-**Prevention:** Swap `get_embedder()` implementation later; keep `EMBEDDING_MODEL_NAME` and migration dimension contract stable.
+**Prevention:** Keep contracts stable (`Embedder` protocol, `EMBEDDING_MODEL_NAME`, `vector(512)`); re-enroll when switching models.
 
 ---
 

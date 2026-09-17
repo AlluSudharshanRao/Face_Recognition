@@ -75,15 +75,31 @@ class AppSettings(DatabaseSettings):
     jwt_audience: str | None = Field(default=None, validation_alias="JWT_AUDIENCE")
     jwt_issuer: str | None = Field(default=None, validation_alias="JWT_ISSUER")
 
-    embedding_dim: int = Field(default=128, validation_alias="EMBEDDING_DIM")
+    embedding_backend: str = Field(
+        default="deterministic",
+        validation_alias="EMBEDDING_BACKEND",
+        description="Embedding provider: deterministic (CI/stub) or insightface (real faces).",
+    )
+    embedding_dim: int = Field(default=512, validation_alias="EMBEDDING_DIM")
     embedding_model_name: str = Field(
         default="deterministic-v1",
         validation_alias="EMBEDDING_MODEL_NAME",
     )
+    embedding_insightface_model: str = Field(
+        default="buffalo_l",
+        validation_alias="EMBEDDING_INSIGHTFACE_MODEL",
+        description="InsightFace model pack name (buffalo_l, buffalo_s, …).",
+    )
+    embedding_det_size: int = Field(
+        default=640,
+        validation_alias="EMBEDDING_DET_SIZE",
+        description="InsightFace detector input size (square).",
+    )
     match_min_similarity: float = Field(
         default=0.92,
         validation_alias="MATCH_MIN_SIMILARITY",
-        description="Minimum cosine similarity (0–1) to accept a known identity match.",
+        description="Minimum cosine similarity (0–1) to accept a known identity match. "
+        "Use ~0.40 for InsightFace; ~0.92 for the deterministic stub.",
     )
 
     vote_window_size: int = Field(default=5, validation_alias="VOTE_WINDOW_SIZE")
@@ -150,6 +166,7 @@ class AppSettings(DatabaseSettings):
             "log_level": self.log_level,
             "ingest_max_upload_bytes": str(self.ingest_max_upload_bytes),
             "ingest_idempotency_ttl_seconds": str(self.ingest_idempotency_ttl_seconds),
+            "embedding_backend": self.embedding_backend,
             "embedding_model_name": self.embedding_model_name,
             "embedding_dim": str(self.embedding_dim),
             "match_min_similarity": str(self.match_min_similarity),
