@@ -1,6 +1,8 @@
 # Multi-identity doorbell video (planned)
 
-Planning document for evolving the current **single-face JPEG** pipeline into **doorbell wake → short video burst → multiple people detected and matched**. **Not implemented yet.**
+Planning document for evolving the current **single-face JPEG** pipeline into **doorbell wake → short video burst → multiple people detected and matched**.
+
+**Phase 1 (in progress on this branch):** `embed_all` + per-face match + `faces` on the result API. Voting/events/notify still use the **primary** (largest) face only.
 
 **Related:** [Design overview](../design-overview.md) · [Architecture](../architecture.md) · [Stage 5 embeddings](../stages/stage-5-embeddings.md) · [Temporal voting](../how-to/temporal-voting.md) · [Feedback and retraining (planned)](feedback-and-retraining.md)
 
@@ -104,4 +106,9 @@ RTSP/WebRTC into the worker needs a media server, long-lived consumers, and diff
 
 ## Status
 
-**Planned only** — no code for `embed_all`, `visit_id`, multi-identity events, or per-track voting yet.
+| Phase | Status |
+| ----- | ------ |
+| **1** Multi-face stills (`embed_all`, `faces` on result) | Implemented on branch `feature/multi-identity-phase1` |
+| **2** Visit / session IDs + one notify | Not started |
+| **3** Tracking across frames | Not started |
+| **4** Clip / crops / GPU | Not started |

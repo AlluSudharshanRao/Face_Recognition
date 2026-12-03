@@ -87,11 +87,29 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
   "display_name": "Alice",
   "similarity": 0.95,
   "no_face": false,
-  "model_name": "deterministic-v1"
+  "model_name": "deterministic-v1",
+  "face_count": 2,
+  "faces": [
+    {
+      "bbox": [10.0, 20.0, 110.0, 140.0],
+      "quality": 0.98,
+      "matched": true,
+      "identity_id": "...",
+      "display_name": "Alice",
+      "similarity": 0.95
+    },
+    {
+      "bbox": [200.0, 30.0, 280.0, 130.0],
+      "quality": 0.81,
+      "matched": false
+    }
+  ]
 }
 ```
 
 `match_status` is one of: `pending`, `matched`, `unknown`, `no_face`.
+
+Top-level `matched` / `identity_id` / `similarity` describe the **primary** face (largest bbox). `faces` lists every detected face in the frame (Phase 1 multi-face; voting/notify still use primary only).
 
 ### `POST /ingest/frame`
 
@@ -147,13 +165,25 @@ May be `200` when match finished, or `202` with `match_status: "timeout"`:
   "display_name": "Alice",
   "similarity": 0.95,
   "no_face": false,
-  "model_name": "deterministic-v1"
+  "model_name": "deterministic-v1",
+  "face_count": 1,
+  "faces": [
+    {
+      "bbox": [0.0, 0.0, 1.0, 1.0],
+      "quality": 1.0,
+      "matched": true,
+      "identity_id": "...",
+      "display_name": "Alice",
+      "similarity": 0.95
+    }
+  ]
 }
 ```
 
 - `request_id` — server-assigned frame ID used by the audit log, Kafka message, and worker. The `X-Request-ID` header correlates the HTTP attempt.
 - `s3_key` — object key in `S3_BUCKET_RAW` (see [S3 key layout](s3-key-layout.md)).
-- `matched` / `match_status` — per-frame recognition result from the worker (not the multi-frame voting event).
+- `matched` / `match_status` — primary-face recognition result from the worker (not the multi-frame voting event).
+- `faces` / `face_count` — all faces matched in that JPEG when the worker used multi-face embed.
 #### Error responses
 
 | Status | When | Example `detail` |

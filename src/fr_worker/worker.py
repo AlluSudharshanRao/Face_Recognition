@@ -11,7 +11,7 @@ from confluent_kafka import Consumer, KafkaException
 
 from fr_core.db.models import AuditStatus
 from fr_core.embeddings import get_embedder, search_best_match
-from fr_core.embeddings.embedder import Embedder, FaceNotFoundError
+from fr_core.embeddings.embedder import Embedder, FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.match import MatchResult
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
@@ -113,69 +113,87 @@ def _write_no_face_match(
             "s3_key": incoming.s3_key,
             "matched": False,
             "no_face": True,
+            "face_count": 0,
+            "faces": [],
             "model_name": model_name,
             "reason": reason,
         },
     )
 
 
-def _persist_match_from_vector(
+def _face_audit_entry(face: FaceEmbedding, match: MatchResult | None) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "bbox": list(face.bbox),
+        "quality": float(face.quality),
+        "matched": match is not None,
+    }
+    if match is not None:
+        entry["identity_id"] = str(match.identity_id)
+        entry["display_name"] = match.display_name
+        entry["similarity"] = match.similarity
+    return entry
+
+
+def _persist_match_from_faces(
     incoming: FrameIncomingMessage,
     *,
     settings: AppSettings,
     session: Any,
-    vector: list[float],
+    faces: list[FaceEmbedding],
     model_name: str,
 ) -> MatchResult | None:
-    """Search pgvector and write stage5 audit rows (embedding already computed)."""
+    """Search pgvector for each face; audit lists all; return primary (largest) match."""
     db.write_audit(
         session,
         request_id=incoming.request_id,
         stage=STAGE_MATCH,
         status=AuditStatus.STARTED,
         message="embedding search started",
-        detail_json={"s3_key": incoming.s3_key},
+        detail_json={"s3_key": incoming.s3_key, "face_count": len(faces)},
     )
 
-    match = search_best_match(
-        session,
-        vector,
-        model_name=model_name,
-        min_similarity=settings.match_min_similarity,
-    )
-
-    if match is None:
-        db.write_audit(
+    face_entries: list[dict[str, Any]] = []
+    primary_match: MatchResult | None = None
+    for i, face in enumerate(faces):
+        match = search_best_match(
             session,
-            request_id=incoming.request_id,
-            stage=STAGE_MATCH,
-            status=AuditStatus.SUCCEEDED,
-            message="no match above threshold (unknown)",
-            detail_json={
-                "s3_key": incoming.s3_key,
-                "matched": False,
-                "model_name": model_name,
-                "min_similarity": settings.match_min_similarity,
-            },
+            face.embedding,
+            model_name=model_name,
+            min_similarity=settings.match_min_similarity,
         )
-        return None
+        face_entries.append(_face_audit_entry(face, match))
+        if i == 0:
+            primary_match = match
+
+    detail: dict[str, Any] = {
+        "s3_key": incoming.s3_key,
+        "matched": primary_match is not None,
+        "model_name": model_name,
+        "min_similarity": settings.match_min_similarity,
+        "face_count": len(faces),
+        "faces": face_entries,
+    }
+    if primary_match is not None:
+        detail["identity_id"] = str(primary_match.identity_id)
+        detail["display_name"] = primary_match.display_name
+        detail["similarity"] = primary_match.similarity
+        message = "matched known identity"
+        if len(faces) > 1:
+            message = f"matched primary of {len(faces)} faces"
+    else:
+        message = "no match above threshold (unknown)"
+        if len(faces) > 1:
+            message = f"no primary match among {len(faces)} faces"
 
     db.write_audit(
         session,
         request_id=incoming.request_id,
         stage=STAGE_MATCH,
         status=AuditStatus.SUCCEEDED,
-        message="matched known identity",
-        detail_json={
-            "s3_key": incoming.s3_key,
-            "matched": True,
-            "identity_id": str(match.identity_id),
-            "display_name": match.display_name,
-            "similarity": match.similarity,
-            "model_name": model_name,
-        },
+        message=message,
+        detail_json=detail,
     )
-    return match
+    return primary_match
 
 
 def _dispatch_notification(
@@ -366,7 +384,10 @@ def process_incoming(
     if pending_body is not None:
         model_name = embedder.model_name
         try:
-            vector = embedder.embed(pending_body)
+            faces = embedder.embed_all(
+                pending_body,
+                max_faces=settings.embed_max_faces_per_frame,
+            )
         except FaceNotFoundError as exc:
             with db.session_scope() as session:
                 _write_no_face_match(session, incoming, model_name=model_name, reason=str(exc))
@@ -378,8 +399,8 @@ def process_incoming(
             return
 
         with db.session_scope() as session:
-            match = _persist_match_from_vector(
-                incoming, settings=settings, session=session, vector=vector, model_name=model_name,
+            match = _persist_match_from_faces(
+                incoming, settings=settings, session=session, faces=faces, model_name=model_name,
             )
             decision = _apply_temporal_voting(
                 incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,

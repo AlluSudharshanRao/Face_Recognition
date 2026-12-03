@@ -113,6 +113,12 @@ class AppSettings(DatabaseSettings):
         description="Minimum cosine similarity (0–1) to accept a known identity match. "
         "Use ~0.40 for InsightFace; ~0.92 for the deterministic stub.",
     )
+    embed_max_faces_per_frame: int = Field(
+        default=5,
+        gt=0,
+        validation_alias="EMBED_MAX_FACES_PER_FRAME",
+        description="Max faces to embed/match per JPEG (InsightFace multi-face Phase 1).",
+    )
 
     vote_window_size: int = Field(default=5, gt=0, validation_alias="VOTE_WINDOW_SIZE")
     vote_window_seconds: int = Field(default=30, gt=0, validation_alias="VOTE_WINDOW_SECONDS")

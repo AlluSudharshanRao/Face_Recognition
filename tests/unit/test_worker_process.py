@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from fr_core.db.models import AuditStatus
-from fr_core.embeddings.embedder import FaceNotFoundError
+from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
 from fr_worker import db
@@ -86,9 +86,11 @@ def test_process_incoming_writes_started_and_succeeded(
     # Deliberately differs from settings.embedding_model_name default to catch regressions.
     embedder.model_name = "insightface-buffalo_l"
     if no_face:
-        embedder.embed.side_effect = FaceNotFoundError("no face")
+        embedder.embed_all.side_effect = FaceNotFoundError("no face")
     else:
-        embedder.embed.return_value = [0.0] * 512
+        embedder.embed_all.return_value = [
+            FaceEmbedding(bbox=[0.0, 0.0, 1.0, 1.0], embedding=[0.0] * 512, quality=1.0),
+        ]
 
     captured: dict[str, Any] = {}
 

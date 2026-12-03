@@ -71,3 +71,19 @@ def test_get_embedder_rejects_unknown_backend() -> None:
 @pytest.mark.unit
 def test_face_not_found_is_exception() -> None:
     assert issubclass(FaceNotFoundError, Exception)
+
+
+@pytest.mark.unit
+def test_deterministic_embed_all_single_face() -> None:
+    embedder = DeterministicEmbedder(dim=512)
+    faces = embedder.embed_all(b"face-bytes", max_faces=5)
+    assert len(faces) == 1
+    assert faces[0].quality == 1.0
+    assert faces[0].bbox == [0.0, 0.0, 1.0, 1.0]
+    assert faces[0].embedding == embedder.embed(b"face-bytes")
+
+
+@pytest.mark.unit
+def test_deterministic_embed_all_respects_max_faces_zero() -> None:
+    embedder = DeterministicEmbedder(dim=512)
+    assert embedder.embed_all(b"face-bytes", max_faces=0) == []

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Embeddings:** Optional InsightFace backend (`EMBEDDING_BACKEND=insightface`, `pip install -e ".[ml]"`); pgvector dim widened to 512; deterministic stub remains CI default
 - **Docs:** Registration expose guide (LAN + Cloudflare Tunnel), HTTP API identities section, getting-started/config/stages aligned; [register identities](docs/how-to/register-identities.md)
 - **Docs:** [Multi-identity doorbell video (planned)](docs/future/multi-identity-video.md) — wake → frame burst → multi-face track/match → one visit notify
+- **Multi-face stills (Phase 1):** `embed_all()` on embedders; worker matches up to `EMBED_MAX_FACES_PER_FRAME` faces per JPEG; ingest result includes `faces` / `face_count` (primary fields unchanged for voting)
 - **Docs:** [Feedback and retraining (planned)](docs/future/feedback-and-retraining.md) — current gaps, schema reference, proposed Stages 9–12
 - **Observability:** MLflow (MinIO artifacts + Postgres backend), Prometheus, Grafana in Compose; `fr_ingest`/`fr_worker` metrics; optional MLflow on enroll — [how-to](docs/how-to/observability.md)
 - **Infra:** Switch object storage images to community forks `pgsty/minio` and `pgsty/mc` (upstream Hub images no longer published)

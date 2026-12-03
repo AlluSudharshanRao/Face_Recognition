@@ -37,6 +37,7 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `EMBEDDING_INSIGHTFACE_MODEL` | No | `buffalo_l` | InsightFace model pack when backend is `insightface`. |
 | `EMBEDDING_DET_SIZE` | No | `640` | Detector input size for InsightFace. |
 | `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). |
+| `EMBED_MAX_FACES_PER_FRAME` | No | `5` | Max faces to embed/match per JPEG (multi-face Phase 1). |
 | `VOTE_WINDOW_SIZE` | No | `5` | Max recent votes stored per device/camera in Redis. |
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
 | `VOTE_MIN_MATCHES` | No | `3` | Agreeing votes required before committing an event. |

@@ -20,6 +20,12 @@ def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
         match_status = "matched"
     else:
         match_status = "unknown"
+    faces = detail.get("faces")
+    if not isinstance(faces, list):
+        faces = []
+    face_count = detail.get("face_count")
+    if face_count is None:
+        face_count = len(faces)
     return {
         "match_status": match_status,
         "matched": matched,
@@ -28,6 +34,8 @@ def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
         "similarity": detail.get("similarity"),
         "no_face": no_face,
         "model_name": detail.get("model_name"),
+        "face_count": int(face_count),
+        "faces": faces,
     }
 
 

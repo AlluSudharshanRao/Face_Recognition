@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from fr_core.embeddings.embedder import FaceNotFoundError, _l2_normalize
+from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError, _l2_normalize
 
 logger = logging.getLogger("fr_core.embeddings.insightface")
 
@@ -14,7 +14,7 @@ INSIGHTFACE_EMBEDDING_DIM = 512
 
 
 class InsightFaceEmbedder:
-    """Detect the largest face and return an L2-normalized recognition embedding."""
+    """Detect faces and return L2-normalized recognition embeddings."""
 
     def __init__(
         self,
@@ -58,21 +58,43 @@ class InsightFaceEmbedder:
         return self._model_name
 
     def embed(self, image_bytes: bytes) -> list[float]:
+        faces = self.embed_all(image_bytes, max_faces=1)
+        return faces[0].embedding
+
+    def embed_all(self, image_bytes: bytes, *, max_faces: int = 5) -> list[FaceEmbedding]:
         arr = self._np.frombuffer(image_bytes, dtype=self._np.uint8)
         img = self._cv2.imdecode(arr, self._cv2.IMREAD_COLOR)
         if img is None:
             raise FaceNotFoundError("could not decode image bytes as a color JPEG/PNG")
 
-        faces = self._app.get(img)
-        if not faces:
+        detected = self._app.get(img)
+        if not detected:
             raise FaceNotFoundError("no face detected in image")
 
-        # Largest face by bbox area.
-        face = max(faces, key=lambda f: float((f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1])))
-        emb = face.normed_embedding
-        if emb is None:
-            emb = face.embedding
-        vec = [float(x) for x in emb]
-        if len(vec) != self._dim:
-            raise RuntimeError(f"unexpected embedding dim {len(vec)}; expected {self._dim}")
-        return _l2_normalize(vec)
+        def _area(face: Any) -> float:
+            bbox = face.bbox
+            return float((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
+
+        ordered = sorted(detected, key=_area, reverse=True)
+        if max_faces > 0:
+            ordered = ordered[:max_faces]
+
+        results: list[FaceEmbedding] = []
+        for face in ordered:
+            emb = face.normed_embedding
+            if emb is None:
+                emb = face.embedding
+            vec = [float(x) for x in emb]
+            if len(vec) != self._dim:
+                raise RuntimeError(f"unexpected embedding dim {len(vec)}; expected {self._dim}")
+            bbox = [float(x) for x in face.bbox]
+            det_score = float(getattr(face, "det_score", 0.0) or 0.0)
+            quality = det_score if det_score > 0 else min(1.0, _area(face) / 100_000.0)
+            results.append(
+                FaceEmbedding(
+                    bbox=bbox,
+                    embedding=_l2_normalize(vec),
+                    quality=quality,
+                )
+            )
+        return results
