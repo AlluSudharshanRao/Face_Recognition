@@ -58,9 +58,9 @@ curl.exe -X POST "http://localhost:8000/identities/register" `
   -F "frame=@C:\photos\alice.jpg;type=image/jpeg"
 ```
 
-### `GET /tools/register`
+### `GET` / `POST /tools/register`
 
-Static laptop webcam page: capture one JPEG and `POST /identities/register`. How-to: [Register identities](../how-to/register-identities.md#live-capture-laptop-camera).
+Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED` (auto-on only when `AUTH_MODE=disabled`). How-to: [Register identities](../how-to/register-identities.md#live-capture-laptop-camera).
 
 ### `GET /healthz`
 
@@ -74,7 +74,7 @@ Liveness probe.
 
 ### `GET /ingest/result/{request_id}`
 
-Poll the worker match outcome for a frame that was already accepted.
+Poll the worker match outcome for a frame that was already accepted. Uses the same JWT gate as `POST /ingest/frame` when `AUTH_MODE=required`.
 
 **Response `200`:**
 

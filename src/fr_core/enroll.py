@@ -34,7 +34,7 @@ def main(argv: list[str] | None = None) -> int:
                 display_name=args.name,
                 image_bytes=image_bytes,
                 embedder=embedder,
-                model_name=settings.embedding_model_name,
+                model_name=embedder.model_name,
             )
     except FaceNotFoundError as exc:
         print(f"enroll failed: {exc}", file=sys.stderr)

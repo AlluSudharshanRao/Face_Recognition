@@ -27,7 +27,7 @@ from fr_ingest.idempotency import IdempotencyStore, IdempotentResult
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
 from fr_ingest.logging_setup import configure_logging
 from fr_ingest.middleware import RequestContextMiddleware
-from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome
+from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.s3_keys import raw_frame_key
 
 logger = logging.getLogger("fr_ingest.ingest")
@@ -39,6 +39,25 @@ def get_jwt_claims(
     credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
 ) -> dict[str, Any] | None:
     return _require_auth(settings, credentials)
+
+
+def _assert_device_claim(claims: dict[str, Any] | None, device_id: str) -> None:
+    """If the JWT carries device_id, it must match the form field."""
+    if not claims:
+        return
+    claimed = claims.get("device_id")
+    if claimed is None:
+        return
+    if str(claimed) != device_id:
+        raise HTTPException(status_code=403, detail="token device_id does not match form device_id")
+
+
+def _require_tools_register(settings: AppSettings) -> None:
+    if not settings.is_tools_register_enabled():
+        raise HTTPException(
+            status_code=403,
+            detail="tools register disabled (set TOOLS_REGISTER_ENABLED=true or AUTH_MODE=disabled)",
+        )
 
 
 @asynccontextmanager
@@ -59,18 +78,20 @@ def create_app() -> FastAPI:
         return {"status": "ok"}
 
     @app.get("/tools/register")
-    def register_webcam_page() -> FileResponse:
+    def register_webcam_page(settings: AppSettings = Depends(get_app_settings)) -> FileResponse:
         """Laptop webcam capture UI (no admin token in the browser)."""
+        _require_tools_register(settings)
         page = Path(__file__).resolve().parent / "static" / "register.html"
         return FileResponse(page, media_type="text/html; charset=utf-8")
 
     @app.post("/tools/register", status_code=201)
     def register_webcam_submit(
-        display_name: str = Form(...),
+        display_name: str = Form(..., min_length=1, max_length=200),
         frame: UploadFile = File(...),
         settings: AppSettings = Depends(get_app_settings),
     ) -> dict[str, Any]:
-        """Same-origin capture submit — skips client admin token (URL is private)."""
+        """Same-origin capture submit when tools register is enabled."""
+        _require_tools_register(settings)
         return register_person(display_name=display_name, frame=frame, settings=settings)
 
     @app.get("/metrics")
@@ -85,15 +106,18 @@ def create_app() -> FastAPI:
         return Response(content=body, media_type=content_type)
 
     @app.get("/ingest/result/{request_id}")
-    def ingest_result(request_id: str) -> dict[str, Any]:
-        """Poll match outcome for a previously accepted frame."""
+    def ingest_result(
+        request_id: str,
+        _claims: dict[str, Any] | None = Depends(get_jwt_claims),
+    ) -> dict[str, Any]:
+        """Poll match outcome for a previously accepted frame (same JWT gate as ingest)."""
         outcome = fetch_match_outcome(request_id)
         if outcome is None:
             return {"request_id": request_id, "match_status": "pending", "matched": False}
         return {"request_id": request_id, **outcome}
 
     @app.post("/ingest/frame")
-    def ingest_frame(
+    async def ingest_frame(
         request: Request,
         device_id: str = Form(...),
         camera_name: str = Form(...),
@@ -108,7 +132,7 @@ def create_app() -> FastAPI:
         frame: UploadFile = File(...),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         settings: AppSettings = Depends(get_app_settings),
-        _claims: dict[str, Any] | None = Depends(get_jwt_claims),
+        claims: dict[str, Any] | None = Depends(get_jwt_claims),
         store: IdempotencyStore = Depends(get_idempotency_store),
         s3: Any = Depends(get_s3_client),
         producer: Any = Depends(get_kafka_producer),
@@ -117,6 +141,7 @@ def create_app() -> FastAPI:
         camera_name = camera_name.strip()
         if not device_id or not camera_name:
             raise HTTPException(status_code=422, detail="device_id and camera_name are required")
+        _assert_device_claim(claims, device_id)
         if idempotency_key is not None:
             idempotency_key = idempotency_key.strip()
             if not idempotency_key:
@@ -125,7 +150,7 @@ def create_app() -> FastAPI:
         try:
             lock = store.lock(device_id, idempotency_key) if idempotency_key else nullcontext()
             with lock:
-                return _ingest_frame(
+                return await _ingest_frame(
                     request=request, frame=frame, device_id=device_id, camera_name=camera_name,
                     timestamp_ms=timestamp_ms, location=location, key=idempotency_key,
                     wait_seconds=wait_seconds,
@@ -139,7 +164,7 @@ def create_app() -> FastAPI:
     return app
 
 
-def _ingest_frame(
+async def _ingest_frame(
     *, request: Request, frame: UploadFile, device_id: str, camera_name: str,
     timestamp_ms: int, location: str | None, key: str | None, wait_seconds: int,
     settings: AppSettings,
@@ -147,9 +172,28 @@ def _ingest_frame(
 ) -> JSONResponse:
     cached = store.get(device_id, key) if key else None
     if cached is not None and cached.complete:
-        return _frame_response(cached.request_id, cached.s3_key, wait_seconds=wait_seconds)
+        return await _frame_response(cached.request_id, cached.s3_key, wait_seconds=wait_seconds)
+
     request_id = cached.request_id if cached else request.state.frame_request_id
     log_extra = {"request_id": request_id, "device_id": device_id}
+    s3_key = raw_frame_key(
+        device_id=device_id,
+        camera_name=camera_name,
+        request_id=request_id,
+        timestamp_ms=timestamp_ms,
+    )
+
+    # Reserve request_id under the idempotency key before JPEG I/O so a crash
+    # mid-upload retries with the same id.
+    if key and cached is None:
+        store.put(
+            device_id,
+            key,
+            IdempotentResult(request_id, s3_key, complete=False, fingerprint=None),
+            settings.ingest_idempotency_ttl_seconds,
+        )
+        cached = store.get(device_id, key)
+
     try:
         validated = read_and_validate_jpeg(
             frame.file,
@@ -157,13 +201,6 @@ def _ingest_frame(
         )
     except JpegValidationError as e:
         raise HTTPException(status_code=415, detail=str(e)) from e
-
-    s3_key = raw_frame_key(
-        device_id=device_id,
-        camera_name=camera_name,
-        request_id=request_id,
-        timestamp_ms=timestamp_ms,
-    )
 
     msg = FrameIncomingMessage(
         request_id=request_id,
@@ -177,13 +214,14 @@ def _ingest_frame(
 
     if key:
         fingerprint = hashlib.sha256(msg.model_dump_json().encode() + validated.data).hexdigest()
-        if cached and cached.fingerprint != fingerprint:
+        if cached and cached.fingerprint and cached.fingerprint != fingerprint:
             raise HTTPException(status_code=409, detail="Retry must reuse the original frame and metadata")
-        if cached is None:
-            store.put(
-                device_id, key, IdempotentResult(request_id, s3_key, complete=False, fingerprint=fingerprint),
-                settings.ingest_idempotency_ttl_seconds,
-            )
+        store.put(
+            device_id,
+            key,
+            IdempotentResult(request_id, s3_key, complete=False, fingerprint=fingerprint),
+            settings.ingest_idempotency_ttl_seconds,
+        )
 
     try:
         s3.upload_fileobj(
@@ -219,7 +257,7 @@ def _ingest_frame(
         store.put(
             device_id,
             key,
-            IdempotentResult(request_id=request_id, s3_key=s3_key),
+            IdempotentResult(request_id=request_id, s3_key=s3_key, fingerprint=fingerprint),
             settings.ingest_idempotency_ttl_seconds,
         )
 
@@ -227,15 +265,15 @@ def _ingest_frame(
         "frame accepted",
         extra={**log_extra, "s3_key": s3_key, "bytes": validated.size_bytes},
     )
-    return _frame_response(request_id, s3_key, wait_seconds=wait_seconds)
+    return await _frame_response(request_id, s3_key, wait_seconds=wait_seconds)
 
 
-def _frame_response(request_id: str, s3_key: str, *, wait_seconds: int) -> JSONResponse:
+async def _frame_response(request_id: str, s3_key: str, *, wait_seconds: int) -> JSONResponse:
     body: dict[str, Any] = {"request_id": request_id, "s3_key": s3_key}
     if wait_seconds <= 0:
         return JSONResponse(body, status_code=202)
 
-    outcome = wait_for_match_outcome(request_id, wait_seconds=float(wait_seconds))
+    outcome = await wait_for_match_outcome_async(request_id, wait_seconds=float(wait_seconds))
     body.update(outcome)
     status = 200 if outcome.get("match_status") not in {"timeout", "pending"} else 202
     return JSONResponse(body, status_code=status)

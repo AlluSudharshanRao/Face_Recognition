@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Worker match/search now uses `embedder.model_name` (aligned with HTTP enroll); stage5 match is idempotent on retry
+- Notify even when event row already existed; heal missing notify on voting skip-path; event insert unique-race uses SAVEPOINT
+- Reuse Redis voter + notification dispatcher across worker messages; register form enforces `display_name` max length
+- Gate `/tools/register` via `TOOLS_REGISTER_ENABLED`; JWT on `/ingest/result`; bind JWT `device_id` claim to form
+- Early idempotency Redis put; async `wait_seconds`; embed outside DB sessions; reuse identity by display name on register
+- Stage4 integration test uses `DATABASE_URL` (host port 5433) instead of hardcoded 5432
+- Documented review bugs/fixes in [problems-and-solutions](docs/problems-and-solutions.md#hardening-pass-post-stage-8--bugs-found-in-review-and-fixes)
 - SQLAlchemy Postgres enums bind **values** (`active`, `succeeded`) not member names (`ACTIVE`, `SUCCEEDED`) via `_pg_enum()` in `models.py`
 
 ### Removed

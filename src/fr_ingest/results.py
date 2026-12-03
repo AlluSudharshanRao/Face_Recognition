@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -40,7 +41,7 @@ def fetch_match_outcome(request_id: str) -> dict[str, Any] | None:
 
 
 def wait_for_match_outcome(request_id: str, *, wait_seconds: float) -> dict[str, Any]:
-    """Poll until match audit exists or timeout. Always returns a match_* payload."""
+    """Sync poll until match audit exists or timeout (tests / sync callers)."""
     if wait_seconds <= 0:
         return {"match_status": "pending", "matched": False}
 
@@ -50,5 +51,20 @@ def wait_for_match_outcome(request_id: str, *, wait_seconds: float) -> dict[str,
         if outcome is not None:
             return outcome
         time.sleep(0.25)
+
+    return {"match_status": "timeout", "matched": False}
+
+
+async def wait_for_match_outcome_async(request_id: str, *, wait_seconds: float) -> dict[str, Any]:
+    """Async poll — does not block the event loop (uses asyncio.sleep)."""
+    if wait_seconds <= 0:
+        return {"match_status": "pending", "matched": False}
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        outcome = await asyncio.to_thread(fetch_match_outcome, request_id)
+        if outcome is not None:
+            return outcome
+        await asyncio.sleep(0.25)
 
     return {"match_status": "timeout", "matched": False}

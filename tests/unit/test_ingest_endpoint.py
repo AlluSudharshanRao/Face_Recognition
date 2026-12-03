@@ -9,7 +9,9 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from fastapi.testclient import TestClient
 
 from fr_core.settings import AppSettings
-from fr_ingest.app import create_app, get_jwt_claims
+from fastapi import HTTPException
+
+from fr_ingest.app import _assert_device_claim, create_app, get_jwt_claims
 from fr_ingest.deps import get_app_settings, get_idempotency_store, get_kafka_producer, get_s3_client
 from fr_ingest.idempotency import InMemoryIdempotencyStore
 
@@ -68,6 +70,16 @@ def _client_with_overrides(
     if store is not None:
         app.dependency_overrides[get_idempotency_store] = lambda: store
     return TestClient(app)
+
+
+@pytest.mark.unit
+def test_jwt_device_id_claim_must_match_form() -> None:
+    _assert_device_claim(None, "doorbell-01")
+    _assert_device_claim({"sub": "user-1"}, "doorbell-01")
+    _assert_device_claim({"device_id": "doorbell-01"}, "doorbell-01")
+    with pytest.raises(HTTPException) as exc:
+        _assert_device_claim({"device_id": "other"}, "doorbell-01")
+    assert exc.value.status_code == 403
 
 
 @pytest.mark.unit

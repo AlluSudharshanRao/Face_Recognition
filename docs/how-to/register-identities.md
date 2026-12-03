@@ -28,7 +28,11 @@ With `fr_ingest` running, open:
 http://127.0.0.1:8000/tools/register
 ```
 
-Enter a display name → **Start camera** → **Capture** → **Register**. No admin token in the UI — the page posts to `POST /tools/register` (same-origin). Keep the URL private; curl/API clients still use `X-Admin-Token` on `/identities/*`.
+Enter a display name → **Start camera** → **Capture** → **Register**. No admin token in the UI — the page posts to `POST /tools/register` (same-origin).
+
+**Enablement:** `/tools/register` is on when `AUTH_MODE=disabled` (default local). Set `TOOLS_REGISTER_ENABLED=false` before sharing a tunnel URL, or leave auto-off when `AUTH_MODE=required`. curl/API clients still use `X-Admin-Token` on `/identities/*`.
+
+Re-registering the **same display name** updates that active identity’s embedding (does not create a duplicate person).
 
 Browsers only allow the camera on **localhost** or **HTTPS** (e.g. Cloudflare Tunnel URL + `/tools/register`). Plain `http://192.168.x.x` often blocks `getUserMedia`.
 

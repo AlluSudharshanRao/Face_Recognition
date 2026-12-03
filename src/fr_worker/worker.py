@@ -83,15 +83,51 @@ def _fetch_frame_body(
         raise
 
 
-def _match_identity(
+def _match_from_audit(detail: dict[str, Any]) -> MatchResult | None:
+    """Rebuild a MatchResult from a prior stage5.match audit (or raise FaceNotFoundError)."""
+    if detail.get("no_face"):
+        raise FaceNotFoundError(str(detail.get("reason") or "no face detected"))
+    if not detail.get("matched"):
+        return None
+    return MatchResult(
+        identity_id=uuid.UUID(str(detail["identity_id"])),
+        display_name=str(detail.get("display_name") or ""),
+        similarity=float(detail.get("similarity") or 0.0),
+    )
+
+
+def _write_no_face_match(
+    session: Any,
+    incoming: FrameIncomingMessage,
+    *,
+    model_name: str,
+    reason: str,
+) -> None:
+    db.write_audit(
+        session,
+        request_id=incoming.request_id,
+        stage=STAGE_MATCH,
+        status=AuditStatus.SUCCEEDED,
+        message="no face detected",
+        detail_json={
+            "s3_key": incoming.s3_key,
+            "matched": False,
+            "no_face": True,
+            "model_name": model_name,
+            "reason": reason,
+        },
+    )
+
+
+def _persist_match_from_vector(
     incoming: FrameIncomingMessage,
     *,
     settings: AppSettings,
     session: Any,
-    body: bytes,
-    embedder: Embedder,
+    vector: list[float],
+    model_name: str,
 ) -> MatchResult | None:
-    """Embed frame and search pgvector; write stage5 audit rows."""
+    """Search pgvector and write stage5 audit rows (embedding already computed)."""
     db.write_audit(
         session,
         request_id=incoming.request_id,
@@ -101,29 +137,10 @@ def _match_identity(
         detail_json={"s3_key": incoming.s3_key},
     )
 
-    try:
-        vector = embedder.embed(body)
-    except FaceNotFoundError as exc:
-        db.write_audit(
-            session,
-            request_id=incoming.request_id,
-            stage=STAGE_MATCH,
-            status=AuditStatus.SUCCEEDED,
-            message="no face detected",
-            detail_json={
-                "s3_key": incoming.s3_key,
-                "matched": False,
-                "no_face": True,
-                "model_name": settings.embedding_model_name,
-                "reason": str(exc),
-            },
-        )
-        raise
-
     match = search_best_match(
         session,
         vector,
-        model_name=settings.embedding_model_name,
+        model_name=model_name,
         min_similarity=settings.match_min_similarity,
     )
 
@@ -137,7 +154,7 @@ def _match_identity(
             detail_json={
                 "s3_key": incoming.s3_key,
                 "matched": False,
-                "model_name": settings.embedding_model_name,
+                "model_name": model_name,
                 "min_similarity": settings.match_min_similarity,
             },
         )
@@ -155,7 +172,7 @@ def _match_identity(
             "identity_id": str(match.identity_id),
             "display_name": match.display_name,
             "similarity": match.similarity,
-            "model_name": settings.embedding_model_name,
+            "model_name": model_name,
         },
     )
     return match
@@ -260,10 +277,11 @@ def _apply_temporal_voting(
         detail["event_created"] = created
         detail["finalize_vote"] = True
         message = f"consensus reached; event recorded ({decision.result.value})"
-        if created:
-            _dispatch_notification(
-                incoming, settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
-            )
+        # Always attempt notify: created=False can still mean notification was never written
+        # (race / crash between event insert and notify). Persist is idempotent on event_id.
+        _dispatch_notification(
+            incoming, settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
+        )
     elif decision.result == VoteResult.COOLDOWN:
         message = "consensus reached but suppressed by cooldown"
         if decision.identity_id:
@@ -291,31 +309,78 @@ def process_incoming(
     voter: TemporalVoter | None = None,
     dispatcher: NotificationDispatcher | None = None,
 ) -> None:
-    """Fetch object from S3, embed, match, vote, and notify on committed events."""
+    """Fetch object from S3, embed, match, vote, and notify on committed events.
+
+    InsightFace embedding runs **outside** the DB session so connections are not
+    held during CPU-heavy work.
+    """
     embedder = embedder or get_embedder(settings)
     voter = voter or build_voter(settings)
     commit_result = None
     identity_id = None
     committed_now = False
+    pending_body: bytes | None = None
+
     with db.session_scope() as session:
         if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_VOTING):
             detail = db.successful_audit_detail(session, request_id=incoming.request_id, stage=STAGE_VOTING)
             if detail.get("finalize_vote"):
                 commit_result = detail.get("vote_result")
                 identity_id = uuid.UUID(detail["identity_id"]) if detail.get("identity_id") else None
+                event_id_raw = detail.get("event_id")
+                if event_id_raw and not db.already_succeeded(
+                    session, request_id=incoming.request_id, stage=STAGE_NOTIFY,
+                ):
+                    _dispatch_notification(
+                        incoming,
+                        settings=settings,
+                        session=session,
+                        event_id=uuid.UUID(str(event_id_raw)),
+                        dispatcher=dispatcher,
+                    )
         else:
             body = _fetch_frame_body(incoming, settings=settings, s3=s3, session=session)
-            try:
-                match = _match_identity(
-                    incoming, settings=settings, session=session, body=body, embedder=embedder,
+            if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_MATCH):
+                detail = db.successful_audit_detail(
+                    session, request_id=incoming.request_id, stage=STAGE_MATCH,
                 )
-            except FaceNotFoundError:
+                try:
+                    match = _match_from_audit(detail)
+                except FaceNotFoundError:
+                    db.write_audit(
+                        session, request_id=incoming.request_id, stage=STAGE_VOTING,
+                        status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
+                        detail_json={"vote_result": "no_face"},
+                    )
+                    return
+                decision = _apply_temporal_voting(
+                    incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,
+                )
+                if decision.result in (VoteResult.COMMIT_MATCH, VoteResult.COMMIT_UNKNOWN):
+                    committed_now = True
+                    commit_result = decision.result.value
+                    identity_id = decision.identity_id
+            else:
+                pending_body = body
+
+    if pending_body is not None:
+        model_name = embedder.model_name
+        try:
+            vector = embedder.embed(pending_body)
+        except FaceNotFoundError as exc:
+            with db.session_scope() as session:
+                _write_no_face_match(session, incoming, model_name=model_name, reason=str(exc))
                 db.write_audit(
                     session, request_id=incoming.request_id, stage=STAGE_VOTING,
                     status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
                     detail_json={"vote_result": "no_face"},
                 )
-                return
+            return
+
+        with db.session_scope() as session:
+            match = _persist_match_from_vector(
+                incoming, settings=settings, session=session, vector=vector, model_name=model_name,
+            )
             decision = _apply_temporal_voting(
                 incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,
             )
@@ -357,6 +422,8 @@ def run(
     consumer.subscribe([settings.kafka_topic_frames_incoming])
     s3 = get_s3_client(settings)
     embedder = get_embedder(settings)
+    voter = build_voter(settings)
+    dispatcher = build_dispatcher(settings)
 
     processed = 0
     deadline = time.time() + idle_timeout_s if idle_timeout_s is not None else None
@@ -389,7 +456,14 @@ def run(
                 continue
 
             try:
-                process_incoming(incoming, settings=settings, s3=s3, embedder=embedder)
+                process_incoming(
+                    incoming,
+                    settings=settings,
+                    s3=s3,
+                    embedder=embedder,
+                    voter=voter,
+                    dispatcher=dispatcher,
+                )
             except Exception:
                 record_worker_error(settings)
                 raise

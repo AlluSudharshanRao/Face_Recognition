@@ -13,6 +13,7 @@ from fr_core.embeddings import FaceNotFoundError, get_embedder
 from fr_core.embeddings.store import (
     create_identity,
     deactivate_identity,
+    find_active_identity_by_name,
     get_identity,
     list_identities,
     upsert_embedding,
@@ -65,7 +66,7 @@ def list_people(include_inactive: bool = False) -> list[IdentityOut]:
 
 @router.post("/register", status_code=201)
 def register_person(
-    display_name: str = Form(...),
+    display_name: str = Form(..., min_length=1, max_length=200),
     frame: UploadFile = File(...),
     settings: AppSettings = Depends(get_app_settings),
 ) -> dict[str, Any]:
@@ -81,23 +82,34 @@ def register_person(
 
     embedder = get_embedder(settings)
     try:
+        # Embed outside the DB transaction so InsightFace does not hold a connection.
+        vector = embedder.embed(validated.data)
         with session_scope() as session:
-            identity = create_identity(session, display_name=name)
+            identity = find_active_identity_by_name(session, display_name=name)
+            created = identity is None
+            if identity is None:
+                identity = create_identity(session, display_name=name)
             result = upsert_embedding(
                 session,
                 identity_id=identity.id,
                 image_bytes=validated.data,
                 embedder=embedder,
                 model_name=embedder.model_name,
+                vector=vector,
             )
     except FaceNotFoundError as e:
         raise HTTPException(status_code=422, detail=f"no face detected: {e}") from e
 
     logger.info(
         "identity registered",
-        extra={"request_id": "-", "identity_id": result["identity_id"], "display_name": name},
+        extra={
+            "request_id": "-",
+            "identity_id": result["identity_id"],
+            "display_name": name,
+            "created": created,
+        },
     )
-    return {"ok": True, "status": "active", **result}
+    return {"ok": True, "status": "active", "created": created, **result}
 
 
 @router.get("/{identity_id}", response_model=IdentityOut)
@@ -131,6 +143,7 @@ def enroll_photo(
 
     embedder = get_embedder(settings)
     try:
+        vector = embedder.embed(validated.data)
         with session_scope() as session:
             if get_identity(session, identity_id) is None:
                 raise HTTPException(status_code=404, detail="identity not found")
@@ -140,6 +153,7 @@ def enroll_photo(
                 image_bytes=validated.data,
                 embedder=embedder,
                 model_name=embedder.model_name,
+                vector=vector,
             )
     except HTTPException:
         raise

@@ -74,10 +74,6 @@ def test_process_incoming_writes_started_and_succeeded(
     monkeypatch.setattr(db, "session_scope", _scope)
     monkeypatch.setattr(db, "already_succeeded", _already_succeeded)
     monkeypatch.setattr(db, "write_audit", _write_audit)
-    monkeypatch.setattr(
-        "fr_worker.worker.search_best_match",
-        lambda *_a, **_k: None,
-    )
     voter = TemporalVoter(
         InMemoryVotingStore(),
         window_size=5,
@@ -86,9 +82,21 @@ def test_process_incoming_writes_started_and_succeeded(
         cooldown_seconds=60,
     )
 
-    embedder = MagicMock() if no_face else None
-    if embedder is not None:
+    embedder = MagicMock()
+    # Deliberately differs from settings.embedding_model_name default to catch regressions.
+    embedder.model_name = "insightface-buffalo_l"
+    if no_face:
         embedder.embed.side_effect = FaceNotFoundError("no face")
+    else:
+        embedder.embed.return_value = [0.0] * 512
+
+    captured: dict[str, Any] = {}
+
+    def _search(*_a, **kwargs):
+        captured.update(kwargs)
+        return None
+
+    monkeypatch.setattr("fr_worker.worker.search_best_match", _search)
 
     process_incoming(
         incoming,
@@ -105,9 +113,14 @@ def test_process_incoming_writes_started_and_succeeded(
     assert fetch_writes[-1]["status"] == AuditStatus.SUCCEEDED
     assert fetch_writes[-1]["detail_json"]["bytes"] == 4
 
-    assert match_writes[0]["status"] == AuditStatus.STARTED
     assert match_writes[-1]["status"] == AuditStatus.SUCCEEDED
     assert match_writes[-1]["detail_json"]["matched"] is False
+    assert match_writes[-1]["detail_json"]["model_name"] == "insightface-buffalo_l"
+    if no_face:
+        assert match_writes[-1]["detail_json"].get("no_face") is True
+    else:
+        assert match_writes[0]["status"] == AuditStatus.STARTED
+        assert captured.get("model_name") == "insightface-buffalo_l"
 
     vote_writes = [w for w in writes if w["stage"] == STAGE_VOTING]
     if not no_face:

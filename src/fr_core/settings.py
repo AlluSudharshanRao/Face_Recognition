@@ -64,6 +64,12 @@ class AppSettings(DatabaseSettings):
         validation_alias="ADMIN_API_TOKEN",
         description="Shared secret for identity registration APIs (Bearer or X-Admin-Token).",
     )
+    tools_register_enabled: bool | None = Field(
+        default=None,
+        validation_alias="TOOLS_REGISTER_ENABLED",
+        description="Enable GET/POST /tools/register webcam UI. "
+        "None = auto (on when AUTH_MODE=disabled, off when required).",
+    )
 
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
 
@@ -158,6 +164,12 @@ class AppSettings(DatabaseSettings):
             raise ValueError("JWT_PUBLIC_KEY_PEM is required when AUTH_MODE=required")
         return self
 
+    def is_tools_register_enabled(self) -> bool:
+        """Webcam register UI: explicit flag, else only when AUTH_MODE=disabled."""
+        if self.tools_register_enabled is not None:
+            return self.tools_register_enabled
+        return self.auth_mode == "disabled"
+
     def redacted_summary(self) -> dict[str, str]:
         """Safe fields for startup logs (no secrets)."""
         return {
@@ -169,6 +181,7 @@ class AppSettings(DatabaseSettings):
             "s3_endpoint": self.s3_endpoint,
             "s3_bucket_raw": self.s3_bucket_raw,
             "auth_mode": self.auth_mode,
+            "tools_register_enabled": str(self.is_tools_register_enabled()),
             "log_level": self.log_level,
             "ingest_max_upload_bytes": str(self.ingest_max_upload_bytes),
             "ingest_idempotency_ttl_seconds": str(self.ingest_idempotency_ttl_seconds),

@@ -27,6 +27,7 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `JWT_AUDIENCE` | No | - | Optional expected JWT `aud` claim for ingestion. |
 | `JWT_ISSUER` | No | - | Optional expected JWT `iss` claim for ingestion. |
 | `ADMIN_API_TOKEN` | Recommended when exposing ingest | - | Shared secret for `/identities*` registration APIs (`X-Admin-Token` or Bearer). Set before Cloudflare Tunnel / LAN exposure. |
+| `TOOLS_REGISTER_ENABLED` | No | auto | Webcam UI `/tools/register`. `true`/`false`, or unset = **on** when `AUTH_MODE=disabled`, **off** when `required`. |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity for application code. |
 | `INGEST_MAX_UPLOAD_BYTES` | No | `5242880` | Max allowed JPEG upload size (bytes). |
 | `INGEST_IDEMPOTENCY_TTL_SECONDS` | No | `86400` | Redis cache TTL for `Idempotency-Key` replays. |
@@ -83,7 +84,8 @@ See [Stage reference](stages/README.md) for behavior and idempotency rules.
 
 - Never commit `.env` or real credentials. `.env` is gitignored.
 - For production, prefer a secrets manager and inject env vars at deploy time; `.env` files are for local development only.
-- When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN` and keep `AUTH_MODE` appropriate for `/ingest/frame`.
+- When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN`, set `TOOLS_REGISTER_ENABLED=false` unless you intend open webcam enroll, and keep `AUTH_MODE` appropriate for `/ingest/frame` and `/ingest/result`.
+- If JWTs include a `device_id` claim, it must match the multipart `device_id` on ingest.
 - Local Compose maps Postgres to host port **5433** by default (see `.env.example`) so it does not collide with a native Windows Postgres on `5432`.
 
 ## Kafka message schema (ingestion -> workers)

@@ -307,6 +307,85 @@ Enum(enum_cls, name=name, values_callable=lambda members: [m.value for m in memb
 
 ---
 
+## Hardening pass (post Stage 8) — bugs found in review and fixes
+
+Cross-cutting review of ingest, worker, embeddings, voting, and registration (2026-12). Real push/SMS notification channels remain **deferred**.
+
+### Bug: InsightFace enroll vs worker `model_name` mismatch
+
+**Symptom:** Register succeeded with InsightFace but ingest returned `matched: false` / `unknown` even for the same person when `EMBEDDING_MODEL_NAME` was left as `deterministic-v1`.
+
+**Root cause:** HTTP register stored `embedder.model_name` (rewritten to `insightface-buffalo_l`). Worker searched with raw `settings.embedding_model_name`.
+
+**Fix:** Worker search/audit and CLI enroll always use `embedder.model_name`.
+
+### Bug: Notification skipped when event already existed
+
+**Symptom:** Race or retry after event insert could leave an `events` row with **no** `notifications` row.
+
+**Root cause:** `_dispatch_notification` ran only when `persist_committed_event` returned `created=True`.
+
+**Fix:** Always attempt notify on commit (persist is idempotent on `event_id`). Skip-path heals missing notify when voting already succeeded.
+
+### Bug: Concurrent event insert raised `IntegrityError`
+
+**Symptom:** Two workers committing the same `request_id` could crash the consumer.
+
+**Fix:** Insert under a SAVEPOINT; on unique violation re-select existing row and continue (`created=False`).
+
+### Bug: Stage 5 re-embedded on every Kafka retry
+
+**Symptom:** Redelivery re-ran InsightFace and duplicated `stage5.match` audits.
+
+**Fix:** If match already succeeded, rebuild `MatchResult` from audit (or raise `no_face`) and skip embed.
+
+### Bug: Open `/tools/register` on public tunnels
+
+**Symptom:** Webcam enroll UI had no admin token; anyone with the URL could enroll.
+
+**Fix:** `TOOLS_REGISTER_ENABLED` (auto: on when `AUTH_MODE=disabled`, off when `required`). Explicit `false` for shared tunnels.
+
+### Bug: Unauthenticated match result + unbound JWT device
+
+**Symptom:** `GET /ingest/result/{id}` leaked names without auth; JWT did not constrain `device_id`.
+
+**Fix:** Result endpoint uses the same JWT gate as ingest. If the token has a `device_id` claim, it must match the form field.
+
+### Bug: Idempotency key lost before first Redis write
+
+**Symptom:** Crash after lock but before storing the key minted a new `request_id` on retry.
+
+**Fix:** Provisional incomplete Redis put (same `request_id` / `s3_key`) before JPEG validation.
+
+### Bug: Sync `wait_seconds` blocked the event loop path
+
+**Fix:** Async wait with `asyncio.sleep` + `asyncio.to_thread` for DB polls. Prefer poll via `GET /ingest/result` under load.
+
+### Bug: DB session held during InsightFace
+
+**Fix:** Embed outside `session_scope` in worker and register/enroll HTTP paths; pass `vector=` into upsert.
+
+### Bug: Duplicate identities for the same display name
+
+**Fix:** `POST /identities/register` reuses the latest active identity with that name and upserts the embedding (`created` flag in response).
+
+### Perf / known limits (documented, not fully “fixed”)
+
+| Item | Status |
+| ---- | ------ |
+| No HNSW/IVFFlat on embeddings | Exact cosine search; OK for small galleries |
+| Kafka sync commit per message | Intentional at-least-once |
+| Real FCM/SMS/webhook notify | Deferred (log stub only) |
+| CSRF on tools register | Mitigated by tools gate + private URL expectation |
+
+### CI: Stage 4 test hardcoded Postgres `:5432`
+
+**Symptom:** Integration failed with connection refused after Compose mapped host **5433**.
+
+**Fix:** Test uses `get_settings().database_url`.
+
+---
+
 ## Summary table
 
 | Stage | Problem (short) | Fix (short) |
@@ -315,17 +394,29 @@ Enum(enum_cls, name=name, values_callable=lambda members: [m.value for m in memb
 | 1 | Kafka verify hang | Partition-aware consume |
 | 1 | MinIO mc grep | Shell `read` compare |
 | 1 | DB connection timeout | Start Docker Compose |
+| 1 | Host PG vs Compose port | Host **5433** in Compose / `.env.example` |
 | 2 | Enum `SUCCEEDED` vs `succeeded` | `_pg_enum()` |
 | 3 | Invalid test JPEG | SOI + EOI markers |
 | 3 | HTTP 200 vs 202 | Explicit status on response |
 | 3 | Idempotency test | `dependency_overrides` |
 | 3 | S3 mock bypass | `Depends(get_s3_client)` |
+| 3 | Idempotency pre-put gap | Early incomplete Redis put |
+| 3 | `wait_seconds` blocks | Async wait + prefer result poll |
+| 3 | Open tools register | `TOOLS_REGISTER_ENABLED` |
+| 3 | Result/JWT device | Auth on result; bind `device_id` claim |
 | 4 | Worker test hang | `idle_timeout_s`, `request_id_filter` |
+| 4 | Stage4 CI port 5432 | Use `DATABASE_URL` |
 | 5 | Wrong identity match | Unique device/JPEG per test |
 | 5 | No real ML model | Deterministic embedder stub |
+| 5 | model_name mismatch | Always `embedder.model_name` |
+| 5 | Re-embed on retry | Idempotent stage5 from audit |
+| 5 | Embed holds DB conn | Embed outside session |
+| 5 | Duplicate display names | Reuse active identity on register |
 | 6 | Cooldown test logic | 7 frames, not 5 |
 | 6 | SQL connection closed | Single `connect()` block |
-| 7 | Duplicate notifications | Idempotent notify + `created` flag |
+| 7 | Duplicate notifications | Idempotent notify |
+| 7 | Notify skipped if `created=False` | Always attempt + heal skip-path |
+| 7 | Event insert race | SAVEPOINT + reselect |
 | * | Stale docs | Stage + reference doc pass |
 | * | Cached settings in tests | `get_settings.cache_clear()` |
 

@@ -7,6 +7,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from fr_core.db.models import Event, EventType, RecognitionStatus
@@ -60,6 +61,14 @@ def persist_committed_event(
         quality_hints=source.quality_hints,
         metadata_json={"vote_count": decision.vote_count},
     )
-    session.add(event)
-    session.flush()
+    try:
+        # SAVEPOINT so a unique-race does not roll back prior audit rows in this session.
+        with session.begin_nested():
+            session.add(event)
+            session.flush()
+    except IntegrityError:
+        existing = session.execute(
+            select(Event).where(Event.request_id == commit_request_id)
+        ).scalar_one()
+        return existing.id, False
     return event.id, True

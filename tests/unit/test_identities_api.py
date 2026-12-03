@@ -79,3 +79,17 @@ def test_register_rejects_non_jpeg() -> None:
         files={"frame": ("x.png", b"\x89PNG\r\n\x1a\n", "image/png")},
     )
     assert resp.status_code == 415
+
+
+@pytest.mark.unit
+def test_tools_register_respects_enabled_flag() -> None:
+    disabled = _client(_settings(TOOLS_REGISTER_ENABLED=False))
+    assert disabled.get("/tools/register").status_code == 403
+    assert disabled.post(
+        "/tools/register",
+        data={"display_name": "X"},
+        files={"frame": ("x.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
+    ).status_code == 403
+
+    enabled = _client(_settings(AUTH_MODE="disabled", TOOLS_REGISTER_ENABLED=None))
+    assert enabled.get("/tools/register").status_code == 200

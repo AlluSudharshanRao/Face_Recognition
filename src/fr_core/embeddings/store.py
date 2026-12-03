@@ -24,6 +24,18 @@ def get_identity(session: Session, identity_id: uuid.UUID) -> Identity | None:
     return session.get(Identity, identity_id)
 
 
+def find_active_identity_by_name(session: Session, *, display_name: str) -> Identity | None:
+    """Return the most recently created active identity with this exact display_name."""
+    name = display_name.strip()
+    stmt = (
+        select(Identity)
+        .where(Identity.display_name == name, Identity.status == IdentityStatus.ACTIVE)
+        .order_by(Identity.created_at.desc())
+        .limit(1)
+    )
+    return session.scalars(stmt).first()
+
+
 def list_identities(session: Session, *, include_inactive: bool = False) -> list[Identity]:
     stmt = select(Identity).order_by(Identity.created_at.desc())
     if not include_inactive:
@@ -47,8 +59,13 @@ def upsert_embedding(
     image_bytes: bytes,
     embedder: Embedder,
     model_name: str | None = None,
+    vector: list[float] | None = None,
 ) -> dict[str, Any]:
-    """Embed image and upsert the identity's vector for this model."""
+    """Upsert the identity's vector for this model.
+
+    Pass ``vector`` when the caller already embedded outside the DB session
+    (avoids holding a connection during InsightFace).
+    """
     identity = session.get(Identity, identity_id)
     if identity is None:
         raise KeyError(f"identity not found: {identity_id}")
@@ -56,7 +73,7 @@ def upsert_embedding(
         raise ValueError("identity is inactive")
 
     model = model_name or embedder.model_name
-    vector = embedder.embed(image_bytes)
+    embedding = vector if vector is not None else embedder.embed(image_bytes)
 
     row = session.scalar(
         select(IdentityEmbedding).where(
@@ -69,17 +86,17 @@ def upsert_embedding(
             IdentityEmbedding(
                 identity_id=identity.id,
                 model_name=model,
-                embedding=vector,
+                embedding=embedding,
             )
         )
     else:
-        row.embedding = vector
+        row.embedding = embedding
     session.flush()
     return {
         "identity_id": str(identity.id),
         "display_name": identity.display_name,
         "model_name": model,
-        "embedding_dim": len(vector),
+        "embedding_dim": len(embedding),
     }
 
 
