@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
+from fr_core.settings import get_settings
 from fr_ingest.app import create_app as create_ingest_app
 from fr_worker.worker import run as run_worker
 
@@ -45,7 +46,7 @@ def test_stage4_worker_writes_audit_log() -> None:
     )
     assert processed == 1
 
-    engine = create_engine("postgresql+psycopg://app:app@localhost:5432/app", future=True)
+    engine = create_engine(get_settings().database_url, future=True)
     with engine.connect() as conn:
         rows = conn.execute(
             text("SELECT stage, status FROM audit_log WHERE request_id = :rid ORDER BY id ASC"),
