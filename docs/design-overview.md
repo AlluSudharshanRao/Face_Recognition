@@ -122,6 +122,8 @@ Idempotency: each audit stage skips if a prior `succeeded` row exists for the sa
 | HTTP ingestion + Kafka produce | Done |
 | Worker consumer + audit trail | Done |
 | pgvector enroll/match (deterministic stub embedder) | Done |
+| HTTP identity registration (`/identities*`, `ADMIN_API_TOKEN`) | Done |
+| Ingest match wait / `GET /ingest/result/{request_id}` | Done |
 | Temporal voting + events | Done |
 | Notification persistence (log channel) | Done |
 | Optional InsightFace real embedder (`EMBEDDING_BACKEND=insightface`) | Done |
@@ -153,7 +155,8 @@ Shared library used by ingestion, worker, Alembic, and CLIs.
 
 | Module | Role |
 | ------ | ---- |
-| `app.py` | `POST /ingest/frame` |
+| `app.py` | App wiring; ingest + identities routers |
+| `identities.py`, `admin_auth.py` | Registration CRUD + admin token |
 | `jpeg.py`, `s3_keys.py`, `auth.py`, `idempotency.py` | Validation and hardening |
 | `deps.py` | S3, Kafka, Redis clients |
 

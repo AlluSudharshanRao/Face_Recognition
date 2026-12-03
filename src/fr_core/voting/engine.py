@@ -6,6 +6,7 @@ import uuid
 from dataclasses import dataclass
 from statistics import mean
 
+from fr_core.schemas import FrameIncomingMessage
 from fr_core.voting.store import VotingStore
 from fr_core.voting.types import FrameVote, UNKNOWN_IDENTITY_KEY, VoteResult
 
@@ -17,6 +18,7 @@ class VoteDecision:
     request_id: str | None = None
     similarity: float | None = None
     vote_count: int = 0
+    source: FrameIncomingMessage | None = None
 
 
 class TemporalVoter:
@@ -44,27 +46,25 @@ class TemporalVoter:
         timestamp_ms: int,
         identity_id: uuid.UUID | None,
         similarity: float | None,
+        defer_finalize: bool = False,
+        source: FrameIncomingMessage | None = None,
     ) -> VoteDecision:
         vote = FrameVote(
             identity_id=identity_id,
             request_id=request_id,
             ts_ms=timestamp_ms,
             similarity=similarity,
+            source=source,
         )
         ttl = max(self._window_seconds * 2, 60)
-        self._store.append_vote(
-            device_id,
-            camera_name,
-            vote,
-            window_size=self._window_size,
-            ttl_seconds=ttl,
-        )
+        votes = self._store.list_votes(device_id, camera_name)
+        if not any(previous.request_id == request_id for previous in votes):
+            self._store.append_vote(
+                device_id, camera_name, vote, window_size=self._window_size, ttl_seconds=ttl,
+            )
+            votes = [vote, *votes[:self._window_size - 1]]
 
-        recent = _votes_in_window(
-            self._store.list_votes(device_id, camera_name),
-            timestamp_ms=timestamp_ms,
-            window_seconds=self._window_seconds,
-        )
+        recent = _votes_in_window(votes, timestamp_ms=timestamp_ms, window_seconds=self._window_seconds)
         winner = _pick_winner(recent, min_matches=self._min_matches)
         if winner is None:
             return VoteDecision(result=VoteResult.PENDING, vote_count=len(recent))
@@ -79,33 +79,32 @@ class TemporalVoter:
                 vote_count=_count_key(recent, identity_key),
             )
 
-        self._store.set_cooldown(
-            device_id,
-            camera_name,
-            identity_key,
-            cooldown_seconds=self._cooldown_seconds,
-        )
-        self._store.clear_votes(device_id, camera_name)
-
-        if winner.identity_id is None:
-            return VoteDecision(
-                result=VoteResult.COMMIT_UNKNOWN,
-                request_id=winner.request_id,
-                vote_count=_count_key(recent, identity_key),
-            )
+        if not defer_finalize:
+            self.finalize(device_id, camera_name, request_id, winner.identity_id)
 
         return VoteDecision(
-            result=VoteResult.COMMIT_MATCH,
+            result=VoteResult.COMMIT_MATCH if winner.identity_id is not None else VoteResult.COMMIT_UNKNOWN,
             identity_id=winner.identity_id,
             request_id=winner.request_id,
             similarity=winner.similarity,
             vote_count=_count_key(recent, identity_key),
+            source=winner.source,
+        )
+
+
+    def finalize(
+        self, device_id: str, camera_name: str, request_id: str, identity_id: uuid.UUID | None,
+    ) -> None:
+        self._store.finalize(
+            device_id, camera_name, request_id,
+            str(identity_id) if identity_id is not None else UNKNOWN_IDENTITY_KEY,
+            cooldown_seconds=self._cooldown_seconds,
         )
 
 
 def _votes_in_window(votes: list[FrameVote], *, timestamp_ms: int, window_seconds: int) -> list[FrameVote]:
     cutoff = timestamp_ms - (window_seconds * 1000)
-    return [v for v in votes if v.ts_ms >= cutoff]
+    return [v for v in votes if cutoff <= v.ts_ms <= timestamp_ms]
 
 
 def _count_key(votes: list[FrameVote], identity_key: str) -> int:

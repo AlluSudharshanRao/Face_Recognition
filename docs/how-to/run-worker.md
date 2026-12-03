@@ -23,10 +23,11 @@ copy .env.example .env
 .\.venv\Scripts\python -m alembic upgrade head
 ```
 
-Optional — enroll a known face ([Stage 5](enroll-and-match.md)):
+Optional — register a known face ([Register identities](register-identities.md) or [Enroll and match](enroll-and-match.md)):
 
 ```powershell
-.\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\sample.jpg
+curl.exe -X POST "http://127.0.0.1:8000/identities/register" -H "X-Admin-Token: dev-admin-token" -F "display_name=Alice" -F "frame=@.\sample.jpg;type=image/jpeg"
+# or: .\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\sample.jpg
 ```
 
 Upload at least one frame via ingestion:
@@ -54,7 +55,7 @@ $env:WORKER_IDLE_TIMEOUT_S = "30"
 
 | Variable | Purpose |
 | -------- | ------- |
-| `WORKER_GROUP_ID` | Kafka consumer group (default: timestamped) |
+| `WORKER_GROUP_ID` | Kafka consumer group (default: `fr-worker`) |
 | `WORKER_MAX_MESSAGES` | Exit after N valid messages |
 | `WORKER_IDLE_TIMEOUT_S` | Stop polling after N seconds when `MAX_MESSAGES` set |
 | `WORKER_AUTO_OFFSET_RESET` | `earliest` or `latest` |

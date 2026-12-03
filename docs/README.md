@@ -49,6 +49,8 @@ Reference PDFs and Word sources live under [references/](references/README.md).
 | [Run ingestion API](how-to/run-ingestion-api.md) | 3 |
 | [Run worker](how-to/run-worker.md) | 4–7 |
 | [Enroll and match](how-to/enroll-and-match.md) | 5 |
+| [Register identities (HTTP)](how-to/register-identities.md) | 5+ |
+| [Observability](how-to/observability.md) | — |
 | [Temporal voting](how-to/temporal-voting.md) | 6 |
 | [Notifications](how-to/notifications.md) | 7 |
 | [Run E2E and failure drills](how-to/run-e2e.md) | 8 |

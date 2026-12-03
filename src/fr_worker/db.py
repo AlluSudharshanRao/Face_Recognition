@@ -78,4 +78,13 @@ def write_audit(
             detail_json=detail_json,
         )
     )
-
+
+
+def successful_audit_detail(session: Session, *, request_id: str, stage: str) -> dict:
+    query = (
+        select(AuditLog.detail_json)
+        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == AuditStatus.SUCCEEDED)
+        .order_by(AuditLog.id.desc())
+        .limit(1)
+    )
+    return session.scalar(query) or {}

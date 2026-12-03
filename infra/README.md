@@ -27,7 +27,7 @@ docker compose -f infra/docker-compose.yml down -v
 
 | Service   | Host port | Credentials / notes |
 | --------- | --------- | -------------------- |
-| Postgres  | 5432      | user `app`, password `app`, database `app` |
+| Postgres  | 5433      | user `app`, password `app`, database `app` (host 5433 → container 5432) |
 | Redis     | 6379      | no password |
 | MinIO API | 9000      | `minioadmin` / `minioadmin` |
 | MinIO UI  | 9001      | same |

@@ -1,0 +1,54 @@
+"""Read per-frame match outcome from worker audit_log (stage5.match)."""
+
+from __future__ import annotations
+
+import time
+from typing import Any
+
+from fr_worker.db import already_succeeded, session_scope, successful_audit_detail
+
+STAGE_MATCH = "stage5.match"
+
+
+def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
+    matched = bool(detail.get("matched"))
+    no_face = bool(detail.get("no_face"))
+    if no_face:
+        match_status = "no_face"
+    elif matched:
+        match_status = "matched"
+    else:
+        match_status = "unknown"
+    return {
+        "match_status": match_status,
+        "matched": matched,
+        "identity_id": detail.get("identity_id"),
+        "display_name": detail.get("display_name"),
+        "similarity": detail.get("similarity"),
+        "no_face": no_face,
+        "model_name": detail.get("model_name"),
+    }
+
+
+def fetch_match_outcome(request_id: str) -> dict[str, Any] | None:
+    """Return match fields when stage5.match has succeeded; else None (still pending)."""
+    with session_scope() as session:
+        if not already_succeeded(session, request_id=request_id, stage=STAGE_MATCH):
+            return None
+        detail = successful_audit_detail(session, request_id=request_id, stage=STAGE_MATCH)
+    return format_match_outcome(detail)
+
+
+def wait_for_match_outcome(request_id: str, *, wait_seconds: float) -> dict[str, Any]:
+    """Poll until match audit exists or timeout. Always returns a match_* payload."""
+    if wait_seconds <= 0:
+        return {"match_status": "pending", "matched": False}
+
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        outcome = fetch_match_outcome(request_id)
+        if outcome is not None:
+            return outcome
+        time.sleep(0.25)
+
+    return {"match_status": "timeout", "matched": False}

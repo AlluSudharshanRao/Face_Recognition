@@ -23,9 +23,11 @@ flowchart LR
   db[(PostgreSQL_pgvector)]
   cache[(Redis)]
 
-  edge -->|HTTPS| ingest
+  edge -->|HTTP| ingest
+  ops[Operator_terminal] -->|register| ingest
   ingest --> obj
   ingest --> queue
+  ingest --> db
   queue --> worker
   worker --> obj
   worker --> db
@@ -35,10 +37,10 @@ flowchart LR
 | Component | Package / path | Responsibility |
 | --------- | -------------- | -------------- |
 | Shared library | `fr_core` | Settings, schemas, DB models, embeddings, voting, notifications |
-| Ingestion API | `fr_ingest` | `POST /ingest/frame` → MinIO + Kafka |
+| Ingestion API | `fr_ingest` | `POST /ingest/frame` → MinIO + Kafka; `/identities*` registration; match result poll |
 | ML worker | `fr_worker` | Consume → fetch → match → vote → event → notify |
 | Object store | MinIO (local) | Raw frames (`S3_BUCKET_RAW`) |
-| Database | Postgres 16 + pgvector | Persistent state |
+| Database | Postgres 16 + pgvector | Persistent state (identities + embeddings written by register/enroll) |
 | Cache | Redis 7 | Ingest idempotency, vote windows, cooldowns |
 
 ## Worker processing stages
@@ -72,4 +74,5 @@ Application services import these types instead of duplicating field names.
 | Env vars | [Configuration](configuration.md) |
 | Build phases | [Implementation roadmap](implementation-roadmap.md) |
 | Operations | [how-to/README.md](how-to/README.md) |
+| Register people (HTTP / tunnel) | [Register identities](how-to/register-identities.md) |
 | Original specs | [references/README.md](references/README.md) |

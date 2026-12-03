@@ -49,5 +49,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("DROP TABLE IF EXISTS identity_embedding_archive")
     op.drop_index("ix_identity_embeddings_model_name", table_name="identity_embeddings")
     op.drop_table("identity_embeddings")

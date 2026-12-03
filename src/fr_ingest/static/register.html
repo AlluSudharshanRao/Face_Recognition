@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Register face</title>
+  <style>
+    :root {
+      --bg: #0f1419;
+      --panel: #1a222c;
+      --text: #e8eef4;
+      --muted: #8b9aab;
+      --accent: #2f9e6b;
+      --border: #2a3542;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Segoe UI", system-ui, sans-serif;
+      background: radial-gradient(1200px 600px at 20% -10%, #1c2a24, var(--bg));
+      color: var(--text);
+      display: grid;
+      place-items: center;
+      padding: 1.5rem;
+    }
+    main {
+      width: min(520px, 100%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 1.25rem;
+      display: grid;
+      gap: 0.9rem;
+    }
+    h1 { margin: 0; font-size: 1.25rem; font-weight: 600; }
+    p { margin: 0; color: var(--muted); font-size: 0.9rem; line-height: 1.4; }
+    label { display: grid; gap: 0.35rem; font-size: 0.85rem; color: var(--muted); }
+    input {
+      width: 100%;
+      padding: 0.6rem 0.7rem;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #121820;
+      color: var(--text);
+      font-size: 1rem;
+    }
+    .row { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+    button {
+      border: 0;
+      border-radius: 8px;
+      padding: 0.65rem 0.9rem;
+      font-size: 0.95rem;
+      cursor: pointer;
+      background: #2a3a4a;
+      color: var(--text);
+    }
+    button.primary { background: var(--accent); color: #04140c; font-weight: 600; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .stage {
+      position: relative;
+      background: #000;
+      border-radius: 10px;
+      overflow: hidden;
+      aspect-ratio: 4 / 3;
+    }
+    video, canvas, img.preview {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    canvas, img.preview { display: none; }
+    #status {
+      min-height: 1.2rem;
+      font-size: 0.9rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    #status.ok { color: #7dcea0; }
+    #status.err { color: #f0a0a0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Live registration</h1>
+    <p>Opens this device’s camera, captures one JPEG, and registers it. Use localhost or HTTPS (tunnel) so the browser allows the camera.</p>
+
+    <label>Display name
+      <input id="name" type="text" placeholder="Alice" autocomplete="name" />
+    </label>
+
+    <div class="stage">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="canvas"></canvas>
+      <img id="shot" class="preview" alt="Captured frame" />
+    </div>
+
+    <div class="row">
+      <button id="start" type="button">Start camera</button>
+      <button id="snap" type="button" disabled>Capture</button>
+      <button id="register" class="primary" type="button" disabled>Register</button>
+      <button id="retake" type="button" disabled>Retake</button>
+    </div>
+
+    <div id="status"></div>
+  </main>
+
+  <script>
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const shot = document.getElementById("shot");
+    const statusEl = document.getElementById("status");
+    const startBtn = document.getElementById("start");
+    const snapBtn = document.getElementById("snap");
+    const registerBtn = document.getElementById("register");
+    const retakeBtn = document.getElementById("retake");
+
+    let stream = null;
+    let blob = null;
+
+    function setStatus(text, kind) {
+      statusEl.textContent = text || "";
+      statusEl.className = kind || "";
+    }
+
+    function showLive() {
+      video.style.display = "block";
+      shot.style.display = "none";
+      snapBtn.disabled = !stream;
+      registerBtn.disabled = true;
+      retakeBtn.disabled = true;
+      blob = null;
+    }
+
+    function showShot() {
+      video.style.display = "none";
+      shot.style.display = "block";
+      snapBtn.disabled = true;
+      registerBtn.disabled = !blob;
+      retakeBtn.disabled = false;
+    }
+
+    startBtn.addEventListener("click", async () => {
+      setStatus("");
+      if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+        setStatus("Camera needs https://… or http://localhost (plain LAN IP is often blocked).", "err");
+        return;
+      }
+      try {
+        if (stream) stream.getTracks().forEach((t) => t.stop());
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false,
+        });
+        video.srcObject = stream;
+        await video.play();
+        showLive();
+        setStatus("Camera ready — center the face, then Capture.");
+      } catch (err) {
+        setStatus("Could not open camera: " + (err && err.message ? err.message : err), "err");
+      }
+    });
+
+    snapBtn.addEventListener("click", async () => {
+      const w = video.videoWidth;
+      const h = video.videoHeight;
+      if (!w || !h) {
+        setStatus("Video not ready yet.", "err");
+        return;
+      }
+      canvas.width = w;
+      canvas.height = h;
+      canvas.getContext("2d").drawImage(video, 0, 0, w, h);
+      blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+      if (!blob) {
+        setStatus("Failed to encode JPEG.", "err");
+        return;
+      }
+      shot.src = URL.createObjectURL(blob);
+      showShot();
+      setStatus("Captured. Review, then Register — or Retake.");
+    });
+
+    retakeBtn.addEventListener("click", () => {
+      showLive();
+      setStatus("Camera ready — center the face, then Capture.");
+    });
+
+    registerBtn.addEventListener("click", async () => {
+      const displayName = document.getElementById("name").value.trim();
+      if (!displayName) {
+        setStatus("Enter a display name.", "err");
+        return;
+      }
+      if (!blob) {
+        setStatus("Capture a frame first.", "err");
+        return;
+      }
+      registerBtn.disabled = true;
+      setStatus("Uploading…");
+      const form = new FormData();
+      form.append("display_name", displayName);
+      form.append("frame", blob, "webcam.jpg");
+      try {
+        const res = await fetch("/tools/register", { method: "POST", body: form });
+        const text = await res.text();
+        let body;
+        try { body = JSON.parse(text); } catch { body = text; }
+        if (!res.ok) {
+          setStatus("HTTP " + res.status + "\n" + (typeof body === "string" ? body : JSON.stringify(body, null, 2)), "err");
+          registerBtn.disabled = false;
+          return;
+        }
+        setStatus("Registered.\n" + JSON.stringify(body, null, 2), "ok");
+      } catch (err) {
+        setStatus("Request failed: " + (err && err.message ? err.message : err), "err");
+        registerBtn.disabled = false;
+      }
+    });
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("name")) document.getElementById("name").value = params.get("name");
+  </script>
+</body>
+</html>

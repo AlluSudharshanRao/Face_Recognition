@@ -87,7 +87,7 @@ Table: `audit_log`. Each worker pass on a `request_id` may append multiple rows 
 
 ## Idempotency rule
 
-Before writing `started` for stage *S*, worker checks for an existing row with same `request_id`, `stage=S`, `status=succeeded`. If found, stage *S* writes `skipped` (or re-runs read-only logic for match replay).
+If a frame already has a successful voting audit entry, the worker skips fetching and matching it again. For a committed event, it retries any outstanding Redis cooldown and window update before committing the Kafka offset.
 
 Query pattern:
 

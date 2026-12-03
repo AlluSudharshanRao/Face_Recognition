@@ -22,10 +22,11 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `S3_BUCKET_CROPS` | Yes | - | Bucket for face crops. |
 | `S3_BUCKET_EVENTS` | Yes | - | Bucket for event thumbnails / assets. |
 | `S3_BUCKET_MODELS` | Yes | - | Bucket for model artifacts. |
-| `AUTH_MODE` | No | `required` | `required`: JWT public key must be set. `disabled`: local-only shortcut until ingestion JWT is implemented. |
+| `AUTH_MODE` | No | `required` | `required`: JWT public key must be set for `/ingest/frame`. `disabled`: local-only shortcut (no JWT on ingest). |
 | `JWT_PUBLIC_KEY_PEM` | When `AUTH_MODE=required` | - | PEM-encoded public key for RS256 verification (multiline or `\n` escapes). |
 | `JWT_AUDIENCE` | No | - | Optional expected JWT `aud` claim for ingestion. |
 | `JWT_ISSUER` | No | - | Optional expected JWT `iss` claim for ingestion. |
+| `ADMIN_API_TOKEN` | Recommended when exposing ingest | - | Shared secret for `/identities*` registration APIs (`X-Admin-Token` or Bearer). Set before Cloudflare Tunnel / LAN exposure. |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity for application code. |
 | `INGEST_MAX_UPLOAD_BYTES` | No | `5242880` | Max allowed JPEG upload size (bytes). |
 | `INGEST_IDEMPOTENCY_TTL_SECONDS` | No | `86400` | Redis cache TTL for `Idempotency-Key` replays. |
@@ -46,7 +47,7 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 
 | Variable | Required | Default | Description |
 | -------- | -------- | ------- | ----------- |
-| `WORKER_GROUP_ID` | No | timestamped | Kafka consumer group id. |
+| `WORKER_GROUP_ID` | No | `fr-worker` | Kafka consumer group ID. The same group resumes from its last committed offsets. |
 | `WORKER_MAX_MESSAGES` | No | unlimited | Exit after N valid messages (0 = unlimited). |
 | `WORKER_IDLE_TIMEOUT_S` | No | `30` when `MAX_MESSAGES` set | Stop polling after N seconds. |
 | `WORKER_AUTO_OFFSET_RESET` | No | `earliest` | `earliest` or `latest` for new consumer groups. |
@@ -82,6 +83,8 @@ See [Stage reference](stages/README.md) for behavior and idempotency rules.
 
 - Never commit `.env` or real credentials. `.env` is gitignored.
 - For production, prefer a secrets manager and inject env vars at deploy time; `.env` files are for local development only.
+- When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN` and keep `AUTH_MODE` appropriate for `/ingest/frame`.
+- Local Compose maps Postgres to host port **5433** by default (see `.env.example`) so it does not collide with a native Windows Postgres on `5432`.
 
 ## Kafka message schema (ingestion -> workers)
 

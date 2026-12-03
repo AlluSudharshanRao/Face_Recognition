@@ -46,17 +46,28 @@ sequenceDiagram
   end
 ```
 
-## Enroll (CLI)
+## Register / enroll
 
-Creates `identities` row + one embedding per `EMBEDDING_MODEL_NAME`:
+Creates `identities` row + one embedding per `EMBEDDING_MODEL_NAME`.
+
+**HTTP** (on `fr_ingest`; use from another device via LAN/tunnel — [register how-to](../how-to/register-identities.md)):
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/identities/register" `
+  -H "X-Admin-Token: dev-admin-token" `
+  -F "display_name=Alice" `
+  -F "frame=@.\alice.jpg;type=image/jpeg"
+```
+
+**CLI:**
 
 ```powershell
 .\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\alice.jpg
 ```
 
-**Stdout:** UUID of new identity, e.g. `550e8400-e29b-41d4-a716-446655440000`
+**Stdout (CLI):** UUID of new identity, e.g. `550e8400-e29b-41d4-a716-446655440000`
 
-Re-running enroll for same identity/model **updates** the embedding row (upsert by unique constraint).
+Re-running enroll for the same identity/model **updates** the embedding row (upsert by unique constraint).
 
 ## Matching logic
 
@@ -128,7 +139,7 @@ JOIN identities i ON i.id = e.identity_id;
 | Similar embeddings in DB (test pollution) | Use unique JPEG seeds per test |
 | Stage 5 already succeeded | Re-embeds for voting without duplicate audits |
 
-How-to: [Enroll and match](../how-to/enroll-and-match.md)
+How-to: [Register identities](../how-to/register-identities.md) · [Enroll and match](../how-to/enroll-and-match.md)
 
 ## Tests
 

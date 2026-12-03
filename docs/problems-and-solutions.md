@@ -66,11 +66,11 @@ For gates and design intent per stage, see [Stage reference](stages/README.md).
 
 **Symptom:** `connection timeout expired` on `localhost:5432`; `alembic upgrade` fails.
 
-**Root cause:** Docker Desktop not running, or Compose stack not started (`docker compose ps` empty).
+**Root cause:** Docker Desktop not running, Compose stack not started, **or** `DATABASE_URL` still points at host `5432` while a native Windows Postgres owns that port and Compose publishes on **5433**.
 
-**Solution:** `docker compose -f infra/docker-compose.yml up -d`, wait for health, then re-run migrations/tests.
+**Solution:** `docker compose -f infra/docker-compose.yml up -d`, wait for health; set `DATABASE_URL=...@localhost:5433/...` per `.env.example`.
 
-**Prevention:** Document prerequisite in [getting-started](getting-started.md) and [troubleshooting](troubleshooting.md).
+**Prevention:** Document host port **5433** in [run local stack](how-to/run-local-stack.md) and [troubleshooting](troubleshooting.md).
 
 ---
 
@@ -154,6 +154,18 @@ Enum(enum_cls, name=name, values_callable=lambda members: [m.value for m in memb
 **Root cause:** Production code passes `key=device_id.encode("utf-8")`; mock expected call without `key`.
 
 **Solution:** Update mock to accept `key=` kwarg.
+
+---
+
+### Problem: Registration from another laptop needs a public or LAN URL
+
+**Symptom:** Phone/other laptop cannot call `127.0.0.1:8000` on the Windows host.
+
+**Root cause:** Loopback is machine-local. Quick Cloudflare tunnels expire / rate-limit (`429`) when restarted often.
+
+**Solution:** Bind is already `0.0.0.0:8000` — use host Wi‑Fi IP on the same LAN, or `cloudflared tunnel --url http://127.0.0.1:8000` and copy the printed `trycloudflare.com` URL. Set `ADMIN_API_TOKEN` before exposing. Documented in [register identities](how-to/register-identities.md).
+
+**Prevention:** Prefer a named Cloudflare tunnel for stable URLs; keep quick tunnels for short demos only.
 
 ---
 

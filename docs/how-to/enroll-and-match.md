@@ -38,18 +38,31 @@ First run downloads model packs under `%USERPROFILE%\.insightface` (or `~/.insig
 
 **Re-enroll** all identities after switching backends or `EMBEDDING_MODEL_NAME` — vectors are not comparable across models.
 
-## Enroll
+## Register / enroll
+
+**HTTP (preferred for remote/terminal testing from another device):**
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/identities/register" `
+  -H "X-Admin-Token: dev-admin-token" `
+  -F "display_name=Alice" `
+  -F "frame=@.\alice.jpg;type=image/jpeg"
+```
+
+See [Register identities](register-identities.md) for LAN / Cloudflare Tunnel exposure. The API does **not** open a camera — it only accepts an uploaded JPEG.
+
+**CLI:**
 
 ```powershell
 .\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\alice.jpg
 ```
 
-With InsightFace the image must contain a detectable face; otherwise the CLI exits with code `2`.
+With InsightFace the image must contain a detectable face; otherwise the CLI exits with code `2` (HTTP returns `422`).
 
 ## Match
 
 1. Start ingest + worker
-2. `POST /ingest/frame` with a JPEG of the same person (or same bytes for the stub)
+2. `POST /ingest/frame` with a JPEG of the same person (or same bytes for the stub); optional `wait_seconds` or `GET /ingest/result/{request_id}` for the **per-frame** match
 3. After enough agreeing votes (`VOTE_MIN_MATCHES`), an `events` row is committed
 
 ## Config knobs
@@ -63,6 +76,11 @@ With InsightFace the image must contain a detectable face; otherwise the CLI exi
 
 ## Related
 
+- [Register identities (HTTP)](register-identities.md)
 - [Stage 5](../stages/stage-5-embeddings.md)
 - [Configuration](../configuration.md)
 - [Run worker](run-worker.md)
+
+## Switching embedding dimensions
+
+Alembic revision `20260916_0003` archives the gallery for the previous vector dimension and restores the gallery for the target dimension when available. The worker searches only the active gallery. Enroll new reference images when switching to a dimension that has no saved gallery.

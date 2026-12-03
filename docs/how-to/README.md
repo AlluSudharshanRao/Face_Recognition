@@ -11,6 +11,7 @@ Task-oriented documentation: short procedures that answer "How do I …?" for op
 | [Run ingestion API](run-ingestion-api.md) | 3 | Start FastAPI ingestion service |
 | [Run worker](run-worker.md) | 4–7 | Kafka worker (full pipeline) |
 | [Enroll and match](enroll-and-match.md) | 5 | Enroll identities; pgvector matching |
+| [Register identities (HTTP)](register-identities.md) | 5+ | Create/enroll people via API; LAN / Cloudflare Tunnel for other devices |
 | [Temporal voting](temporal-voting.md) | 6 | Redis voting, cooldown, `events` |
 | [Notifications](notifications.md) | 7 | Log stub; `notifications` rows |
 | [Run E2E and failure drills](run-e2e.md) | 8 | `python -m fr_e2e` happy path + dependency drills |

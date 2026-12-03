@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import io
+import json
 from typing import Any
 
 import pytest
+from redis.exceptions import ConnectionError as RedisConnectionError
 from fastapi.testclient import TestClient
 
 from fr_core.settings import AppSettings
@@ -23,11 +25,13 @@ class _FakeS3:
 
 class _FakeProducer:
     def __init__(self):
+        self.delivery_error = None
         self.records: list[tuple[str, str]] = []
 
-    def produce(self, topic: str, value: str, key: bytes | None = None):
+    def produce(self, topic: str, value: str, key: bytes | None = None, on_delivery=None):
         _ = key
         self.records.append((topic, value))
+        on_delivery(self.delivery_error, None)
 
     def flush(self, timeout: float):
         return 0
@@ -127,3 +131,48 @@ def test_idempotency_key_replays_response() -> None:
     assert r2.json() == body1
     assert len(fake_s3.uploads) == 1
     assert len(fake_kafka.records) == 1
+
+@pytest.mark.unit
+def test_rejected_delivery_is_retried_with_same_frame_id() -> None:
+    producer = _FakeProducer()
+    producer.delivery_error = "broker rejected message"
+    client = _client_with_overrides(
+        fake_s3=_FakeS3(), fake_kafka=producer, store=InMemoryIdempotencyStore(),
+    )
+    upload = {
+        "headers": {"Idempotency-Key": "retry-delivery"},
+        "data": {"device_id": "d1", "camera_name": "front", "timestamp_ms": 1710000000000},
+        "files": {"frame": ("x.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
+    }
+    assert client.post("/ingest/frame", **upload).status_code == 502
+
+    producer.delivery_error = None
+    response = client.post("/ingest/frame", **upload)
+    assert response.status_code == 202
+    assert producer.records[0] == producer.records[1]
+    assert response.json()["request_id"] == json.loads(producer.records[0][1])["request_id"]
+
+
+@pytest.mark.unit
+def test_retry_after_completion_cache_failure_reuses_frame_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    producer = _FakeProducer()
+    store = InMemoryIdempotencyStore()
+    put = store.put
+
+    def fail_completion(scope, key, result, ttl):
+        if result.complete:
+            raise RedisConnectionError("cache unavailable")
+        put(scope, key, result, ttl)
+
+    monkeypatch.setattr(store, "put", fail_completion)
+    client = _client_with_overrides(fake_s3=_FakeS3(), fake_kafka=producer, store=store)
+    upload = {
+        "headers": {"Idempotency-Key": "retry-completion"},
+        "data": {"device_id": "d1", "camera_name": "front", "timestamp_ms": 1710000000000},
+        "files": {"frame": ("x.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
+    }
+    assert client.post("/ingest/frame", **upload).status_code == 503
+
+    monkeypatch.setattr(store, "put", put)
+    assert client.post("/ingest/frame", **upload).status_code == 202
+    assert producer.records[0] == producer.records[1]

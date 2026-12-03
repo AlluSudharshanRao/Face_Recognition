@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Expose **HTTPS** entry for edge devices: validate a JPEG, store it in the **raw** object bucket, enqueue asynchronous processing on **Kafka**, return **202 Accepted** immediately with correlation ids.
+Expose an HTTP entry for edge devices: validate a JPEG, store it in the **raw** object bucket, enqueue asynchronous processing on **Kafka**, return **202 Accepted** immediately with correlation ids. Optional `wait_seconds` / `GET /ingest/result/{request_id}` surface the **per-frame** worker match. The same service also hosts **identity registration** (`/identities*`) for operator clients (not phone UI).
 
 ## Gate
 
@@ -47,6 +47,11 @@ sequenceDiagram
 ```
 
 ## API summary
+
+| Area | Paths |
+| ---- | ----- |
+| Ingest | `POST /ingest/frame`, `GET /ingest/result/{request_id}`, `GET /healthz` |
+| Registration | `POST /identities/register`, `GET/POST/DELETE /identities…` ([how-to](../how-to/register-identities.md)) |
 
 Full spec: [HTTP ingestion API reference](../reference/http-ingestion-api.md)
 
@@ -128,11 +133,11 @@ Content-Type: application/json
 
 ```powershell
 .\.venv\Scripts\python -m fr_ingest
-# Default http://127.0.0.1:8000 — see uvicorn binding in __main__
+# Default bind 0.0.0.0:8000 — LAN-reachable; see uvicorn binding in __main__
 curl.exe http://localhost:8000/healthz
 ```
 
-How-to: [Run ingestion API](../how-to/run-ingestion-api.md)
+How-to: [Run ingestion API](../how-to/run-ingestion-api.md) · [Register identities](../how-to/register-identities.md)
 
 ## Failure modes
 

@@ -20,6 +20,7 @@ In-depth documentation for each implementation stage: **why it exists**, **how i
 | ----- | -------- |
 | End-to-end sequence | [Full pipeline sequence](../reference/full-pipeline-sequence.md) |
 | HTTP API | [HTTP ingestion API](../reference/http-ingestion-api.md) |
+| Register people | [Register identities](../how-to/register-identities.md) |
 | Kafka JSON | [Kafka frame message](../reference/kafka-frame-message.md) |
 | S3 keys | [S3 key layout](../reference/s3-key-layout.md) |
 | Redis | [Redis key patterns](../reference/redis-key-patterns.md) |

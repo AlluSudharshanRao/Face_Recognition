@@ -59,6 +59,11 @@ class AppSettings(DatabaseSettings):
         validation_alias="AUTH_MODE",
     )
     jwt_public_key_pem: str | None = Field(default=None, validation_alias="JWT_PUBLIC_KEY_PEM")
+    admin_api_token: str | None = Field(
+        default=None,
+        validation_alias="ADMIN_API_TOKEN",
+        description="Shared secret for identity registration APIs (Bearer or X-Admin-Token).",
+    )
 
     log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
 
@@ -69,6 +74,7 @@ class AppSettings(DatabaseSettings):
     )
     ingest_idempotency_ttl_seconds: int = Field(
         default=86_400,
+        gt=0,
         validation_alias="INGEST_IDEMPOTENCY_TTL_SECONDS",
         description="How long duplicate Idempotency-Key responses are cached in Redis.",
     )
@@ -102,10 +108,10 @@ class AppSettings(DatabaseSettings):
         "Use ~0.40 for InsightFace; ~0.92 for the deterministic stub.",
     )
 
-    vote_window_size: int = Field(default=5, validation_alias="VOTE_WINDOW_SIZE")
-    vote_window_seconds: int = Field(default=30, validation_alias="VOTE_WINDOW_SECONDS")
-    vote_min_matches: int = Field(default=3, validation_alias="VOTE_MIN_MATCHES")
-    event_cooldown_seconds: int = Field(default=60, validation_alias="EVENT_COOLDOWN_SECONDS")
+    vote_window_size: int = Field(default=5, gt=0, validation_alias="VOTE_WINDOW_SIZE")
+    vote_window_seconds: int = Field(default=30, gt=0, validation_alias="VOTE_WINDOW_SECONDS")
+    vote_min_matches: int = Field(default=3, gt=0, validation_alias="VOTE_MIN_MATCHES")
+    event_cooldown_seconds: int = Field(default=60, gt=0, validation_alias="EVENT_COOLDOWN_SECONDS")
 
     notification_channel: NotificationChannel = Field(
         default=NotificationChannel.LOG,

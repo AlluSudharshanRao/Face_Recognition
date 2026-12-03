@@ -12,13 +12,18 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | `verify-stage1.ps1` fails Kafka | Redpanda healthy? | `docker compose logs redpanda`; re-run script |
 | MinIO 403 | Wrong keys in `.env` | Match `minioadmin` defaults in `.env.example` |
 
-## Ingestion (Stage 3)
+## Ingestion / registration (Stage 3 + 5)
 
 | Symptom | Check | Fix |
 | ------- | ----- | --- |
 | `415` on upload | JPEG has `FF D8` … `FF D9` | Use valid JPEG; see [HTTP API](reference/http-ingestion-api.md) |
 | `502` s3/kafka | Stack up? | Verify Stage 1; check `S3_ENDPOINT`, `KAFKA_BROKERS` |
-| `401` | `AUTH_MODE=required` | Set `AUTH_MODE=disabled` locally or provide JWT |
+| `401` on `/ingest/frame` | `AUTH_MODE=required` | Set `AUTH_MODE=disabled` locally or provide JWT |
+| `401` on `/identities*` | Wrong/missing token | Send `X-Admin-Token` matching `ADMIN_API_TOKEN` in `.env` |
+| `422` register / no face | InsightFace backend | Use a clear face photo, or stub backend for byte-identical tests |
+| Other device cannot reach `:8000` | Firewall / wrong IP | Use Wi‑Fi IPv4; allow TCP 8000; or use Cloudflare Tunnel — [register how-to](how-to/register-identities.md) |
+| Tunnel `429` / expired URL | Quick tunnel churn | Wait and restart `cloudflared`; copy the new `trycloudflare.com` URL |
+| Postgres auth fail on `5432` | Host Postgres vs Compose | Use host port **5433** (`DATABASE_URL` in `.env.example`) |
 
 ## Worker (Stages 4–7)
 

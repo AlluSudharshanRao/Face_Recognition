@@ -38,8 +38,8 @@ docker compose -f infra/docker-compose.yml up -d
 # Stage 3 — terminal A
 .\.venv\Scripts\python -m fr_ingest
 
-# Stage 5 — enroll (optional, for match tests)
-.\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\sample.jpg
+# Stage 5 — register a face (HTTP; or use python -m fr_core.enroll)
+# curl.exe -X POST http://127.0.0.1:8000/identities/register -H "X-Admin-Token: dev-admin-token" -F "display_name=Alice" -F "frame=@.\sample.jpg;type=image/jpeg"
 
 # Stages 4–7 — terminal B (after POSTing a frame to :8000)
 .\.venv\Scripts\python -m fr_worker
@@ -55,7 +55,7 @@ See [Getting started](docs/getting-started.md) for curl examples and verificatio
 | Path | Purpose |
 | ---- | ------- |
 | `src/fr_core/` | Settings, schemas, DB models, embeddings, voting, notifications, `config_check`, `enroll` |
-| `src/fr_ingest/` | FastAPI ingestion — `POST /ingest/frame` |
+| `src/fr_ingest/` | FastAPI — `POST /ingest/frame`, match result poll, `/identities*` registration |
 | `src/fr_worker/` | Kafka worker — fetch, match, vote, notify |
 | `alembic/` | Database migrations |
 | `infra/` | [docker-compose.yml](infra/docker-compose.yml) — Postgres+pgvector, Redis, MinIO, Redpanda |

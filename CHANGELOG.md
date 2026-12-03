@@ -9,7 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Registration API:** `POST /identities/register`, list/enroll/deactivate under `/identities` with `ADMIN_API_TOKEN`
+- **Ingest match result:** optional `wait_seconds` on `POST /ingest/frame` and `GET /ingest/result/{request_id}`
 - **Embeddings:** Optional InsightFace backend (`EMBEDDING_BACKEND=insightface`, `pip install -e ".[ml]"`); pgvector dim widened to 512; deterministic stub remains CI default
+- **Docs:** Registration expose guide (LAN + Cloudflare Tunnel), HTTP API identities section, getting-started/config/stages aligned; [register identities](docs/how-to/register-identities.md)
 - **Docs:** [Feedback and retraining (planned)](docs/future/feedback-and-retraining.md) — current gaps, schema reference, proposed Stages 9–12
 - **Observability:** MLflow (MinIO artifacts + Postgres backend), Prometheus, Grafana in Compose; `fr_ingest`/`fr_worker` metrics; optional MLflow on enroll — [how-to](docs/how-to/observability.md)
 - **Infra:** Switch object storage images to community forks `pgsty/minio` and `pgsty/mc` (upstream Hub images no longer published)
@@ -26,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `README.md`, `docs/getting-started.md`, `docs/design-overview.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/implementation-roadmap.md`, `docs/README.md`, `docs/how-to/README.md` — aligned with Stages 0–7
+- `README.md`, `docs/getting-started.md`, `docs/design-overview.md`, `docs/architecture.md`, `docs/configuration.md`, `docs/implementation-roadmap.md`, `docs/README.md`, `docs/how-to/README.md`, stage 3/5 pages, HTTP reference, troubleshooting — aligned with Stages 0–8 plus registration API / match-result
 - `pyproject.toml` — runtime deps for FastAPI, boto3, Kafka, Redis, pgvector, JWT
 - `.env.example` — variables for ingestion hardening, embeddings, voting, notifications
 

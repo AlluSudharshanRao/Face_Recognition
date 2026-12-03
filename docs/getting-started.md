@@ -14,7 +14,7 @@ See [Design overview](design-overview.md) for the full system picture, [Stage re
 ```text
 .
 |-- src/fr_core/          # Settings, schemas, DB models, embeddings, voting, notifications
-|-- src/fr_ingest/        # FastAPI ingestion (Stage 3)
+|-- src/fr_ingest/        # FastAPI ingestion + identity registration (Stage 3/5)
 |-- src/fr_worker/        # Kafka worker (Stages 4-7)
 |-- alembic/              # Database migrations (Stage 2+)
 |-- infra/                # Docker Compose (Stage 1)
@@ -66,22 +66,35 @@ Terminal A:
 Terminal B — POST a valid JPEG (SOI `FF D8`, EOI `FF D9`):
 
 ```powershell
-curl -X POST http://localhost:8000/ingest/frame `
+curl.exe -X POST http://localhost:8000/ingest/frame `
   -F "device_id=dev1" -F "camera_name=front" -F "timestamp_ms=1710000000000" `
   -F "frame=@your.jpg;type=image/jpeg"
 ```
 
-Expect **202** with `request_id` and `s3_key`.
+Expect **202** with `request_id` and `s3_key`. Optional: `wait_seconds=15` to block until the worker match result is ready (needs worker running), or poll `GET /ingest/result/{request_id}`.
 
-Detail: [Run ingestion API](how-to/run-ingestion-api.md).
+Detail: [Run ingestion API](how-to/run-ingestion-api.md), [HTTP API](reference/http-ingestion-api.md).
 
-## 5. Enroll a known identity (Stage 5)
+## 5. Register a known identity (Stage 5)
+
+**HTTP (preferred for other devices / terminal testing):**
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/identities/register" `
+  -H "X-Admin-Token: dev-admin-token" `
+  -F "display_name=Alice" `
+  -F "frame=@.\your.jpg;type=image/jpeg"
+```
+
+Set `ADMIN_API_TOKEN` in `.env` (see `.env.example`). To hit this from another laptop, use LAN IP or Cloudflare Tunnel — [Register identities](how-to/register-identities.md).
+
+**CLI alternative:**
 
 ```powershell
 .\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\your.jpg
 ```
 
-Detail: [Enroll and match](how-to/enroll-and-match.md).
+Detail: [Register identities](how-to/register-identities.md), [Enroll and match](how-to/enroll-and-match.md).
 
 ## 6. Worker — full pipeline (Stages 4–7)
 

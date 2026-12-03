@@ -16,9 +16,9 @@ This roadmap matches the staged plan used for development: each stage ends with 
 | **0** | Repo skeleton, `fr_core` settings/schemas, `python -m fr_core.config_check` | Config loads; missing env fails fast; summary is redacted |
 | **1** | Docker Compose: Postgres + pgvector, Redis, MinIO, Redpanda/Kafka | Health checks: DB extension, Redis PING, S3 put/get, topic produce/consume |
 | **2** | Alembic migrations for core tables | Clean migration from empty DB; tables present |
-| **3** | FastAPI ingestion: `POST /ingest/frame` → MinIO + Kafka | 202 + `request_id`; object exists; message on `frames.incoming` |
+| **3** | FastAPI ingestion: `POST /ingest/frame` → MinIO + Kafka; match wait/poll; `/identities*` on same service | 202 + `request_id`; object exists; message on `frames.incoming` |
 | **4** | ML worker: consume → fetch → `audit_log` | Fetch path; idempotency on `request_id` + stage |
-| **5** | Embeddings + pgvector search | Enroll + match known; reject unknown |
+| **5** | Embeddings + pgvector search; HTTP register + CLI enroll | Enroll + match known; reject unknown |
 | **6** | Temporal voting + event state in Redis + `events` rows | Consensus + cooldown behavior |
 | **7** | Notification stub + `notifications` persistence | One notification per committed event |
 | **8** | E2E script + failure drills | Happy path + degraded dependency behavior |
@@ -32,7 +32,7 @@ This roadmap matches the staged plan used for development: each stage ends with 
 | **2** | Implemented | [stage-2](stages/stage-2-database.md), [migrations](how-to/add-database-migration.md) |
 | **3** | Implemented | [stage-3](stages/stage-3-ingestion.md), [run ingestion API](how-to/run-ingestion-api.md) |
 | **4** | Implemented | [stage-4](stages/stage-4-worker-fetch.md), [run worker](how-to/run-worker.md) |
-| **5** | Implemented | [stage-5](stages/stage-5-embeddings.md), [enroll and match](how-to/enroll-and-match.md) |
+| **5** | Implemented | [stage-5](stages/stage-5-embeddings.md), [register identities](how-to/register-identities.md), [enroll and match](how-to/enroll-and-match.md) |
 | **6** | Implemented | [stage-6](stages/stage-6-voting.md), [temporal voting](how-to/temporal-voting.md) |
 | **7** | Implemented | [stage-7](stages/stage-7-notifications.md), [notifications](how-to/notifications.md) |
 | **8** | Implemented | [stage-8](stages/stage-8-e2e.md), [run E2E](how-to/run-e2e.md) |

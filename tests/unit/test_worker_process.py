@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from fr_core.db.models import AuditStatus
+from fr_core.embeddings.embedder import FaceNotFoundError
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
 from fr_worker import db
@@ -32,7 +33,10 @@ class _Body:
 
 
 @pytest.mark.unit
-def test_process_incoming_writes_started_and_succeeded(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("no_face", [False, True])
+def test_process_incoming_writes_started_and_succeeded(
+    monkeypatch: pytest.MonkeyPatch, no_face: bool,
+) -> None:
     settings = AppSettings(
         DATABASE_URL="postgresql+psycopg://app:app@localhost:5432/app",
         REDIS_URL="redis://localhost:6379/0",
@@ -82,11 +86,16 @@ def test_process_incoming_writes_started_and_succeeded(monkeypatch: pytest.Monke
         cooldown_seconds=60,
     )
 
+    embedder = MagicMock() if no_face else None
+    if embedder is not None:
+        embedder.embed.side_effect = FaceNotFoundError("no face")
+
     process_incoming(
         incoming,
         settings=settings,
         s3=_FakeS3(b"\xff\xd8\xff\xd9"),
         voter=voter,
+        embedder=embedder,
     )
 
     fetch_writes = [w for w in writes if w["stage"] == STAGE_FETCH]
@@ -101,6 +110,7 @@ def test_process_incoming_writes_started_and_succeeded(monkeypatch: pytest.Monke
     assert match_writes[-1]["detail_json"]["matched"] is False
 
     vote_writes = [w for w in writes if w["stage"] == STAGE_VOTING]
-    assert vote_writes[0]["status"] == AuditStatus.STARTED
+    if not no_face:
+        assert vote_writes[0]["status"] == AuditStatus.STARTED
     assert vote_writes[-1]["status"] == AuditStatus.SUCCEEDED
-    assert vote_writes[-1]["detail_json"]["vote_result"] == "pending"
+    assert vote_writes[-1]["detail_json"]["vote_result"] == ("no_face" if no_face else "pending")

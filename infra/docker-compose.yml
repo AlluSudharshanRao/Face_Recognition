@@ -12,7 +12,8 @@ services:
       POSTGRES_PASSWORD: app
       POSTGRES_DB: app
     ports:
-      - "5432:5432"
+      # Host 5433 avoids conflict with a local Windows PostgreSQL on 5432.
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
@@ -146,7 +147,7 @@ services:
     command:
       - |
         set -e
-        pip install --no-cache-dir 'setuptools<81' 'mlflow==2.14.1' psycopg2-binary boto3
+        pip install --no-cache-dir 'setuptools<81' 'sqlalchemy>=2.0,<2.0.44' 'mlflow==2.14.1' psycopg2-binary boto3
         exec mlflow server \
           --host 0.0.0.0 --port 5000 \
           --backend-store-uri postgresql://app:app@postgres:5432/mlflow \

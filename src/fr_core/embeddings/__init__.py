@@ -8,7 +8,14 @@ from fr_core.embeddings.embedder import (
     get_embedder,
 )
 from fr_core.embeddings.match import MatchResult
-from fr_core.embeddings.store import enroll_identity, search_best_match
+from fr_core.embeddings.store import (
+    create_identity,
+    deactivate_identity,
+    enroll_identity,
+    list_identities,
+    search_best_match,
+    upsert_embedding,
+)
 
 __all__ = [
     "DeterministicEmbedder",
@@ -16,7 +23,11 @@ __all__ = [
     "FaceNotFoundError",
     "MatchResult",
     "clear_embedder_cache",
+    "create_identity",
+    "deactivate_identity",
     "enroll_identity",
     "get_embedder",
+    "list_identities",
     "search_best_match",
+    "upsert_embedding",
 ]

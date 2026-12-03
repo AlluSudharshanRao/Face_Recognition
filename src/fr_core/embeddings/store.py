@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -12,21 +13,50 @@ from fr_core.embeddings.embedder import Embedder
 from fr_core.embeddings.match import MatchResult
 
 
-def enroll_identity(
+def create_identity(session: Session, *, display_name: str) -> Identity:
+    identity = Identity(display_name=display_name.strip(), status=IdentityStatus.ACTIVE)
+    session.add(identity)
+    session.flush()
+    return identity
+
+
+def get_identity(session: Session, identity_id: uuid.UUID) -> Identity | None:
+    return session.get(Identity, identity_id)
+
+
+def list_identities(session: Session, *, include_inactive: bool = False) -> list[Identity]:
+    stmt = select(Identity).order_by(Identity.created_at.desc())
+    if not include_inactive:
+        stmt = stmt.where(Identity.status == IdentityStatus.ACTIVE)
+    return list(session.scalars(stmt).all())
+
+
+def deactivate_identity(session: Session, identity_id: uuid.UUID) -> Identity | None:
+    identity = session.get(Identity, identity_id)
+    if identity is None:
+        return None
+    identity.status = IdentityStatus.INACTIVE
+    session.flush()
+    return identity
+
+
+def upsert_embedding(
     session: Session,
     *,
-    display_name: str,
+    identity_id: uuid.UUID,
     image_bytes: bytes,
     embedder: Embedder,
     model_name: str | None = None,
-) -> uuid.UUID:
-    """Create an active identity and store its embedding (one row per model)."""
+) -> dict[str, Any]:
+    """Embed image and upsert the identity's vector for this model."""
+    identity = session.get(Identity, identity_id)
+    if identity is None:
+        raise KeyError(f"identity not found: {identity_id}")
+    if identity.status != IdentityStatus.ACTIVE:
+        raise ValueError("identity is inactive")
+
     model = model_name or embedder.model_name
     vector = embedder.embed(image_bytes)
-
-    identity = Identity(display_name=display_name, status=IdentityStatus.ACTIVE)
-    session.add(identity)
-    session.flush()
 
     row = session.scalar(
         select(IdentityEmbedding).where(
@@ -45,6 +75,31 @@ def enroll_identity(
     else:
         row.embedding = vector
     session.flush()
+    return {
+        "identity_id": str(identity.id),
+        "display_name": identity.display_name,
+        "model_name": model,
+        "embedding_dim": len(vector),
+    }
+
+
+def enroll_identity(
+    session: Session,
+    *,
+    display_name: str,
+    image_bytes: bytes,
+    embedder: Embedder,
+    model_name: str | None = None,
+) -> uuid.UUID:
+    """Create an active identity and store its embedding (one row per model)."""
+    identity = create_identity(session, display_name=display_name)
+    upsert_embedding(
+        session,
+        identity_id=identity.id,
+        image_bytes=image_bytes,
+        embedder=embedder,
+        model_name=model_name,
+    )
     return identity.id
 
 

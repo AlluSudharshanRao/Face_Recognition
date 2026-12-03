@@ -34,7 +34,8 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
     """Assign/propagate X-Request-ID and emit structured access logs."""
 
     async def dispatch(self, request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-        request_id = request.headers.get("X-Request-ID") or uuid.uuid4().hex
+        request.state.frame_request_id = uuid.uuid4().hex
+        request_id = request.headers.get("X-Request-ID") or request.state.frame_request_id
         request.state.request_id = request_id
         start = time.perf_counter()
 

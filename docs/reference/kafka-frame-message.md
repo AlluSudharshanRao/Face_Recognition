@@ -37,7 +37,7 @@ After ingestion stores a frame, it publishes **one JSON object per upload** to t
 
 - Malformed JSON or schema violations: message **committed and skipped** (logged as warning).
 - Valid messages: `process_incoming()` runs stages 4–7.
-- Consumer group: `WORKER_GROUP_ID` or auto-generated; offset policy `WORKER_AUTO_OFFSET_RESET`.
+- Consumer group: `WORKER_GROUP_ID` or `fr-worker`; offset policy `WORKER_AUTO_OFFSET_RESET`.
 
 ```mermaid
 sequenceDiagram

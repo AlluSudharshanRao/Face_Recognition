@@ -1,8 +1,66 @@
 # HTTP ingestion API reference
 
-Service: **`fr_ingest`** (FastAPI). Default base URL: `http://localhost:8000`.
+Service: **`fr_ingest`** (FastAPI). Default base URL: `http://localhost:8000` (binds `0.0.0.0:8000`).
+
+Also reachable over LAN (`http://<host-lan-ip>:8000`) or a Cloudflare quick tunnel (`https://….trycloudflare.com`) — see [Register identities](../how-to/register-identities.md#expose-for-another-device-terminal-testing).
 
 ## Endpoints
+
+### Identity registration
+
+Operator APIs to create known people and store a reference face embedding. How-to: [Register identities](../how-to/register-identities.md).
+
+All `/identities*` routes require admin auth when `ADMIN_API_TOKEN` is set:
+
+| Header | Value |
+| ------ | ----- |
+| `X-Admin-Token` | `ADMIN_API_TOKEN` |
+| or `Authorization` | `Bearer <ADMIN_API_TOKEN>` |
+
+If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, these routes are open (local only).
+
+| Method | Path | Body | Success |
+| ------ | ---- | ---- | ------- |
+| `POST` | `/identities/register` | multipart: `display_name`, `frame` (JPEG) | `201` create + enroll |
+| `POST` | `/identities` | JSON `{"display_name":"Alice"}` | `201` create only |
+| `POST` | `/identities/{id}/enroll` | multipart: `frame` (JPEG) | `200` upsert embedding |
+| `GET` | `/identities` | — | `200` list (`?include_inactive=true`) |
+| `GET` | `/identities/{id}` | — | `200` one person |
+| `DELETE` | `/identities/{id}` | — | `200` deactivate |
+
+**`POST /identities/register` response `201`:**
+
+```json
+{
+  "ok": true,
+  "status": "active",
+  "identity_id": "...",
+  "display_name": "Alice",
+  "model_name": "deterministic-v1",
+  "embedding_dim": 512
+}
+```
+
+| Status | When |
+| ------ | ---- |
+| `401` | Missing/wrong admin token |
+| `415` | Invalid JPEG |
+| `422` | Empty name, or no face detected (InsightFace) |
+| `404` | Unknown `identity_id` on get/enroll/delete |
+| `409` | Enroll conflict (e.g. inactive identity) |
+
+Example:
+
+```powershell
+curl.exe -X POST "http://localhost:8000/identities/register" `
+  -H "X-Admin-Token: dev-admin-token" `
+  -F "display_name=Alice" `
+  -F "frame=@C:\photos\alice.jpg;type=image/jpeg"
+```
+
+### `GET /tools/register`
+
+Static laptop webcam page: capture one JPEG and `POST /identities/register`. How-to: [Register identities](../how-to/register-identities.md#live-capture-laptop-camera).
 
 ### `GET /healthz`
 
@@ -14,11 +72,32 @@ Liveness probe.
 { "status": "ok" }
 ```
 
+### `GET /ingest/result/{request_id}`
+
+Poll the worker match outcome for a frame that was already accepted.
+
+**Response `200`:**
+
+```json
+{
+  "request_id": "a1b2c3d4e5f64789a0b1c2d3e4f56789",
+  "match_status": "matched",
+  "matched": true,
+  "identity_id": "...",
+  "display_name": "Alice",
+  "similarity": 0.95,
+  "no_face": false,
+  "model_name": "deterministic-v1"
+}
+```
+
+`match_status` is one of: `pending`, `matched`, `unknown`, `no_face`.
+
 ### `POST /ingest/frame`
 
-Accept one JPEG frame, store in MinIO, publish job to Kafka.
+Accept one JPEG frame, store in MinIO, publish job to Kafka. Matching still runs in `fr_worker`.
 
-**Status:** `202 Accepted` on success (not `200`).
+**Status:** `202 Accepted` by default. With `wait_seconds` > 0, may return `200` once match audit is ready.
 
 #### Request
 
@@ -28,6 +107,7 @@ Accept one JPEG frame, store in MinIO, publish job to Kafka.
 | `camera_name` | form field | yes | Camera label on device |
 | `timestamp_ms` | form field | yes | Epoch milliseconds (≥ 0) |
 | `location` | form field | no | Optional location string |
+| `wait_seconds` | form field | no | `0`–`60`. If > 0, wait for worker match before responding |
 | `frame` | file upload | yes | JPEG file (`image/jpeg`) |
 | `Authorization` | header | if `AUTH_MODE=required` | `Bearer <JWT>` (RS256) |
 | `Idempotency-Key` | header | no | Safe retry key (scoped per `device_id`) |
@@ -35,7 +115,7 @@ Accept one JPEG frame, store in MinIO, publish job to Kafka.
 
 **Content-Type:** `multipart/form-data`
 
-#### Success response `202`
+#### Success response `202` (default, no wait)
 
 Headers:
 
@@ -53,9 +133,27 @@ Body:
 }
 ```
 
-- `request_id` — used in `audit_log`, Kafka message, and worker idempotency.
-- `s3_key` — object key in `S3_BUCKET_RAW` (see [S3 key layout](s3-key-layout.md)).
+#### Success response with wait (`wait_seconds=15`)
 
+May be `200` when match finished, or `202` with `match_status: "timeout"`:
+
+```json
+{
+  "request_id": "a1b2c3d4e5f64789a0b1c2d3e4f56789",
+  "s3_key": "raw/dev1/front/2024/03/09/a1b2c3d4e5f64789a0b1c2d3e4f56789.jpg",
+  "match_status": "matched",
+  "matched": true,
+  "identity_id": "...",
+  "display_name": "Alice",
+  "similarity": 0.95,
+  "no_face": false,
+  "model_name": "deterministic-v1"
+}
+```
+
+- `request_id` — server-assigned frame ID used by the audit log, Kafka message, and worker. The `X-Request-ID` header correlates the HTTP attempt.
+- `s3_key` — object key in `S3_BUCKET_RAW` (see [S3 key layout](s3-key-layout.md)).
+- `matched` / `match_status` — per-frame recognition result from the worker (not the multi-frame voting event).
 #### Error responses
 
 | Status | When | Example `detail` |
@@ -64,6 +162,8 @@ Body:
 | `422` | Validation (empty device, bad timestamp) | `"device_id and camera_name are required"` |
 | `401` | JWT missing/invalid (`AUTH_MODE=required`) | `"missing bearer token"` |
 | `502` | S3 or Kafka failure after validation | `"s3 upload failed: ..."` |
+| `409` | Same retry key in progress or reused with different pending upload data | `"Frame upload already in progress"` |
+| `503` | Redis unavailable for an upload with an idempotency key | `"Idempotency store unavailable"` |
 
 #### Example: PowerShell
 
@@ -75,7 +175,14 @@ curl.exe -X POST "http://localhost:8000/ingest/frame" `
   -F "camera_name=front" `
   -F "timestamp_ms=1710000000000" `
   -F "location=porch" `
+  -F "wait_seconds=15" `
   -F "frame=@C:\photos\visitor.jpg;type=image/jpeg"
+```
+
+Poll later if you did not wait:
+
+```powershell
+curl.exe "http://localhost:8000/ingest/result/YOUR_REQUEST_ID"
 ```
 
 #### Example: Python `httpx`

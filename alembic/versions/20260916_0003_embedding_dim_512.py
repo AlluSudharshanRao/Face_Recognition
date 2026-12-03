@@ -11,14 +11,43 @@ branch_labels = None
 depends_on = None
 
 
-def upgrade() -> None:
-    # Existing 128-d rows cannot widen in place; clear and re-enroll after upgrade.
+def _switch_dimensions(source: int, target: int) -> None:
+    # Vectors from different models or dimensions cannot be converted reliably.
+    # Keep each gallery so crossing the revision in either direction is reversible.
+    op.execute("""
+        CREATE TABLE IF NOT EXISTS identity_embedding_archive (
+            id uuid NOT NULL,
+            identity_id uuid NOT NULL REFERENCES identities(id) ON DELETE CASCADE,
+            model_name varchar(100) NOT NULL,
+            embedding vector NOT NULL,
+            dimension integer NOT NULL CHECK (dimension = vector_dims(embedding)),
+            created_at timestamptz NOT NULL,
+            updated_at timestamptz NOT NULL,
+            PRIMARY KEY (identity_id, model_name, dimension)
+        )
+    """)
+    op.execute("LOCK TABLE identity_embeddings IN ACCESS EXCLUSIVE MODE")
+    op.execute(f"""
+        INSERT INTO identity_embedding_archive
+            (id, identity_id, model_name, embedding, dimension, created_at, updated_at)
+        SELECT id, identity_id, model_name, embedding, {source}, created_at, updated_at
+        FROM identity_embeddings
+    """)
     op.execute("DELETE FROM identity_embeddings")
-    op.execute("ALTER TABLE identity_embeddings DROP COLUMN embedding")
-    op.execute("ALTER TABLE identity_embeddings ADD COLUMN embedding vector(512) NOT NULL")
+    op.execute(f"ALTER TABLE identity_embeddings ALTER COLUMN embedding TYPE vector({target})")
+    op.execute(f"""
+        WITH restored AS (
+            DELETE FROM identity_embedding_archive WHERE dimension = {target}
+            RETURNING id, identity_id, model_name, embedding, created_at, updated_at
+        )
+        INSERT INTO identity_embeddings (id, identity_id, model_name, embedding, created_at, updated_at)
+        SELECT id, identity_id, model_name, embedding, created_at, updated_at FROM restored
+    """)
+
+
+def upgrade() -> None:
+    _switch_dimensions(128, 512)
 
 
 def downgrade() -> None:
-    op.execute("DELETE FROM identity_embeddings")
-    op.execute("ALTER TABLE identity_embeddings DROP COLUMN embedding")
-    op.execute("ALTER TABLE identity_embeddings ADD COLUMN embedding vector(128) NOT NULL")
+    _switch_dimensions(512, 128)

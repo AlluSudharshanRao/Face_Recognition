@@ -7,7 +7,7 @@ This procedure starts **PostgreSQL (with pgvector)**, **Redis**, **MinIO**, and 
 ## Prerequisites
 
 - **Docker Desktop** (or Docker Engine + Compose v2) running on Windows, macOS, or Linux.
-- Ports **5432**, **6379**, **9000**, **9001**, **19092**, **9644**, **18081**, **18082** available on localhost.
+- Host ports **5433** (Postgres → container 5432), **6379**, **9000**, **9001**, **19092**, **9644**, **18081**, **18082** available. Compose maps Postgres to **5433** so it does not collide with a native Windows Postgres on 5432 — match `DATABASE_URL` in `.env.example`.
 
 ## Start services
 

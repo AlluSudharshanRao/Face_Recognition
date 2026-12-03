@@ -13,7 +13,7 @@ This document describes **what exists today**, **what is not implemented**, and 
 | Capability | Location |
 | ---------- | -------- |
 | Runtime pipeline | `fr_ingest` → Kafka → `fr_worker` (fetch, match, vote, notify) |
-| Manual enrollment | `python -m fr_core.enroll` → `identities` + `identity_embeddings` |
+| Manual enrollment | `POST /identities/register` or `python -m fr_core.enroll` → `identities` + `identity_embeddings` |
 | Stub embedder | `fr_core.embeddings` — deterministic vectors for local/CI (not production ML) |
 | **`feedback` table + ORM** | Migration `20260514_0001`, model `Feedback` in `src/fr_core/db/models.py` |
 

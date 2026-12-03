@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import time
-from json import JSONDecodeError
+import uuid
 from typing import Any
 
 from confluent_kafka import Consumer, KafkaException
@@ -17,7 +17,7 @@ from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
 from fr_core.notifications import build_dispatcher, persist_and_dispatch_notification
 from fr_core.notifications.dispatcher import NotificationDispatcher
-from fr_core.voting.engine import TemporalVoter, VoteResult
+from fr_core.voting.engine import TemporalVoter, VoteDecision, VoteResult
 from fr_core.voting.factory import build_voter
 from fr_worker import db
 from fr_worker.deps import build_consumer, get_app_settings, get_s3_client
@@ -92,18 +92,6 @@ def _match_identity(
     embedder: Embedder,
 ) -> MatchResult | None:
     """Embed frame and search pgvector; write stage5 audit rows."""
-    if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_MATCH):
-        try:
-            vector = embedder.embed(body)
-        except FaceNotFoundError:
-            return None
-        return search_best_match(
-            session,
-            vector,
-            model_name=settings.embedding_model_name,
-            min_similarity=settings.match_min_similarity,
-        )
-
     db.write_audit(
         session,
         request_id=incoming.request_id,
@@ -130,7 +118,7 @@ def _match_identity(
                 "reason": str(exc),
             },
         )
-        return None
+        raise
 
     match = search_best_match(
         session,
@@ -237,19 +225,8 @@ def _apply_temporal_voting(
     match: MatchResult | None,
     voter: TemporalVoter,
     dispatcher: NotificationDispatcher | None = None,
-) -> None:
-    """Record vote in Redis; commit events row when consensus + cooldown allow."""
-    if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_VOTING):
-        db.write_audit(
-            session,
-            request_id=incoming.request_id,
-            stage=STAGE_VOTING,
-            status=AuditStatus.SKIPPED,
-            message="already succeeded; skipping",
-            detail_json={"s3_key": incoming.s3_key},
-        )
-        return
-
+) -> VoteDecision:
+    """Record a vote and persist consensus before applying its Redis cooldown."""
     db.write_audit(
         session,
         request_id=incoming.request_id,
@@ -266,6 +243,8 @@ def _apply_temporal_voting(
         timestamp_ms=incoming.timestamp_ms,
         identity_id=match.identity_id if match else None,
         similarity=match.similarity if match else None,
+        defer_finalize=True,
+        source=incoming,
     )
 
     detail: dict[str, Any] = {
@@ -274,34 +253,16 @@ def _apply_temporal_voting(
         "vote_count": decision.vote_count,
     }
 
-    if decision.result == VoteResult.COMMIT_MATCH:
-        record_worker_event_committed("commit_match", settings)
-        event_id, created = persist_committed_event(session, incoming, decision=decision, match=match)
+    if decision.result in (VoteResult.COMMIT_MATCH, VoteResult.COMMIT_UNKNOWN):
+        event_id, created = persist_committed_event(session, incoming, decision=decision)
         detail["event_id"] = str(event_id)
-        detail["identity_id"] = str(decision.identity_id)
+        detail["identity_id"] = str(decision.identity_id) if decision.identity_id else None
         detail["event_created"] = created
-        message = "consensus reached; event committed (matched)"
+        detail["finalize_vote"] = True
+        message = f"consensus reached; event recorded ({decision.result.value})"
         if created:
             _dispatch_notification(
-                incoming,
-                settings=settings,
-                session=session,
-                event_id=event_id,
-                dispatcher=dispatcher,
-            )
-    elif decision.result == VoteResult.COMMIT_UNKNOWN:
-        record_worker_event_committed("commit_unknown", settings)
-        event_id, created = persist_committed_event(session, incoming, decision=decision, match=match)
-        detail["event_id"] = str(event_id)
-        detail["event_created"] = created
-        message = "consensus reached; event committed (unknown)"
-        if created:
-            _dispatch_notification(
-                incoming,
-                settings=settings,
-                session=session,
-                event_id=event_id,
-                dispatcher=dispatcher,
+                incoming, settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
             )
     elif decision.result == VoteResult.COOLDOWN:
         message = "consensus reached but suppressed by cooldown"
@@ -318,6 +279,7 @@ def _apply_temporal_voting(
         message=message,
         detail_json=detail,
     )
+    return decision
 
 
 def process_incoming(
@@ -332,23 +294,40 @@ def process_incoming(
     """Fetch object from S3, embed, match, vote, and notify on committed events."""
     embedder = embedder or get_embedder(settings)
     voter = voter or build_voter(settings)
+    commit_result = None
+    identity_id = None
+    committed_now = False
     with db.session_scope() as session:
-        body = _fetch_frame_body(incoming, settings=settings, s3=s3, session=session)
-        match = _match_identity(
-            incoming,
-            settings=settings,
-            session=session,
-            body=body,
-            embedder=embedder,
-        )
-        _apply_temporal_voting(
-            incoming,
-            settings=settings,
-            session=session,
-            match=match,
-            voter=voter,
-            dispatcher=dispatcher,
-        )
+        if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_VOTING):
+            detail = db.successful_audit_detail(session, request_id=incoming.request_id, stage=STAGE_VOTING)
+            if detail.get("finalize_vote"):
+                commit_result = detail.get("vote_result")
+                identity_id = uuid.UUID(detail["identity_id"]) if detail.get("identity_id") else None
+        else:
+            body = _fetch_frame_body(incoming, settings=settings, s3=s3, session=session)
+            try:
+                match = _match_identity(
+                    incoming, settings=settings, session=session, body=body, embedder=embedder,
+                )
+            except FaceNotFoundError:
+                db.write_audit(
+                    session, request_id=incoming.request_id, stage=STAGE_VOTING,
+                    status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
+                    detail_json={"vote_result": "no_face"},
+                )
+                return
+            decision = _apply_temporal_voting(
+                incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,
+            )
+            if decision.result in (VoteResult.COMMIT_MATCH, VoteResult.COMMIT_UNKNOWN):
+                committed_now = True
+                commit_result = decision.result.value
+                identity_id = decision.identity_id
+
+    if commit_result is not None:
+        if committed_now:
+            record_worker_event_committed(commit_result, settings)
+        voter.finalize(incoming.device_id, incoming.camera_name, incoming.request_id, identity_id)
 
 
 def run(
@@ -363,7 +342,7 @@ def run(
     configure_logging(settings.log_level)
     start_worker_metrics_server(settings)
 
-    group_id = group_id or os.getenv("WORKER_GROUP_ID") or f"fr-worker-{int(time.time())}"
+    group_id = group_id or os.getenv("WORKER_GROUP_ID") or "fr-worker"
     max_messages = max_messages if max_messages is not None else int(os.getenv("WORKER_MAX_MESSAGES", "0") or "0")
     if max_messages <= 0:
         max_messages = None
@@ -395,11 +374,10 @@ def run(
             if msg.error():
                 raise KafkaException(msg.error())
 
-            raw = msg.value().decode("utf-8")
             try:
-                payload = json.loads(raw)
+                payload = json.loads(msg.value())
                 incoming = FrameIncomingMessage.model_validate(payload)
-            except (JSONDecodeError, ValueError):
+            except (ValueError, TypeError):
                 logger.warning("skipping malformed kafka message")
                 record_worker_skipped(settings)
                 consumer.commit(message=msg, asynchronous=False)
