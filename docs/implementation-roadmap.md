@@ -63,3 +63,9 @@ Stages 0–8 do **not** include human feedback APIs, automatic re-embedding, or 
 | Training export + retrain | ONNX/production model lifecycle |
 
 Full specification: **[Feedback and retraining (planned)](future/feedback-and-retraining.md)**.
+
+## Planned (not started): multi-identity doorbell video
+
+Doorbell wake → edge samples video as JPEG burst → detect/match **multiple** people → one visit event and notification. Today InsightFace uses largest face only; voting is per camera, not per person.
+
+Full specification: **[Multi-identity video (planned)](future/multi-identity-video.md)**.
