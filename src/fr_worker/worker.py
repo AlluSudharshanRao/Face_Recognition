@@ -125,6 +125,27 @@ def _faces_from_match_detail(detail: dict[str, Any]) -> list[dict[str, Any]]:
     return [{"bbox": [], "quality": 1.0, "matched": False}]
 
 
+def _faces_for_visit(
+    detail: dict[str, Any],
+    embeddings: list[FaceEmbedding] | None = None,
+) -> list[dict[str, Any]]:
+    """Attach embeddings (when available) for within-visit tracking."""
+    rows = _faces_from_match_detail(detail)
+    if not embeddings:
+        return rows
+    out: list[dict[str, Any]] = []
+    for i, row in enumerate(rows):
+        item = dict(row)
+        if i < len(embeddings):
+            item["embedding"] = list(embeddings[i].embedding)
+            if not item.get("bbox"):
+                item["bbox"] = list(embeddings[i].bbox)
+            if item.get("quality") is None:
+                item["quality"] = float(embeddings[i].quality)
+        out.append(item)
+    return out
+
+
 def _has_visit(incoming: FrameIncomingMessage) -> bool:
     return bool(incoming.visit_id and str(incoming.visit_id).strip())
 
@@ -316,6 +337,8 @@ def _apply_visit_aggregation(
         timestamp_ms=incoming.timestamp_ms,
         faces=faces,
         ttl_seconds=settings.visit_redis_ttl_seconds,
+        iou_threshold=settings.visit_track_iou_threshold,
+        emb_threshold=settings.visit_track_emb_threshold,
     )
 
     detail: dict[str, Any] = {
@@ -483,12 +506,11 @@ def process_incoming(
                     session, request_id=incoming.request_id, stage=STAGE_MATCH,
                 )
                 if is_visit:
-                    faces_detail = _faces_from_match_detail(detail)
                     visit_detail = _apply_visit_aggregation(
                         incoming,
                         settings=settings,
                         session=session,
-                        faces=faces_detail,
+                        faces=_faces_for_visit(detail),
                         visit_store=visit_store,
                         dispatcher=dispatcher,
                     )
@@ -563,7 +585,7 @@ def process_incoming(
                     incoming,
                     settings=settings,
                     session=session,
-                    faces=_faces_from_match_detail(match_detail),
+                    faces=_faces_for_visit(match_detail, faces),
                     visit_store=visit_store,
                     dispatcher=dispatcher,
                 )

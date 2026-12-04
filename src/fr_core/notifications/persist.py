@@ -37,7 +37,9 @@ def _build_payload(event: Event) -> dict[str, Any]:
         payload["visit_id"] = meta.get("visit_id")
         payload["summary"] = meta.get("summary")
         payload["identities"] = meta.get("identities") or []
+        payload["tracks"] = meta.get("tracks") or []
         payload["frame_count"] = meta.get("frame_count")
+        payload["unknown_track_count"] = meta.get("unknown_track_count")
         payload["unknown_face_sightings"] = meta.get("unknown_face_sightings")
         payload["max_unknowns_in_one_frame"] = meta.get("max_unknowns_in_one_frame")
     return payload

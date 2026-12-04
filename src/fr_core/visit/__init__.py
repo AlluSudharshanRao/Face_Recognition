@@ -6,6 +6,7 @@ from fr_core.visit.aggregate import (
     VisitAggregate,
     VisitStore,
     build_visit_store,
+    tracks_for_event,
     visit_event_request_id,
 )
 
@@ -15,5 +16,6 @@ __all__ = [
     "VisitAggregate",
     "VisitStore",
     "build_visit_store",
+    "tracks_for_event",
     "visit_event_request_id",
 ]

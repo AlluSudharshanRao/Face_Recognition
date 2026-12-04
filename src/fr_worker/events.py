@@ -13,13 +13,15 @@ from sqlalchemy.orm import Session
 
 from fr_core.db.models import Event, EventType, RecognitionStatus
 from fr_core.schemas import FrameIncomingMessage
-from fr_core.visit.aggregate import VisitAggregate, primary_identity, visit_event_request_id, visit_summary
+from fr_core.visit.aggregate import (
+    VisitAggregate,
+    primary_identity,
+    tracks_for_event,
+    unknown_track_count,
+    visit_event_request_id,
+    visit_summary,
+)
 from fr_core.voting.engine import VoteDecision, VoteResult
-
-
-def event_exists(session: Session, *, request_id: str) -> bool:
-    q = select(Event.id).where(Event.request_id == request_id).limit(1)
-    return session.execute(q).first() is not None
 
 
 def persist_committed_event(
@@ -94,9 +96,6 @@ def persist_visit_event(
     if identity_id is not None:
         status = RecognitionStatus.MATCHED
         confidence = Decimal(str(round(float(similarity or 0.0), 4)))
-    elif aggregate.unknown_face_sightings > 0 or aggregate.max_unknowns_in_one_frame > 0:
-        status = RecognitionStatus.UNKNOWN
-        confidence = None
     else:
         status = RecognitionStatus.UNKNOWN
         confidence = None
@@ -107,6 +106,8 @@ def persist_visit_event(
         "frame_count": aggregate.frame_count,
         "request_ids": list(aggregate.request_ids),
         "identities": list(aggregate.identities.values()),
+        "tracks": tracks_for_event(aggregate),
+        "unknown_track_count": unknown_track_count(aggregate),
         "unknown_face_sightings": aggregate.unknown_face_sightings,
         "max_unknowns_in_one_frame": aggregate.max_unknowns_in_one_frame,
     }

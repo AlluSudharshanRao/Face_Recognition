@@ -131,6 +131,38 @@ class AppSettings(DatabaseSettings):
         validation_alias="VISIT_REDIS_TTL_SECONDS",
         description="TTL for Redis visit aggregate keys (refreshed on each frame).",
     )
+    video_sample_fps: float = Field(
+        default=2.0,
+        gt=0,
+        validation_alias="VIDEO_SAMPLE_FPS",
+        description="Target FPS when sampling JPEGs from an uploaded video clip.",
+    )
+    video_max_frames: int = Field(
+        default=30,
+        gt=0,
+        validation_alias="VIDEO_MAX_FRAMES",
+        description="Max frames extracted from one video upload.",
+    )
+    video_max_upload_bytes: int = Field(
+        default=52_428_800,
+        gt=0,
+        validation_alias="VIDEO_MAX_UPLOAD_BYTES",
+        description="Max uploaded video size (default 50 MiB).",
+    )
+    visit_track_iou_threshold: float = Field(
+        default=0.25,
+        ge=0.0,
+        le=1.0,
+        validation_alias="VISIT_TRACK_IOU_THRESHOLD",
+        description="Min bbox IoU to link a face to an existing visit track.",
+    )
+    visit_track_emb_threshold: float = Field(
+        default=0.55,
+        ge=0.0,
+        le=1.0,
+        validation_alias="VISIT_TRACK_EMB_THRESHOLD",
+        description="Min embedding cosine to link a face to an existing visit track.",
+    )
 
     vote_window_size: int = Field(default=5, gt=0, validation_alias="VOTE_WINDOW_SIZE")
     vote_window_seconds: int = Field(default=30, gt=0, validation_alias="VOTE_WINDOW_SECONDS")
@@ -206,7 +238,11 @@ class AppSettings(DatabaseSettings):
             "embedding_backend": self.embedding_backend,
             "embedding_model_name": self.embedding_model_name,
             "embedding_dim": str(self.embedding_dim),
+            "embed_max_faces_per_frame": str(self.embed_max_faces_per_frame),
             "match_min_similarity": str(self.match_min_similarity),
+            "visit_max_frames": str(self.visit_max_frames),
+            "video_sample_fps": str(self.video_sample_fps),
+            "video_max_frames": str(self.video_max_frames),
             "vote_window_size": str(self.vote_window_size),
             "vote_min_matches": str(self.vote_min_matches),
             "event_cooldown_seconds": str(self.event_cooldown_seconds),

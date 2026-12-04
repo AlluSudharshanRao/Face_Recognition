@@ -121,7 +121,23 @@ Poll the **finalized visit** event for a wake burst (`visit_id` from form fields
 { "visit_id": "550e8400-...", "status": "pending" }
 ```
 
-**Response when finalized:** includes `summary`, `identities`, `frame_count`, `recognition_status`, and primary `matched_identity_id`.
+**Response when finalized:** includes `summary`, `identities`, `tracks`, `frame_count`, `recognition_status`, and primary `matched_identity_id`.
+
+### `POST /ingest/video`
+
+Upload a short video clip; the server samples JPEGs (see `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`) and ingests them as **one visit** (`visit_end` on the last frame). Requires OpenCV (`pip install -e ".[ml]"`).
+
+| Part | Location | Required | Description |
+| ---- | -------- | -------- | ----------- |
+| `device_id` | form | yes | Device id |
+| `camera_name` | form | yes | Camera label |
+| `timestamp_ms` | form | yes | Epoch ms for the first sampled frame |
+| `location` | form | no | Optional |
+| `visit_id` | form | no | Wake id; server generates one if omitted |
+| `wait_seconds` | form | no | `0`–`120`; wait for visit finalize |
+| `video` | file | yes | Short clip (mp4/mov/avi/…) |
+
+**Response `202`:** `{ "visit_id", "frame_count", "request_ids", "s3_keys", "status": "accepted" }`. With wait, may include finalized visit fields.
 
 ### `POST /ingest/frame`
 

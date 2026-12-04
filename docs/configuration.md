@@ -40,6 +40,11 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `EMBED_MAX_FACES_PER_FRAME` | No | `5` | Max faces to embed/match per JPEG (multi-face Phase 1). |
 | `VISIT_MAX_FRAMES` | No | `60` | Auto-finalize a visit after this many frames if `visit_end` was not sent. |
 | `VISIT_REDIS_TTL_SECONDS` | No | `300` | TTL for Redis visit aggregate keys. |
+| `VISIT_TRACK_IOU_THRESHOLD` | No | `0.25` | Min bbox IoU to link faces into one visit track. |
+| `VISIT_TRACK_EMB_THRESHOLD` | No | `0.55` | Min embedding cosine to link faces into one visit track. |
+| `VIDEO_SAMPLE_FPS` | No | `2` | Target FPS when sampling JPEGs from `POST /ingest/video`. |
+| `VIDEO_MAX_FRAMES` | No | `30` | Max frames extracted per video upload. |
+| `VIDEO_MAX_UPLOAD_BYTES` | No | `52428800` | Max video upload size (50 MiB). |
 | `VOTE_WINDOW_SIZE` | No | `5` | Max recent votes stored per device/camera in Redis. |
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
 | `VOTE_MIN_MATCHES` | No | `3` | Agreeing votes required before committing an event. |
@@ -87,7 +92,7 @@ See [Stage reference](stages/README.md) for behavior and idempotency rules.
 
 - Never commit `.env` or real credentials. `.env` is gitignored.
 - For production, prefer a secrets manager and inject env vars at deploy time; `.env` files are for local development only.
-- When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN`, set `TOOLS_REGISTER_ENABLED=false` unless you intend open webcam enroll, and keep `AUTH_MODE` appropriate for `/ingest/frame` and `/ingest/result`.
+- When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN`, set `TOOLS_REGISTER_ENABLED=false` unless you intend open webcam enroll, prefer `AUTH_MODE=required` for device ingest (`/ingest/frame`, `/ingest/video`, `/ingest/result`, `/ingest/visit`), and keep Docker + worker running for the tunnel to work.
 - If JWTs include a `device_id` claim, it must match the multipart `device_id` on ingest.
 - Local Compose maps Postgres to host port **5433** by default (see `.env.example`) so it does not collide with a native Windows Postgres on `5432`.
 

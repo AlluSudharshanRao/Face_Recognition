@@ -73,6 +73,8 @@ curl.exe -X POST http://localhost:8000/ingest/frame `
 
 Expect **202** with `request_id` and `s3_key`. Optional: `wait_seconds=15` to block until the worker match result is ready (needs worker running), or poll `GET /ingest/result/{request_id}`.
 
+For **multi-person visits** or a short **video clip**, see [Multi-identity visit and video](how-to/multi-identity-video.md) (`visit_id` / `POST /ingest/video`).
+
 Detail: [Run ingestion API](how-to/run-ingestion-api.md), [HTTP API](reference/http-ingestion-api.md).
 
 ## 5. Register a known identity (Stage 5)
@@ -109,9 +111,9 @@ $env:WORKER_MAX_MESSAGES = "1"
 .\.venv\Scripts\python -m fr_worker
 ```
 
-The worker runs fetch → match → voting → notification in one pass. Check `audit_log`, `events`, and `notifications` in Postgres.
+The worker runs fetch → multi-face match → temporal voting **or** visit aggregation → notification. Check `audit_log`, `events`, and `notifications` in Postgres.
 
-Detail: [Run worker](how-to/run-worker.md), [Temporal voting](how-to/temporal-voting.md), [Notifications](how-to/notifications.md).
+Detail: [Run worker](how-to/run-worker.md), [Temporal voting](how-to/temporal-voting.md), [Multi-identity visit and video](how-to/multi-identity-video.md), [Notifications](how-to/notifications.md).
 
 ## 7. Run tests
 

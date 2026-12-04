@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import io
 import logging
+import time
+import uuid
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -24,11 +27,13 @@ from fr_ingest.deps import (
 )
 from fr_ingest.identities import register_person, router as identities_router
 from fr_ingest.idempotency import IdempotencyStore, IdempotentResult
-from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
+from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg, validate_jpeg_bytes
 from fr_ingest.logging_setup import configure_logging
 from fr_ingest.middleware import RequestContextMiddleware
 from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.s3_keys import raw_frame_key
+from fr_ingest.video import VideoSampleError, sample_video_jpegs
+from fr_ingest.visits import fetch_visit_outcome
 
 logger = logging.getLogger("fr_ingest.ingest")
 _bearer = HTTPBearer(auto_error=False)
@@ -119,39 +124,107 @@ def create_app() -> FastAPI:
     @app.get("/ingest/visit/{visit_id}")
     def get_visit_result(
         visit_id: str,
-        claims: dict[str, Any] | None = Depends(get_jwt_claims),
+        _claims: dict[str, Any] | None = Depends(get_jwt_claims),
     ) -> dict[str, Any]:
-        """Return the finalized visit event (if any) for a wake-burst visit_id."""
-        _ = claims
-        from sqlalchemy import select
-
-        from fr_core.db.models import Event
-        from fr_core.visit.aggregate import visit_event_request_id
-        from fr_worker.db import session_scope
-
+        """Poll the finalized visit event for a wake-burst visit_id."""
         vid = visit_id.strip()
         if not vid:
             raise HTTPException(status_code=422, detail="visit_id is required")
-        req = visit_event_request_id(vid)
-        with session_scope() as session:
-            event = session.execute(select(Event).where(Event.request_id == req)).scalar_one_or_none()
-            if event is None:
-                return {"visit_id": vid, "status": "pending"}
-            meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
-            return {
+        return fetch_visit_outcome(vid)
+
+    @app.post("/ingest/video")
+    async def ingest_video(
+        request: Request,
+        device_id: str = Form(...),
+        camera_name: str = Form(...),
+        timestamp_ms: int = Form(..., ge=0, le=MAX_FRAME_TIMESTAMP_MS),
+        location: str | None = Form(default=None),
+        visit_id: str | None = Form(default=None),
+        wait_seconds: int = Form(default=0, ge=0, le=120),
+        video: UploadFile = File(...),
+        settings: AppSettings = Depends(get_app_settings),
+        claims: dict[str, Any] | None = Depends(get_jwt_claims),
+        s3: Any = Depends(get_s3_client),
+        producer: Any = Depends(get_kafka_producer),
+    ) -> JSONResponse:
+        """Accept a short video clip, sample JPEGs, and ingest them as one visit burst."""
+        device_id = device_id.strip()
+        camera_name = camera_name.strip()
+        if not device_id or not camera_name:
+            raise HTTPException(status_code=422, detail="device_id and camera_name are required")
+        _assert_device_claim(claims, device_id)
+
+        raw = await video.read()
+        if len(raw) > settings.video_max_upload_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"video exceeds VIDEO_MAX_UPLOAD_BYTES ({settings.video_max_upload_bytes})",
+            )
+
+        filename = (video.filename or "clip.mp4").lower()
+        suffix = Path(filename).suffix or ".mp4"
+        try:
+            frames = sample_video_jpegs(
+                raw,
+                target_fps=settings.video_sample_fps,
+                max_frames=min(settings.video_max_frames, settings.visit_max_frames),
+                suffix=suffix,
+            )
+        except VideoSampleError as exc:
+            raise HTTPException(status_code=415, detail=str(exc)) from exc
+
+        vid = (visit_id or "").strip() or uuid.uuid4().hex
+        base_ts = timestamp_ms
+        request_ids: list[str] = []
+        s3_keys: list[str] = []
+
+        for index, jpeg in enumerate(frames):
+            try:
+                validated = validate_jpeg_bytes(jpeg, max_bytes=settings.ingest_max_upload_bytes)
+            except JpegValidationError as exc:
+                raise HTTPException(status_code=415, detail=f"sampled frame invalid: {exc}") from exc
+            frame_request_id = uuid.uuid4().hex
+            frame_ts = min(base_ts + index * 500, MAX_FRAME_TIMESTAMP_MS)
+            visit_end = index == len(frames) - 1
+            s3_key = _publish_jpeg_frame(
+                jpeg_bytes=validated.data,
+                request_id=frame_request_id,
+                device_id=device_id,
+                camera_name=camera_name,
+                timestamp_ms=frame_ts,
+                location=location,
+                visit_id=vid,
+                visit_end=visit_end,
+                settings=settings,
+                s3=s3,
+                producer=producer,
+            )
+            request_ids.append(frame_request_id)
+            s3_keys.append(s3_key)
+
+        logger.info(
+            "video accepted",
+            extra={
+                "request_id": request.state.frame_request_id,
+                "device_id": device_id,
                 "visit_id": vid,
-                "status": "finalized",
-                "event_id": str(event.id),
-                "request_id": event.request_id,
-                "recognition_status": event.recognition_status.value,
-                "matched_identity_id": str(event.matched_identity_id) if event.matched_identity_id else None,
-                "confidence": float(event.confidence) if event.confidence is not None else None,
-                "summary": meta.get("summary"),
-                "identities": meta.get("identities") or [],
-                "frame_count": meta.get("frame_count"),
-                "unknown_face_sightings": meta.get("unknown_face_sightings"),
-                "max_unknowns_in_one_frame": meta.get("max_unknowns_in_one_frame"),
-            }
+                "frames": len(frames),
+            },
+        )
+
+        body: dict[str, Any] = {
+            "visit_id": vid,
+            "frame_count": len(frames),
+            "request_ids": request_ids,
+            "s3_keys": s3_keys,
+            "status": "accepted",
+        }
+        if wait_seconds > 0:
+            visit_outcome = await _wait_for_visit_async(vid, wait_seconds=float(wait_seconds))
+            body.update(visit_outcome)
+            status = 200 if visit_outcome.get("status") == "finalized" else 202
+            return JSONResponse(body, status_code=status)
+        return JSONResponse(body, status_code=202)
 
     @app.post("/ingest/frame")
     async def ingest_frame(
@@ -221,7 +294,7 @@ async def _ingest_frame(
 
     request_id = cached.request_id if cached else request.state.frame_request_id
     log_extra = {"request_id": request_id, "device_id": device_id}
-    s3_key = raw_frame_key(
+    provisional_key = raw_frame_key(
         device_id=device_id,
         camera_name=camera_name,
         request_id=request_id,
@@ -234,7 +307,7 @@ async def _ingest_frame(
         store.put(
             device_id,
             key,
-            IdempotentResult(request_id, s3_key, complete=False, fingerprint=None),
+            IdempotentResult(request_id, provisional_key, complete=False, fingerprint=None),
             settings.ingest_idempotency_ttl_seconds,
         )
         cached = store.get(device_id, key)
@@ -247,60 +320,47 @@ async def _ingest_frame(
     except JpegValidationError as e:
         raise HTTPException(status_code=415, detail=str(e)) from e
 
-    msg = FrameIncomingMessage(
+    # Fingerprint includes visit fields via FrameIncomingMessage dump in publish helper.
+    provisional_msg = FrameIncomingMessage(
         request_id=request_id,
         device_id=device_id,
         camera_name=camera_name,
         timestamp_ms=timestamp_ms,
-        s3_key=s3_key,
+        s3_key=provisional_key,
         location=location,
         quality_hints=None,
         visit_id=visit_id,
         visit_end=visit_end,
     )
-
+    fingerprint: str | None = None
     if key:
-        fingerprint = hashlib.sha256(msg.model_dump_json().encode() + validated.data).hexdigest()
+        fingerprint = hashlib.sha256(
+            provisional_msg.model_dump_json().encode() + validated.data
+        ).hexdigest()
         if cached and cached.fingerprint and cached.fingerprint != fingerprint:
             raise HTTPException(status_code=409, detail="Retry must reuse the original frame and metadata")
         store.put(
             device_id,
             key,
-            IdempotentResult(request_id, s3_key, complete=False, fingerprint=fingerprint),
+            IdempotentResult(request_id, provisional_key, complete=False, fingerprint=fingerprint),
             settings.ingest_idempotency_ttl_seconds,
         )
 
-    try:
-        s3.upload_fileobj(
-            Fileobj=io.BytesIO(validated.data),
-            Bucket=settings.s3_bucket_raw,
-            Key=s3_key,
-            ExtraArgs={"ContentType": "image/jpeg"},
-        )
-    except Exception as e:  # pragma: no cover
-        logger.exception("s3 upload failed", extra=log_extra)
-        raise HTTPException(status_code=502, detail=f"s3 upload failed: {type(e).__name__}") from e
+    s3_key = _publish_jpeg_frame(
+        jpeg_bytes=validated.data,
+        request_id=request_id,
+        device_id=device_id,
+        camera_name=camera_name,
+        timestamp_ms=timestamp_ms,
+        location=location,
+        visit_id=visit_id,
+        visit_end=visit_end,
+        settings=settings,
+        s3=s3,
+        producer=producer,
+    )
 
-    delivery: list[Any] = []
-
-    def on_delivery(error: Any, _message: Any) -> None:
-        delivery.append(error)
-
-    try:
-        producer.produce(
-            settings.kafka_topic_frames_incoming,
-            value=msg.model_dump_json(),
-            key=device_id.encode("utf-8"),
-            on_delivery=on_delivery,
-        )
-        producer.flush(10)
-        if not delivery or delivery[0] is not None:
-            raise RuntimeError(f"Kafka delivery failed: {delivery[0] if delivery else 'timed out'}")
-    except Exception as e:  # pragma: no cover
-        logger.exception("kafka publish failed", extra=log_extra)
-        raise HTTPException(status_code=502, detail=f"kafka publish failed: {type(e).__name__}") from e
-
-    if key:
+    if key and fingerprint is not None:
         store.put(
             device_id,
             key,
@@ -324,6 +384,82 @@ async def _frame_response(request_id: str, s3_key: str, *, wait_seconds: int) ->
     body.update(outcome)
     status = 200 if outcome.get("match_status") not in {"timeout", "pending"} else 202
     return JSONResponse(body, status_code=status)
+
+
+def _publish_jpeg_frame(
+    *,
+    jpeg_bytes: bytes,
+    request_id: str,
+    device_id: str,
+    camera_name: str,
+    timestamp_ms: int,
+    location: str | None,
+    visit_id: str | None,
+    visit_end: bool,
+    settings: AppSettings,
+    s3: Any,
+    producer: Any,
+) -> str:
+    """Upload one JPEG and publish FrameIncomingMessage; return s3_key."""
+    s3_key = raw_frame_key(
+        device_id=device_id,
+        camera_name=camera_name,
+        request_id=request_id,
+        timestamp_ms=timestamp_ms,
+    )
+    msg = FrameIncomingMessage(
+        request_id=request_id,
+        device_id=device_id,
+        camera_name=camera_name,
+        timestamp_ms=timestamp_ms,
+        s3_key=s3_key,
+        location=location,
+        quality_hints=None,
+        visit_id=visit_id,
+        visit_end=visit_end,
+    )
+    try:
+        s3.upload_fileobj(
+            Fileobj=io.BytesIO(jpeg_bytes),
+            Bucket=settings.s3_bucket_raw,
+            Key=s3_key,
+            ExtraArgs={"ContentType": "image/jpeg"},
+        )
+    except Exception as e:  # pragma: no cover
+        logger.exception("s3 upload failed", extra={"request_id": request_id, "device_id": device_id})
+        raise HTTPException(status_code=502, detail=f"s3 upload failed: {type(e).__name__}") from e
+
+    delivery: list[Any] = []
+
+    def on_delivery(error: Any, _message: Any) -> None:
+        delivery.append(error)
+
+    try:
+        producer.produce(
+            settings.kafka_topic_frames_incoming,
+            value=msg.model_dump_json(),
+            key=device_id.encode("utf-8"),
+            on_delivery=on_delivery,
+        )
+        producer.flush(10)
+        if not delivery or delivery[0] is not None:
+            raise RuntimeError(f"Kafka delivery failed: {delivery[0] if delivery else 'timed out'}")
+    except Exception as e:  # pragma: no cover
+        logger.exception("kafka publish failed", extra={"request_id": request_id, "device_id": device_id})
+        raise HTTPException(status_code=502, detail=f"kafka publish failed: {type(e).__name__}") from e
+    return s3_key
+
+
+async def _wait_for_visit_async(visit_id: str, *, wait_seconds: float) -> dict[str, Any]:
+    if wait_seconds <= 0:
+        return {"status": "pending"}
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        outcome = await asyncio.to_thread(fetch_visit_outcome, visit_id)
+        if outcome.get("status") == "finalized":
+            return outcome
+        await asyncio.sleep(0.5)
+    return {"status": "timeout"}
 
 
 app = create_app()

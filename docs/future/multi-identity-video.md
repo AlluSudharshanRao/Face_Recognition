@@ -1,12 +1,8 @@
-# Multi-identity doorbell video (planned)
+# Multi-identity doorbell video
 
-Planning document for evolving the current **single-face JPEG** pipeline into **doorbell wake → short video burst → multiple people detected and matched**.
+Design and status for **doorbell wake → sampled frames / short clip → multiple people matched → one visit notify**.
 
-**Phase 1:** `embed_all` + per-face match + `faces` on the result API.
-
-**Phase 2:** optional `visit_id` / `visit_end` on ingest; aggregate all faces across the burst; **one** visit event + **one** notify. Without `visit_id`, behavior stays per-frame primary-face voting.
-
-**Related:** [Design overview](../design-overview.md) · [Architecture](../architecture.md) · [Stage 5 embeddings](../stages/stage-5-embeddings.md) · [Temporal voting](../how-to/temporal-voting.md) · [Feedback and retraining (planned)](feedback-and-retraining.md)
+**How-to:** [Multi-identity visit and video](../how-to/multi-identity-video.md) · [HTTP API](../reference/http-ingestion-api.md)
 
 ---
 
@@ -16,101 +12,60 @@ The doorbell camera **wakes** and **streams video**. The system must detect and 
 
 ---
 
-## Where we are today
+## Current behavior
 
 | Piece | Behavior |
 | ----- | -------- |
-| Ingest | One JPEG per `POST /ingest/frame` ([`src/fr_ingest/app.py`](../../src/fr_ingest/app.py)) |
-| InsightFace | Embeds the **largest face only** by bbox area ([`insightface_embedder.py`](../../src/fr_core/embeddings/insightface_embedder.py)) |
-| Worker | One match per frame; temporal voting is **per device/camera**, not per person |
-| Event / notify | Single `matched_identity_id` (or unknown) + log stub |
-
-That fits “one face at the door,” not “group at the porch from a video burst.”
+| Ingest | `POST /ingest/frame` (optional `visit_id` / `visit_end`); `POST /ingest/video`; `GET /ingest/visit/{visit_id}` |
+| InsightFace probe | Worker uses **`embed_all`** (up to `EMBED_MAX_FACES_PER_FRAME`). Enrollment / register still uses **`embed()`** (largest face) |
+| Without `visit_id` | Multi-face match on the JPEG; temporal voting + notify use the **primary** (largest) face; result includes `faces[]` |
+| With `visit_id` | Skip per-frame voting; aggregate faces/tracks in Redis; finalize on `visit_end` or `VISIT_MAX_FRAMES` |
+| Visit event / notify | One `events` row with `request_id=visit:{visit_id}`; payload includes `summary`, `identities`, `tracks` |
 
 ---
 
-## Recommended target architecture
+## Architecture
 
-**Keep the backend frame-based; let the doorbell / phone app own the live stream.**
-
-On wake, the edge samples the stream (for example **2–5 fps for 5–15 s**) and POSTs JPEGs (optionally later a short clip). The cloud does **not** ingest RTSP/WebRTC in v1—that needs a separate media stack.
+**Keep the backend frame-based; let the doorbell / phone app own the live stream** (or upload a short clip).
 
 ```mermaid
 flowchart LR
-  cam[Doorbell_cam] --> edge[Edge_app]
-  edge -->|JPEG_frames_burst| ingest[fr_ingest]
+  cam[Doorbell_cam] --> edge[Edge_or_video_upload]
+  edge -->|JPEG_burst_or_sampled_clip| ingest[fr_ingest]
   ingest --> kafka[Kafka]
   kafka --> worker[fr_worker]
-  worker --> detect[Detect_all_faces]
-  detect --> track[Track_across_frames]
-  track --> match[Match_each_track]
-  match --> session[Visit_session_event]
+  worker --> detect[embed_all]
+  detect --> track[Visit_tracks]
+  track --> session[Visit_event]
   session --> notify[Notify_once]
 ```
 
-### Conceptual stages
+---
 
-1. **Wake session** — edge opens a `visit_id` / `session_id` when the doorbell wakes; all frames in that burst share it.
-2. **Per-frame multi-face** — detect *all* faces above a min size/quality; embed each (not only largest).
-3. **Tracking** — associate faces across frames (IoU / embedding distance / simple SORT-style tracklets) so the same person in frames 1 and 5 is one track.
-4. **Match per track** — pgvector search per track (mean or best-quality embedding); vote **per track**, not one global vote for the camera.
-5. **Visit event** — one event (or parent visit + child sightings) listing known identities, unknown count, confidences, optional crop keys.
-6. **Notify once** — e.g. “Alice and 1 unknown at front door” when the session ends or after consensus / timeout—not one alert per frame.
+## Phased status
+
+| Phase | Goal | Status |
+| ----- | ---- | ------ |
+| **1** | Multi-face on stills — `embed_all` + `faces` on result | Done |
+| **2** | Visit / session IDs — aggregate + one notify | Done |
+| **3** | Tracking across frames — stable track IDs (IoU + embedding) | Done |
+| **4** | Clip upload | Done (`POST /ingest/video`); crops in MinIO, GPU worker, real push still open |
 
 ---
 
-## Repo changes required (when implemented)
+## Remaining work
 
-| Area | Today | Needed |
-| ---- | ----- | ------ |
-| Embedder API | `embed() → one vector` | `embed_all() → list[{bbox, embedding, quality}]` |
-| Kafka message | One face intent per job | Carry `visit_id`; multi-face results |
-| Voting | One window per device/camera | Window **per track** (or per identity within visit) |
-| Events schema | Single `matched_identity_id` | Visit with **many** identities / unknowns |
-| Ingest | Single frame | Burst API and/or `visit_id` on frame posts |
-| Notification | One identity | Summary payload |
+- Per-track temporal voting (today visit aggregation is set-union of identities/tracks, not SORT-quality re-ID)
+- Face crops in MinIO on the visit event
+- Production push/SMS channels (notify is still a log stub by default)
+- GPU worker / higher FPS sampling
+- Named Cloudflare tunnels for stable URLs
 
 ---
 
-## Performance and product constraints
-
-- InsightFace on CPU scales with **faces × fps × people** — edge should downsample resolution and fps; backend may process every Nth frame.
-- Cap faces per frame (e.g. top 5 by size/quality).
-- Ignore tiny/far faces via min bbox area or detector score.
-- **Enrollment** stays single-subject (clear one-face photos). Multi-face applies to **probe video**, not gallery enrollment.
-
----
-
-## Why not full video ingest first
-
-RTSP/WebRTC into the worker needs a media server, long-lived consumers, and different scaling. The existing phone/doorbell path already fits “sample frames and POST,” which reuses ingest, Kafka, MinIO, and pgvector with the least churn.
-
----
-
-## Phased rollout
-
-| Phase | Goal |
-| ----- | ---- |
-| **1** | Multi-face on stills — `embed_all` + match all faces in one JPEG; list on result API (no tracking) |
-| **2** | Visit / session IDs — edge tags a wake burst; aggregate identities; one notification |
-| **3** | Tracking across frames — stable person IDs within a visit |
-| **4** | Optional — clip upload, crops in MinIO, real push notify, GPU worker |
-
----
-
-## Non-goals for v1
+## Non-goals
 
 - Identifying everyone in a casual group selfie used for **enrollment**
 - Continuous 24/7 stream analytics without wake
-- Perfect re-ID of people who leave and return minutes later (separate from within-visit tracking)
-
----
-
-## Status
-
-| Phase | Status |
-| ----- | ------ |
-| **1** Multi-face stills (`embed_all`, `faces` on result) | Implemented on branch `feature/multi-identity-phase1` |
-| **2** Visit / session IDs + one notify | Implemented on branch `feature/multi-identity-phase1` |
-| **3** Tracking across frames | Not started |
-| **4** Clip / crops / GPU | Not started |
+- Perfect re-ID of people who leave and return minutes later
+- Ingesting RTSP/WebRTC directly into the worker (use edge sampling or clip upload)

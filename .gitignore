@@ -43,3 +43,6 @@ Desktop.ini
 # Postman workspace (local API client metadata — not part of the application)
 .postman/
 postman/
+
+# Local scratch samples (video/JPEG test downloads)
+tmp/
