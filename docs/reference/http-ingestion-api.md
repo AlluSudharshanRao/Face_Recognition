@@ -109,7 +109,19 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
 
 `match_status` is one of: `pending`, `matched`, `unknown`, `no_face`.
 
-Top-level `matched` / `identity_id` / `similarity` describe the **primary** face (largest bbox). `faces` lists every detected face in the frame (Phase 1 multi-face; voting/notify still use primary only).
+Top-level `matched` / `identity_id` / `similarity` describe the **primary** face (largest bbox). `faces` lists every detected face in the frame (Phase 1 multi-face; voting/notify still use primary only unless `visit_id` is set).
+
+### `GET /ingest/visit/{visit_id}`
+
+Poll the **finalized visit** event for a wake burst (`visit_id` from form fields). Same JWT gate as other ingest routes when `AUTH_MODE=required`.
+
+**Response when pending:**
+
+```json
+{ "visit_id": "550e8400-...", "status": "pending" }
+```
+
+**Response when finalized:** includes `summary`, `identities`, `frame_count`, `recognition_status`, and primary `matched_identity_id`.
 
 ### `POST /ingest/frame`
 
@@ -126,6 +138,8 @@ Accept one JPEG frame, store in MinIO, publish job to Kafka. Matching still runs
 | `timestamp_ms` | form field | yes | Epoch milliseconds (≥ 0) |
 | `location` | form field | no | Optional location string |
 | `wait_seconds` | form field | no | `0`–`60`. If > 0, wait for worker match before responding |
+| `visit_id` | form field | no | Wake-burst id shared by frames in one doorbell wake |
+| `visit_end` | form field | no | `true`/`false` (default false). Finalize visit when true (requires `visit_id`) |
 | `frame` | file upload | yes | JPEG file (`image/jpeg`) |
 | `Authorization` | header | if `AUTH_MODE=required` | `Bearer <JWT>` (RS256) |
 | `Idempotency-Key` | header | no | Safe retry key (scoped per `device_id`) |

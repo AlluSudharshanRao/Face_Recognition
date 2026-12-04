@@ -20,7 +20,8 @@ def notification_exists_for_event(session: Session, *, event_id: uuid.UUID) -> b
 
 
 def _build_payload(event: Event) -> dict[str, Any]:
-    return {
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    payload: dict[str, Any] = {
         "event_id": str(event.id),
         "request_id": event.request_id,
         "device_id": event.device_id,
@@ -32,6 +33,14 @@ def _build_payload(event: Event) -> dict[str, Any]:
         "raw_s3_key": event.raw_s3_key,
         "location": event.location,
     }
+    if meta.get("visit_id"):
+        payload["visit_id"] = meta.get("visit_id")
+        payload["summary"] = meta.get("summary")
+        payload["identities"] = meta.get("identities") or []
+        payload["frame_count"] = meta.get("frame_count")
+        payload["unknown_face_sightings"] = meta.get("unknown_face_sightings")
+        payload["max_unknowns_in_one_frame"] = meta.get("max_unknowns_in_one_frame")
+    return payload
 
 
 def persist_and_dispatch_notification(

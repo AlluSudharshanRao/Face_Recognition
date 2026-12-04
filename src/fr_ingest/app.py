@@ -116,6 +116,43 @@ def create_app() -> FastAPI:
             return {"request_id": request_id, "match_status": "pending", "matched": False}
         return {"request_id": request_id, **outcome}
 
+    @app.get("/ingest/visit/{visit_id}")
+    def get_visit_result(
+        visit_id: str,
+        claims: dict[str, Any] | None = Depends(get_jwt_claims),
+    ) -> dict[str, Any]:
+        """Return the finalized visit event (if any) for a wake-burst visit_id."""
+        _ = claims
+        from sqlalchemy import select
+
+        from fr_core.db.models import Event
+        from fr_core.visit.aggregate import visit_event_request_id
+        from fr_worker.db import session_scope
+
+        vid = visit_id.strip()
+        if not vid:
+            raise HTTPException(status_code=422, detail="visit_id is required")
+        req = visit_event_request_id(vid)
+        with session_scope() as session:
+            event = session.execute(select(Event).where(Event.request_id == req)).scalar_one_or_none()
+            if event is None:
+                return {"visit_id": vid, "status": "pending"}
+            meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+            return {
+                "visit_id": vid,
+                "status": "finalized",
+                "event_id": str(event.id),
+                "request_id": event.request_id,
+                "recognition_status": event.recognition_status.value,
+                "matched_identity_id": str(event.matched_identity_id) if event.matched_identity_id else None,
+                "confidence": float(event.confidence) if event.confidence is not None else None,
+                "summary": meta.get("summary"),
+                "identities": meta.get("identities") or [],
+                "frame_count": meta.get("frame_count"),
+                "unknown_face_sightings": meta.get("unknown_face_sightings"),
+                "max_unknowns_in_one_frame": meta.get("max_unknowns_in_one_frame"),
+            }
+
     @app.post("/ingest/frame")
     async def ingest_frame(
         request: Request,
@@ -123,6 +160,8 @@ def create_app() -> FastAPI:
         camera_name: str = Form(...),
         timestamp_ms: int = Form(..., ge=0, le=MAX_FRAME_TIMESTAMP_MS),
         location: str | None = Form(default=None),
+        visit_id: str | None = Form(default=None),
+        visit_end: bool = Form(default=False),
         wait_seconds: int = Form(
             default=0,
             ge=0,
@@ -141,6 +180,10 @@ def create_app() -> FastAPI:
         camera_name = camera_name.strip()
         if not device_id or not camera_name:
             raise HTTPException(status_code=422, detail="device_id and camera_name are required")
+        if visit_id is not None:
+            visit_id = visit_id.strip() or None
+        if visit_end and not visit_id:
+            raise HTTPException(status_code=422, detail="visit_end requires visit_id")
         _assert_device_claim(claims, device_id)
         if idempotency_key is not None:
             idempotency_key = idempotency_key.strip()
@@ -152,7 +195,8 @@ def create_app() -> FastAPI:
             with lock:
                 return await _ingest_frame(
                     request=request, frame=frame, device_id=device_id, camera_name=camera_name,
-                    timestamp_ms=timestamp_ms, location=location, key=idempotency_key,
+                    timestamp_ms=timestamp_ms, location=location, visit_id=visit_id, visit_end=visit_end,
+                    key=idempotency_key,
                     wait_seconds=wait_seconds,
                     settings=settings, store=store, s3=s3, producer=producer,
                 )
@@ -166,7 +210,8 @@ def create_app() -> FastAPI:
 
 async def _ingest_frame(
     *, request: Request, frame: UploadFile, device_id: str, camera_name: str,
-    timestamp_ms: int, location: str | None, key: str | None, wait_seconds: int,
+    timestamp_ms: int, location: str | None, visit_id: str | None, visit_end: bool,
+    key: str | None, wait_seconds: int,
     settings: AppSettings,
     store: IdempotencyStore, s3: Any, producer: Any,
 ) -> JSONResponse:
@@ -210,6 +255,8 @@ async def _ingest_frame(
         s3_key=s3_key,
         location=location,
         quality_hints=None,
+        visit_id=visit_id,
+        visit_end=visit_end,
     )
 
     if key:

@@ -18,6 +18,8 @@ After ingestion stores a frame, it publishes **one JSON object per upload** to t
 | `s3_key` | string | yes | Key in raw bucket (no inline image bytes) |
 | `location` | string \| null | no | From form field |
 | `quality_hints` | object \| null | no | Reserved for cheap ingestion hints |
+| `visit_id` | string \| null | no | Wake-burst id; when set, worker aggregates faces and skips per-frame voting |
+| `visit_end` | boolean | no | Default `false`. With `visit_id`, finalize visit (one event + one notify) |
 
 ## Example message
 
@@ -29,14 +31,16 @@ After ingestion stores a frame, it publishes **one JSON object per upload** to t
   "timestamp_ms": 1710000000000,
   "s3_key": "raw/doorbell-01/front/2024/03/09/a1b2c3d4e5f64789a0b1c2d3e4f56789.jpg",
   "location": "porch",
-  "quality_hints": null
+  "quality_hints": null,
+  "visit_id": "550e8400-e29b-41d4-a716-446655440000",
+  "visit_end": false
 }
 ```
 
 ## Consumer behavior (`fr_worker`)
 
 - Malformed JSON or schema violations: message **committed and skipped** (logged as warning).
-- Valid messages: `process_incoming()` runs stages 4–7.
+- Valid messages: `process_incoming()` runs stages 4–7 (or visit aggregation when `visit_id` is set).
 - Consumer group: `WORKER_GROUP_ID` or `fr-worker`; offset policy `WORKER_AUTO_OFFSET_RESET`.
 
 ```mermaid

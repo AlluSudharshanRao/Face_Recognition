@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -12,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from fr_core.db.models import Event, EventType, RecognitionStatus
 from fr_core.schemas import FrameIncomingMessage
+from fr_core.visit.aggregate import VisitAggregate, primary_identity, visit_event_request_id, visit_summary
 from fr_core.voting.engine import VoteDecision, VoteResult
 
 
@@ -63,6 +65,67 @@ def persist_committed_event(
     )
     try:
         # SAVEPOINT so a unique-race does not roll back prior audit rows in this session.
+        with session.begin_nested():
+            session.add(event)
+            session.flush()
+    except IntegrityError:
+        existing = session.execute(
+            select(Event).where(Event.request_id == commit_request_id)
+        ).scalar_one()
+        return existing.id, False
+    return event.id, True
+
+
+def persist_visit_event(
+    session: Session,
+    incoming: FrameIncomingMessage,
+    *,
+    aggregate: VisitAggregate,
+) -> tuple[uuid.UUID, bool]:
+    """Insert one event for a finalized visit (idempotent on visit:{visit_id})."""
+    commit_request_id = visit_event_request_id(aggregate.visit_id)
+    existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one_or_none()
+    if existing is not None:
+        return existing.id, False
+
+    observed_at = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=aggregate.last_ts_ms or incoming.timestamp_ms)
+    identity_raw, similarity, _display = primary_identity(aggregate)
+    identity_id = uuid.UUID(identity_raw) if identity_raw else None
+    if identity_id is not None:
+        status = RecognitionStatus.MATCHED
+        confidence = Decimal(str(round(float(similarity or 0.0), 4)))
+    elif aggregate.unknown_face_sightings > 0 or aggregate.max_unknowns_in_one_frame > 0:
+        status = RecognitionStatus.UNKNOWN
+        confidence = None
+    else:
+        status = RecognitionStatus.UNKNOWN
+        confidence = None
+
+    metadata: dict[str, Any] = {
+        "visit_id": aggregate.visit_id,
+        "summary": visit_summary(aggregate),
+        "frame_count": aggregate.frame_count,
+        "request_ids": list(aggregate.request_ids),
+        "identities": list(aggregate.identities.values()),
+        "unknown_face_sightings": aggregate.unknown_face_sightings,
+        "max_unknowns_in_one_frame": aggregate.max_unknowns_in_one_frame,
+    }
+
+    event = Event(
+        request_id=commit_request_id,
+        device_id=aggregate.device_id or incoming.device_id,
+        camera_name=aggregate.camera_name or incoming.camera_name,
+        observed_at=observed_at,
+        event_type=EventType.FACE_RECOGNITION,
+        recognition_status=status,
+        matched_identity_id=identity_id,
+        confidence=confidence,
+        raw_s3_key=aggregate.s3_keys[-1] if aggregate.s3_keys else incoming.s3_key,
+        location=aggregate.location if aggregate.location is not None else incoming.location,
+        quality_hints={"visit_id": aggregate.visit_id},
+        metadata_json=metadata,
+    )
+    try:
         with session.begin_nested():
             session.add(event)
             session.flush()

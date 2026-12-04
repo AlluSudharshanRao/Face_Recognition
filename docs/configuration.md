@@ -38,6 +38,8 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `EMBEDDING_DET_SIZE` | No | `640` | Detector input size for InsightFace. |
 | `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). |
 | `EMBED_MAX_FACES_PER_FRAME` | No | `5` | Max faces to embed/match per JPEG (multi-face Phase 1). |
+| `VISIT_MAX_FRAMES` | No | `60` | Auto-finalize a visit after this many frames if `visit_end` was not sent. |
+| `VISIT_REDIS_TTL_SECONDS` | No | `300` | TTL for Redis visit aggregate keys. |
 | `VOTE_WINDOW_SIZE` | No | `5` | Max recent votes stored per device/camera in Redis. |
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
 | `VOTE_MIN_MATCHES` | No | `3` | Agreeing votes required before committing an event. |

@@ -2,7 +2,9 @@
 
 Planning document for evolving the current **single-face JPEG** pipeline into **doorbell wake → short video burst → multiple people detected and matched**.
 
-**Phase 1 (in progress on this branch):** `embed_all` + per-face match + `faces` on the result API. Voting/events/notify still use the **primary** (largest) face only.
+**Phase 1:** `embed_all` + per-face match + `faces` on the result API.
+
+**Phase 2:** optional `visit_id` / `visit_end` on ingest; aggregate all faces across the burst; **one** visit event + **one** notify. Without `visit_id`, behavior stays per-frame primary-face voting.
 
 **Related:** [Design overview](../design-overview.md) · [Architecture](../architecture.md) · [Stage 5 embeddings](../stages/stage-5-embeddings.md) · [Temporal voting](../how-to/temporal-voting.md) · [Feedback and retraining (planned)](feedback-and-retraining.md)
 
@@ -109,6 +111,6 @@ RTSP/WebRTC into the worker needs a media server, long-lived consumers, and diff
 | Phase | Status |
 | ----- | ------ |
 | **1** Multi-face stills (`embed_all`, `faces` on result) | Implemented on branch `feature/multi-identity-phase1` |
-| **2** Visit / session IDs + one notify | Not started |
+| **2** Visit / session IDs + one notify | Implemented on branch `feature/multi-identity-phase1` |
 | **3** Tracking across frames | Not started |
 | **4** Clip / crops / GPU | Not started |

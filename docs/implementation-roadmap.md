@@ -64,8 +64,13 @@ Stages 0–8 do **not** include human feedback APIs, automatic re-embedding, or 
 
 Full specification: **[Feedback and retraining (planned)](future/feedback-and-retraining.md)**.
 
-## Planned (not started): multi-identity doorbell video
+## Multi-identity doorbell video
 
-Doorbell wake → edge samples video as JPEG burst → detect/match **multiple** people → one visit event and notification. Today InsightFace uses largest face only; voting is per camera, not per person.
+| Phase | Status |
+| ----- | ------ |
+| 1 Multi-face stills | Done — `embed_all` + `faces` on result |
+| 2 Visit / session IDs | Done — `visit_id` / `visit_end`, one visit event + notify |
+| 3 Tracking across frames | Not started |
+| 4 Clip / GPU / real push | Not started |
 
-Full specification: **[Multi-identity video (planned)](future/multi-identity-video.md)**.
+Full specification: **[Multi-identity video](future/multi-identity-video.md)**.

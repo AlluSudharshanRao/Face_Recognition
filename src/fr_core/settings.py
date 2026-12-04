@@ -119,6 +119,18 @@ class AppSettings(DatabaseSettings):
         validation_alias="EMBED_MAX_FACES_PER_FRAME",
         description="Max faces to embed/match per JPEG (InsightFace multi-face Phase 1).",
     )
+    visit_max_frames: int = Field(
+        default=60,
+        gt=0,
+        validation_alias="VISIT_MAX_FRAMES",
+        description="Auto-finalize a visit after this many frames if visit_end was not sent.",
+    )
+    visit_redis_ttl_seconds: int = Field(
+        default=300,
+        gt=0,
+        validation_alias="VISIT_REDIS_TTL_SECONDS",
+        description="TTL for Redis visit aggregate keys (refreshed on each frame).",
+    )
 
     vote_window_size: int = Field(default=5, gt=0, validation_alias="VOTE_WINDOW_SIZE")
     vote_window_seconds: int = Field(default=30, gt=0, validation_alias="VOTE_WINDOW_SECONDS")
