@@ -37,11 +37,11 @@ flowchart LR
 | Component | Package / path | Responsibility |
 | --------- | -------------- | -------------- |
 | Shared library | `fr_core` | Settings, schemas, DB models, embeddings, voting, notifications |
-| Ingestion API | `fr_ingest` | `POST /ingest/frame` → MinIO + Kafka; `/identities*` registration; match result poll |
-| ML worker | `fr_worker` | Consume → fetch → match → vote → event → notify |
+| Ingestion API | `fr_ingest` | `POST /ingest/frame` or `/ingest/video` → MinIO + Kafka; visit poll; `/identities*` |
+| ML worker | `fr_worker` | Consume → fetch → `embed_all` match → temporal vote **or** visit aggregate → event → notify |
 | Object store | MinIO (local) | Raw frames (`S3_BUCKET_RAW`) |
 | Database | Postgres 16 + pgvector | Persistent state (identities + embeddings written by register/enroll) |
-| Cache | Redis 7 | Ingest idempotency, vote windows, cooldowns |
+| Cache | Redis 7 | Ingest idempotency, vote windows, cooldowns, visit aggregates (`fr:visit:*`) |
 
 ## Worker processing stages
 

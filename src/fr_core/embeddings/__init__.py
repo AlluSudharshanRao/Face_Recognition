@@ -3,6 +3,7 @@
 from fr_core.embeddings.embedder import (
     DeterministicEmbedder,
     Embedder,
+    FaceEmbedding,
     FaceNotFoundError,
     clear_embedder_cache,
     get_embedder,
@@ -20,6 +21,7 @@ from fr_core.embeddings.store import (
 __all__ = [
     "DeterministicEmbedder",
     "Embedder",
+    "FaceEmbedding",
     "FaceNotFoundError",
     "MatchResult",
     "clear_embedder_cache",

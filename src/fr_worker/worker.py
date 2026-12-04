@@ -11,17 +11,25 @@ from confluent_kafka import Consumer, KafkaException
 
 from fr_core.db.models import AuditStatus
 from fr_core.embeddings import get_embedder, search_best_match
-from fr_core.embeddings.embedder import Embedder, FaceNotFoundError
+from fr_core.embeddings.embedder import Embedder, FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.match import MatchResult
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
 from fr_core.notifications import build_dispatcher, persist_and_dispatch_notification
 from fr_core.notifications.dispatcher import NotificationDispatcher
+from fr_core.visit.aggregate import (
+    VisitStore,
+    build_visit_store,
+    mark_finalized,
+    primary_identity,
+    record_frame_faces,
+    visit_event_request_id,
+)
 from fr_core.voting.engine import TemporalVoter, VoteDecision, VoteResult
 from fr_core.voting.factory import build_voter
 from fr_worker import db
 from fr_worker.deps import build_consumer, get_app_settings, get_s3_client
-from fr_worker.events import persist_committed_event
+from fr_worker.events import persist_committed_event, persist_visit_event
 from fr_ingest.logging_setup import configure_logging
 from fr_core.observability.metrics import (
     record_worker_error,
@@ -96,6 +104,52 @@ def _match_from_audit(detail: dict[str, Any]) -> MatchResult | None:
     )
 
 
+def _faces_from_match_detail(detail: dict[str, Any]) -> list[dict[str, Any]]:
+    """Face rows for visit aggregation (from Phase 1 audit or legacy single-face detail)."""
+    faces = detail.get("faces")
+    if isinstance(faces, list):
+        return list(faces)
+    if detail.get("no_face"):
+        return []
+    if detail.get("matched"):
+        return [
+            {
+                "bbox": [],
+                "quality": 1.0,
+                "matched": True,
+                "identity_id": detail.get("identity_id"),
+                "display_name": detail.get("display_name"),
+                "similarity": detail.get("similarity"),
+            }
+        ]
+    return [{"bbox": [], "quality": 1.0, "matched": False}]
+
+
+def _faces_for_visit(
+    detail: dict[str, Any],
+    embeddings: list[FaceEmbedding] | None = None,
+) -> list[dict[str, Any]]:
+    """Attach embeddings (when available) for within-visit tracking."""
+    rows = _faces_from_match_detail(detail)
+    if not embeddings:
+        return rows
+    out: list[dict[str, Any]] = []
+    for i, row in enumerate(rows):
+        item = dict(row)
+        if i < len(embeddings):
+            item["embedding"] = list(embeddings[i].embedding)
+            if not item.get("bbox"):
+                item["bbox"] = list(embeddings[i].bbox)
+            if item.get("quality") is None:
+                item["quality"] = float(embeddings[i].quality)
+        out.append(item)
+    return out
+
+
+def _has_visit(incoming: FrameIncomingMessage) -> bool:
+    return bool(incoming.visit_id and str(incoming.visit_id).strip())
+
+
 def _write_no_face_match(
     session: Any,
     incoming: FrameIncomingMessage,
@@ -113,69 +167,87 @@ def _write_no_face_match(
             "s3_key": incoming.s3_key,
             "matched": False,
             "no_face": True,
+            "face_count": 0,
+            "faces": [],
             "model_name": model_name,
             "reason": reason,
         },
     )
 
 
-def _persist_match_from_vector(
+def _face_audit_entry(face: FaceEmbedding, match: MatchResult | None) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "bbox": list(face.bbox),
+        "quality": float(face.quality),
+        "matched": match is not None,
+    }
+    if match is not None:
+        entry["identity_id"] = str(match.identity_id)
+        entry["display_name"] = match.display_name
+        entry["similarity"] = match.similarity
+    return entry
+
+
+def _persist_match_from_faces(
     incoming: FrameIncomingMessage,
     *,
     settings: AppSettings,
     session: Any,
-    vector: list[float],
+    faces: list[FaceEmbedding],
     model_name: str,
 ) -> MatchResult | None:
-    """Search pgvector and write stage5 audit rows (embedding already computed)."""
+    """Search pgvector for each face; audit lists all; return primary (largest) match."""
     db.write_audit(
         session,
         request_id=incoming.request_id,
         stage=STAGE_MATCH,
         status=AuditStatus.STARTED,
         message="embedding search started",
-        detail_json={"s3_key": incoming.s3_key},
+        detail_json={"s3_key": incoming.s3_key, "face_count": len(faces)},
     )
 
-    match = search_best_match(
-        session,
-        vector,
-        model_name=model_name,
-        min_similarity=settings.match_min_similarity,
-    )
-
-    if match is None:
-        db.write_audit(
+    face_entries: list[dict[str, Any]] = []
+    primary_match: MatchResult | None = None
+    for i, face in enumerate(faces):
+        match = search_best_match(
             session,
-            request_id=incoming.request_id,
-            stage=STAGE_MATCH,
-            status=AuditStatus.SUCCEEDED,
-            message="no match above threshold (unknown)",
-            detail_json={
-                "s3_key": incoming.s3_key,
-                "matched": False,
-                "model_name": model_name,
-                "min_similarity": settings.match_min_similarity,
-            },
+            face.embedding,
+            model_name=model_name,
+            min_similarity=settings.match_min_similarity,
         )
-        return None
+        face_entries.append(_face_audit_entry(face, match))
+        if i == 0:
+            primary_match = match
+
+    detail: dict[str, Any] = {
+        "s3_key": incoming.s3_key,
+        "matched": primary_match is not None,
+        "model_name": model_name,
+        "min_similarity": settings.match_min_similarity,
+        "face_count": len(faces),
+        "faces": face_entries,
+    }
+    if primary_match is not None:
+        detail["identity_id"] = str(primary_match.identity_id)
+        detail["display_name"] = primary_match.display_name
+        detail["similarity"] = primary_match.similarity
+        message = "matched known identity"
+        if len(faces) > 1:
+            message = f"matched primary of {len(faces)} faces"
+    else:
+        message = "no match above threshold (unknown)"
+        if len(faces) > 1:
+            message = f"no primary match among {len(faces)} faces"
 
     db.write_audit(
         session,
         request_id=incoming.request_id,
         stage=STAGE_MATCH,
         status=AuditStatus.SUCCEEDED,
-        message="matched known identity",
-        detail_json={
-            "s3_key": incoming.s3_key,
-            "matched": True,
-            "identity_id": str(match.identity_id),
-            "display_name": match.display_name,
-            "similarity": match.similarity,
-            "model_name": model_name,
-        },
+        message=message,
+        detail_json=detail,
     )
-    return match
+    return primary_match
 
 
 def _dispatch_notification(
@@ -232,6 +304,86 @@ def _dispatch_notification(
         message=message,
         detail_json=detail,
     )
+
+
+def _apply_visit_aggregation(
+    incoming: FrameIncomingMessage,
+    *,
+    settings: AppSettings,
+    session: Any,
+    faces: list[dict[str, Any]],
+    visit_store: VisitStore,
+    dispatcher: NotificationDispatcher | None = None,
+) -> dict[str, Any]:
+    """Accumulate faces into a visit; finalize once on visit_end or max frames."""
+    visit_id = str(incoming.visit_id).strip()
+    db.write_audit(
+        session,
+        request_id=incoming.request_id,
+        stage=STAGE_VOTING,
+        status=AuditStatus.STARTED,
+        message="visit aggregation started",
+        detail_json={"s3_key": incoming.s3_key, "visit_id": visit_id},
+    )
+
+    agg = record_frame_faces(
+        visit_store,
+        visit_id=visit_id,
+        device_id=incoming.device_id,
+        camera_name=incoming.camera_name,
+        location=incoming.location,
+        request_id=incoming.request_id,
+        s3_key=incoming.s3_key,
+        timestamp_ms=incoming.timestamp_ms,
+        faces=faces,
+        ttl_seconds=settings.visit_redis_ttl_seconds,
+        iou_threshold=settings.visit_track_iou_threshold,
+        emb_threshold=settings.visit_track_emb_threshold,
+    )
+
+    detail: dict[str, Any] = {
+        "s3_key": incoming.s3_key,
+        "visit_id": visit_id,
+        "visit_end": bool(incoming.visit_end),
+        "frame_count": agg.frame_count,
+        "vote_result": "visit_deferred",
+        "finalize_visit": False,
+    }
+
+    should_finalize = bool(incoming.visit_end) or agg.frame_count >= settings.visit_max_frames
+    if agg.finalized:
+        detail["vote_result"] = "visit_already_finalized"
+        message = "visit already finalized; frame ignored for notify"
+    elif should_finalize:
+        event_id, created = persist_visit_event(session, incoming, aggregate=agg)
+        mark_finalized(visit_store, agg, ttl_seconds=settings.visit_redis_ttl_seconds)
+        visit_msg = incoming.model_copy(update={"request_id": visit_event_request_id(visit_id)})
+        _dispatch_notification(
+            visit_msg, settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
+        )
+        pid, _, _ = primary_identity(agg)
+        detail.update(
+            {
+                "vote_result": "visit_finalized",
+                "finalize_visit": True,
+                "event_id": str(event_id),
+                "event_created": created,
+                "identity_id": pid,
+            }
+        )
+        message = "visit finalized; one event and notify"
+    else:
+        message = "visit frame recorded; notify deferred"
+
+    db.write_audit(
+        session,
+        request_id=incoming.request_id,
+        stage=STAGE_VOTING,
+        status=AuditStatus.SUCCEEDED,
+        message=message,
+        detail_json=detail,
+    )
+    return detail
 
 
 def _apply_temporal_voting(
@@ -307,15 +459,19 @@ def process_incoming(
     s3: Any,
     embedder: Embedder | None = None,
     voter: TemporalVoter | None = None,
+    visit_store: VisitStore | None = None,
     dispatcher: NotificationDispatcher | None = None,
 ) -> None:
     """Fetch object from S3, embed, match, vote, and notify on committed events.
 
     InsightFace embedding runs **outside** the DB session so connections are not
-    held during CPU-heavy work.
+    held during CPU-heavy work. When ``visit_id`` is set, skip per-frame voting and
+    aggregate faces until ``visit_end`` (or max frames), then notify once.
     """
     embedder = embedder or get_embedder(settings)
     voter = voter or build_voter(settings)
+    visit_store = visit_store or build_visit_store(settings)
+    is_visit = _has_visit(incoming)
     commit_result = None
     identity_id = None
     committed_now = False
@@ -324,15 +480,20 @@ def process_incoming(
     with db.session_scope() as session:
         if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_VOTING):
             detail = db.successful_audit_detail(session, request_id=incoming.request_id, stage=STAGE_VOTING)
-            if detail.get("finalize_vote"):
+            if detail.get("finalize_vote") or detail.get("finalize_visit"):
                 commit_result = detail.get("vote_result")
                 identity_id = uuid.UUID(detail["identity_id"]) if detail.get("identity_id") else None
                 event_id_raw = detail.get("event_id")
+                notify_incoming = incoming
+                if detail.get("finalize_visit") and incoming.visit_id:
+                    notify_incoming = incoming.model_copy(
+                        update={"request_id": visit_event_request_id(str(incoming.visit_id))},
+                    )
                 if event_id_raw and not db.already_succeeded(
-                    session, request_id=incoming.request_id, stage=STAGE_NOTIFY,
+                    session, request_id=notify_incoming.request_id, stage=STAGE_NOTIFY,
                 ):
                     _dispatch_notification(
-                        incoming,
+                        notify_incoming,
                         settings=settings,
                         session=session,
                         event_id=uuid.UUID(str(event_id_raw)),
@@ -344,15 +505,96 @@ def process_incoming(
                 detail = db.successful_audit_detail(
                     session, request_id=incoming.request_id, stage=STAGE_MATCH,
                 )
-                try:
-                    match = _match_from_audit(detail)
-                except FaceNotFoundError:
+                if is_visit:
+                    visit_detail = _apply_visit_aggregation(
+                        incoming,
+                        settings=settings,
+                        session=session,
+                        faces=_faces_for_visit(detail),
+                        visit_store=visit_store,
+                        dispatcher=dispatcher,
+                    )
+                    if visit_detail.get("finalize_visit"):
+                        committed_now = True
+                        commit_result = visit_detail.get("vote_result")
+                        if visit_detail.get("identity_id"):
+                            identity_id = uuid.UUID(str(visit_detail["identity_id"]))
+                else:
+                    try:
+                        match = _match_from_audit(detail)
+                    except FaceNotFoundError:
+                        db.write_audit(
+                            session, request_id=incoming.request_id, stage=STAGE_VOTING,
+                            status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
+                            detail_json={"vote_result": "no_face"},
+                        )
+                        return
+                    decision = _apply_temporal_voting(
+                        incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,
+                    )
+                    if decision.result in (VoteResult.COMMIT_MATCH, VoteResult.COMMIT_UNKNOWN):
+                        committed_now = True
+                        commit_result = decision.result.value
+                        identity_id = decision.identity_id
+            else:
+                pending_body = body
+
+    if pending_body is not None:
+        model_name = embedder.model_name
+        try:
+            faces = embedder.embed_all(
+                pending_body,
+                max_faces=settings.embed_max_faces_per_frame,
+            )
+        except FaceNotFoundError as exc:
+            with db.session_scope() as session:
+                _write_no_face_match(session, incoming, model_name=model_name, reason=str(exc))
+                if is_visit:
+                    visit_detail = _apply_visit_aggregation(
+                        incoming,
+                        settings=settings,
+                        session=session,
+                        faces=[],
+                        visit_store=visit_store,
+                        dispatcher=dispatcher,
+                    )
+                    if visit_detail.get("finalize_visit"):
+                        committed_now = True
+                        commit_result = visit_detail.get("vote_result")
+                        if visit_detail.get("identity_id"):
+                            identity_id = uuid.UUID(str(visit_detail["identity_id"]))
+                else:
                     db.write_audit(
                         session, request_id=incoming.request_id, stage=STAGE_VOTING,
                         status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
                         detail_json={"vote_result": "no_face"},
                     )
-                    return
+            if commit_result is not None and committed_now:
+                record_worker_event_committed(str(commit_result), settings)
+            return
+
+        with db.session_scope() as session:
+            match = _persist_match_from_faces(
+                incoming, settings=settings, session=session, faces=faces, model_name=model_name,
+            )
+            if is_visit:
+                match_detail = db.successful_audit_detail(
+                    session, request_id=incoming.request_id, stage=STAGE_MATCH,
+                )
+                visit_detail = _apply_visit_aggregation(
+                    incoming,
+                    settings=settings,
+                    session=session,
+                    faces=_faces_for_visit(match_detail, faces),
+                    visit_store=visit_store,
+                    dispatcher=dispatcher,
+                )
+                if visit_detail.get("finalize_visit"):
+                    committed_now = True
+                    commit_result = visit_detail.get("vote_result")
+                    if visit_detail.get("identity_id"):
+                        identity_id = uuid.UUID(str(visit_detail["identity_id"]))
+            else:
                 decision = _apply_temporal_voting(
                     incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,
                 )
@@ -360,39 +602,13 @@ def process_incoming(
                     committed_now = True
                     commit_result = decision.result.value
                     identity_id = decision.identity_id
-            else:
-                pending_body = body
 
-    if pending_body is not None:
-        model_name = embedder.model_name
-        try:
-            vector = embedder.embed(pending_body)
-        except FaceNotFoundError as exc:
-            with db.session_scope() as session:
-                _write_no_face_match(session, incoming, model_name=model_name, reason=str(exc))
-                db.write_audit(
-                    session, request_id=incoming.request_id, stage=STAGE_VOTING,
-                    status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
-                    detail_json={"vote_result": "no_face"},
-                )
-            return
-
-        with db.session_scope() as session:
-            match = _persist_match_from_vector(
-                incoming, settings=settings, session=session, vector=vector, model_name=model_name,
-            )
-            decision = _apply_temporal_voting(
-                incoming, settings=settings, session=session, match=match, voter=voter, dispatcher=dispatcher,
-            )
-            if decision.result in (VoteResult.COMMIT_MATCH, VoteResult.COMMIT_UNKNOWN):
-                committed_now = True
-                commit_result = decision.result.value
-                identity_id = decision.identity_id
-
-    if commit_result is not None:
+    if commit_result is not None and not is_visit:
         if committed_now:
             record_worker_event_committed(commit_result, settings)
         voter.finalize(incoming.device_id, incoming.camera_name, incoming.request_id, identity_id)
+    elif commit_result is not None and is_visit and committed_now:
+        record_worker_event_committed(str(commit_result), settings)
 
 
 def run(

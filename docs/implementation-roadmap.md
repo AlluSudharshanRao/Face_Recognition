@@ -63,3 +63,14 @@ Stages 0–8 do **not** include human feedback APIs, automatic re-embedding, or 
 | Training export + retrain | ONNX/production model lifecycle |
 
 Full specification: **[Feedback and retraining (planned)](future/feedback-and-retraining.md)**.
+
+## Multi-identity doorbell video
+
+| Phase | Status |
+| ----- | ------ |
+| 1 Multi-face stills | Done — `embed_all` + `faces` on result |
+| 2 Visit / session IDs | Done — `visit_id` / `visit_end`, one visit event + notify |
+| 3 Tracking across frames | Done — visit tracks (IoU + embedding) |
+| 4 Clip upload | Done — `POST /ingest/video`; GPU/real push still open |
+
+Full specification: **[Multi-identity video](future/multi-identity-video.md)**.

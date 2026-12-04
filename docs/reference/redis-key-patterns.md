@@ -30,6 +30,14 @@ Scoped per **device** so two devices can reuse the same idempotency key safely.
 
 `identity_id` is `null` in JSON for unknown (non-match) votes. Cooldown `identity_key` uses `__unknown__` for unknown bucket.
 
+## Visit aggregation (Phase 2)
+
+| Key | Type | TTL | Value |
+| --- | ---- | --- | ----- |
+| `fr:visit:{visit_id}` | string | `VISIT_REDIS_TTL_SECONDS` (refreshed per frame) | JSON visit aggregate (identities, frame_count, finalized, …) |
+
+Used when `visit_id` is present on ingest. Per-frame temporal voting keys are **not** written for visit frames.
+
 ## Operational notes
 
 - Keys are **not** namespaced by environment; use separate Redis DB index or instance per env.

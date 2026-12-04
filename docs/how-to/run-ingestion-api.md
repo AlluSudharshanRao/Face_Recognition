@@ -76,3 +76,7 @@ curl.exe -X POST "http://localhost:8000/ingest/frame" `
 
 Expect HTTP **202** with `request_id` and `s3_key` (or **200** with match fields when `wait_seconds` > 0 and the worker finishes in time).
 
+Optional form fields: `visit_id`, `visit_end` (multi-person wake burst). For a short clip use `POST /ingest/video` (requires OpenCV / `.[ml]`).
+
+Full examples: [Multi-identity visit and video](multi-identity-video.md).
+

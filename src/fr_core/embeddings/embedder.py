@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from dataclasses import dataclass
 from functools import lru_cache
 from typing import Protocol
 
@@ -15,8 +16,17 @@ class FaceNotFoundError(Exception):
     """Raised when a real embedder cannot find a usable face in the image."""
 
 
+@dataclass(frozen=True)
+class FaceEmbedding:
+    """One detected face: bbox (x1,y1,x2,y2), L2-normalized embedding, quality score."""
+
+    bbox: list[float]
+    embedding: list[float]
+    quality: float
+
+
 class Embedder(Protocol):
-    """Produces a fixed-dimension L2-normalized face embedding from image bytes."""
+    """Produces fixed-dimension L2-normalized face embedding(s) from image bytes."""
 
     @property
     def dim(self) -> int:
@@ -27,6 +37,11 @@ class Embedder(Protocol):
         ...
 
     def embed(self, image_bytes: bytes) -> list[float]:
+        """Primary face embedding (largest face for real detectors)."""
+        ...
+
+    def embed_all(self, image_bytes: bytes, *, max_faces: int = 5) -> list[FaceEmbedding]:
+        """All usable faces, largest/highest-quality first, capped at ``max_faces``."""
         ...
 
 
@@ -35,6 +50,7 @@ class DeterministicEmbedder:
 
     Same image bytes always yield the same unit vector; different bytes usually
     diverge enough for threshold-based match/reject in integration tests.
+    Stub has no detector — ``embed_all`` returns a single synthetic face.
     """
 
     def __init__(self, *, dim: int = DEFAULT_EMBEDDING_DIM, model_name: str = "deterministic-v1") -> None:
@@ -63,6 +79,17 @@ class DeterministicEmbedder:
                 vec.append((u / (2**32 - 1)) * 2.0 - 1.0)
             digest = hashlib.sha256(digest).digest()
         return _l2_normalize(vec)
+
+    def embed_all(self, image_bytes: bytes, *, max_faces: int = 5) -> list[FaceEmbedding]:
+        if max_faces < 1:
+            return []
+        return [
+            FaceEmbedding(
+                bbox=[0.0, 0.0, 1.0, 1.0],
+                embedding=self.embed(image_bytes),
+                quality=1.0,
+            )
+        ]
 
 
 def _l2_normalize(vec: list[float]) -> list[float]:

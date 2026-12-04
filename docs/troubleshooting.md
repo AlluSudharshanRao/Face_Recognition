@@ -24,6 +24,10 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | Other device cannot reach `:8000` | Firewall / wrong IP | Use Wi‑Fi IPv4; allow TCP 8000; or use Cloudflare Tunnel — [register how-to](how-to/register-identities.md) |
 | Tunnel `429` / expired URL | Quick tunnel churn | Wait and restart `cloudflared`; copy the new `trycloudflare.com` URL |
 | Postgres auth fail on `5432` | Host Postgres vs Compose | Use host port **5433** (`DATABASE_URL` in `.env.example`) |
+| `502` `EndpointConnectionError` (S3) | MinIO stopped | `docker compose -f infra/docker-compose.yml up -d` |
+| `415` on `/ingest/video` | OpenCV / corrupt clip | `pip install -e ".[ml]"`; use a short mp4/mov |
+| Visit stuck `pending` | No finalize | Send `visit_end=true` or wait until `VISIT_MAX_FRAMES` |
+| `422` `visit_end requires visit_id` | Form fields | Always pair `visit_end` with `visit_id` |
 
 ## Worker (Stages 4–7)
 
@@ -33,6 +37,7 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | `invalid input value for enum` | Old code / ORM | Ensure `_pg_enum()` in `models.py`; restart worker |
 | Match wrong identity | Stale enrollments in DB | Use unique test JPEGs; clean test rows |
 | No `events` row | Not enough votes | Ingest `VOTE_MIN_MATCHES` frames; check `stage6.voting` audit |
+| No visit `events` with `visit_id` | Looking at wrong API | Poll `GET /ingest/visit/{visit_id}` (not only per-frame result) |
 | `vote_result: cooldown` | Expected after first event | Wait `EVENT_COOLDOWN_SECONDS` or use new device id in tests |
 
 ## Tests

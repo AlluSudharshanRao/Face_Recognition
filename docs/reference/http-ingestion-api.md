@@ -87,11 +87,57 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
   "display_name": "Alice",
   "similarity": 0.95,
   "no_face": false,
-  "model_name": "deterministic-v1"
+  "model_name": "deterministic-v1",
+  "face_count": 2,
+  "faces": [
+    {
+      "bbox": [10.0, 20.0, 110.0, 140.0],
+      "quality": 0.98,
+      "matched": true,
+      "identity_id": "...",
+      "display_name": "Alice",
+      "similarity": 0.95
+    },
+    {
+      "bbox": [200.0, 30.0, 280.0, 130.0],
+      "quality": 0.81,
+      "matched": false
+    }
+  ]
 }
 ```
 
 `match_status` is one of: `pending`, `matched`, `unknown`, `no_face`.
+
+Top-level `matched` / `identity_id` / `similarity` describe the **primary** face (largest bbox). `faces` lists every detected face in the frame (Phase 1 multi-face; voting/notify still use primary only unless `visit_id` is set).
+
+### `GET /ingest/visit/{visit_id}`
+
+Poll the **finalized visit** event for a wake burst (`visit_id` from form fields). Same JWT gate as other ingest routes when `AUTH_MODE=required`.
+
+**Response when pending:**
+
+```json
+{ "visit_id": "550e8400-...", "status": "pending" }
+```
+
+**Response when finalized:** includes `summary`, `identities`, `tracks`, `frame_count`, `recognition_status`, and primary `matched_identity_id`.
+
+### `POST /ingest/video`
+
+Upload a short video clip; the server samples JPEGs (see `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`) and ingests them as **one visit** (`visit_end` on the last frame). Requires OpenCV (`pip install -e ".[ml]"`).
+
+| Part | Location | Required | Description |
+| ---- | -------- | -------- | ----------- |
+| `device_id` | form | yes | Device id |
+| `camera_name` | form | yes | Camera label |
+| `timestamp_ms` | form | yes | Epoch ms for the first sampled frame |
+| `location` | form | no | Optional |
+| `visit_id` | form | no | Wake id; server generates one if omitted |
+| `wait_seconds` | form | no | `0`–`120`; wait for visit finalize |
+| `video` | file | yes | Short clip (mp4/mov/avi/…) |
+
+**Response `202`:** `{ "visit_id", "frame_count", "request_ids", "s3_keys", "status": "accepted" }`. With wait, may include finalized visit fields.
 
 ### `POST /ingest/frame`
 
@@ -108,6 +154,8 @@ Accept one JPEG frame, store in MinIO, publish job to Kafka. Matching still runs
 | `timestamp_ms` | form field | yes | Epoch milliseconds (≥ 0) |
 | `location` | form field | no | Optional location string |
 | `wait_seconds` | form field | no | `0`–`60`. If > 0, wait for worker match before responding |
+| `visit_id` | form field | no | Wake-burst id shared by frames in one doorbell wake |
+| `visit_end` | form field | no | `true`/`false` (default false). Finalize visit when true (requires `visit_id`) |
 | `frame` | file upload | yes | JPEG file (`image/jpeg`) |
 | `Authorization` | header | if `AUTH_MODE=required` | `Bearer <JWT>` (RS256) |
 | `Idempotency-Key` | header | no | Safe retry key (scoped per `device_id`) |
@@ -147,13 +195,25 @@ May be `200` when match finished, or `202` with `match_status: "timeout"`:
   "display_name": "Alice",
   "similarity": 0.95,
   "no_face": false,
-  "model_name": "deterministic-v1"
+  "model_name": "deterministic-v1",
+  "face_count": 1,
+  "faces": [
+    {
+      "bbox": [0.0, 0.0, 1.0, 1.0],
+      "quality": 1.0,
+      "matched": true,
+      "identity_id": "...",
+      "display_name": "Alice",
+      "similarity": 0.95
+    }
+  ]
 }
 ```
 
 - `request_id` — server-assigned frame ID used by the audit log, Kafka message, and worker. The `X-Request-ID` header correlates the HTTP attempt.
 - `s3_key` — object key in `S3_BUCKET_RAW` (see [S3 key layout](s3-key-layout.md)).
-- `matched` / `match_status` — per-frame recognition result from the worker (not the multi-frame voting event).
+- `matched` / `match_status` — primary-face recognition result from the worker (not the multi-frame voting event).
+- `faces` / `face_count` — all faces matched in that JPEG when the worker used multi-face embed.
 #### Error responses
 
 | Status | When | Example `detail` |

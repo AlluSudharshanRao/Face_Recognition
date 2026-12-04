@@ -42,3 +42,10 @@ def read_and_validate_jpeg(stream: BinaryIO, *, max_bytes: int) -> ValidatedJpeg
         raise JpegValidationError("missing JPEG EOI marker (expected FF D9 at end)")
 
     return ValidatedJpeg(data=data, size_bytes=len(data))
+
+
+def validate_jpeg_bytes(data: bytes, *, max_bytes: int) -> ValidatedJpeg:
+    """Validate in-memory JPEG bytes (e.g. frames sampled from video)."""
+    from io import BytesIO
+
+    return read_and_validate_jpeg(BytesIO(data), max_bytes=max_bytes)

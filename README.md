@@ -13,6 +13,7 @@ Canonical docs: [`docs/README.md`](docs/README.md).
 | HTTP / Kafka / Redis contracts | [Technical reference](docs/reference/README.md) |
 | End-to-end sequence | [Full pipeline](docs/reference/full-pipeline-sequence.md) |
 | Hands-on tutorial | [Getting started](docs/getting-started.md) |
+| Multi-person visit / video | [Multi-identity visit and video](docs/how-to/multi-identity-video.md) |
 | Env vars and wire formats | [Configuration](docs/configuration.md) |
 | Operations | [How-to index](docs/how-to/README.md) |
 
@@ -55,8 +56,9 @@ See [Getting started](docs/getting-started.md) for curl examples and verificatio
 | Path | Purpose |
 | ---- | ------- |
 | `src/fr_core/` | Settings, schemas, DB models, embeddings, voting, notifications, `config_check`, `enroll` |
-| `src/fr_ingest/` | FastAPI — `POST /ingest/frame`, match result poll, `/identities*` registration |
-| `src/fr_worker/` | Kafka worker — fetch, match, vote, notify |
+| `src/fr_ingest/` | FastAPI — frame/video ingest, visit poll, `/identities*` registration |
+| `src/fr_worker/` | Kafka worker — fetch, multi-face match, vote or visit aggregate, notify |
+| `src/fr_core/visit/` | Visit Redis aggregate + within-visit tracks |
 | `alembic/` | Database migrations |
 | `infra/` | [docker-compose.yml](infra/docker-compose.yml) — Postgres+pgvector, Redis, MinIO, Redpanda |
 | `src/fr_e2e/` | Stage 8 E2E CLI (`python -m fr_e2e`) |
@@ -76,6 +78,7 @@ See [Getting started](docs/getting-started.md) for curl examples and verificatio
 | 6 – Temporal voting / events | Done |
 | 7 – Notifications (log stub) | Done |
 | 8 – E2E & failure drills | Done |
+| Multi-identity visit / video (Phases 1–4 start) | Done — see [how-to](docs/how-to/multi-identity-video.md) |
 
 ## License
 

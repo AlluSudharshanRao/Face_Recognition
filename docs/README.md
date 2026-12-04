@@ -38,6 +38,8 @@ Reference PDFs and Word sources live under [references/](references/README.md).
 | [Troubleshooting](troubleshooting.md) | How-to | Common local dev issues |
 | [Problems and solutions](problems-and-solutions.md) | Explanation | Issues faced per stage and how they were fixed |
 | [Feedback and retraining (planned)](future/feedback-and-retraining.md) | Plan | Future feedback API, re-embedding, and retrain pipeline |
+| [Multi-identity video](future/multi-identity-video.md) | Explanation | Design + status for multi-person visit / clip ingest |
+| [Multi-identity visit and video](how-to/multi-identity-video.md) | How-to | Visit bursts, `POST /ingest/video`, tunnel testing |
 | [references/README.md](references/README.md) | Reference | PDF/DOCX specifications |
 
 ## How-to guides

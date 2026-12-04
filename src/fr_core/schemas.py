@@ -25,3 +25,11 @@ class FrameIncomingMessage(BaseModel):
         default=None,
         description="Cheap hints from ingestion (brightness, etc.).",
     )
+    visit_id: str | None = Field(
+        default=None,
+        description="Optional wake-burst id; frames sharing this id aggregate into one visit event.",
+    )
+    visit_end: bool = Field(
+        default=False,
+        description="When true with visit_id, finalize the visit (one event + one notify).",
+    )

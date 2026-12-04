@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from fr_core.embeddings.embedder import FaceEmbedding
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
 from fr_core.voting.engine import TemporalVoter, VoteDecision, VoteResult
@@ -78,7 +79,9 @@ def test_notify_runs_even_when_event_already_existed(monkeypatch: pytest.MonkeyP
 
     embedder = MagicMock()
     embedder.model_name = "deterministic-v1"
-    embedder.embed.return_value = [0.0] * 8
+    embedder.embed_all.return_value = [
+        FaceEmbedding(bbox=[0.0, 0.0, 1.0, 1.0], embedding=[0.0] * 8, quality=1.0),
+    ]
 
     process_incoming(
         incoming,

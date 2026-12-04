@@ -71,7 +71,17 @@ Table: `audit_log`. Each worker pass on a `request_id` may append multiple rows 
 }
 ```
 
-`vote_result` values: `pending`, `commit_match`, `commit_unknown`, `cooldown`.
+`vote_result` values (per-frame path): `pending`, `commit_match`, `commit_unknown`, `cooldown`, `no_face`.
+
+When `visit_id` is set, the same audit stage records visit aggregation instead of temporal votes:
+
+| `vote_result` | Meaning |
+| ------------- | ------- |
+| `visit_deferred` | Frame recorded; notify deferred |
+| `visit_finalized` | Visit closed; one event + notify |
+| `visit_already_finalized` | Late frame after finalize |
+
+`stage5.match` succeeded detail may include `face_count` and `faces[]` (multi-face).
 
 ### `stage7.notify` — Notification
 
