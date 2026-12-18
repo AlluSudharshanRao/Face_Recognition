@@ -48,7 +48,7 @@ sequenceDiagram
 
 ## Register / enroll
 
-Creates `identities` row + one embedding per `EMBEDDING_MODEL_NAME`.
+Creates an `identities` row with a reference photo. A person can have up to `IDENTITY_MAX_PHOTOS` photos per `EMBEDDING_MODEL_NAME`; the most similar one decides.
 
 **HTTP** (on `fr_ingest`; use from another device via LAN/tunnel — [register how-to](../how-to/register-identities.md)):
 
@@ -67,7 +67,7 @@ curl.exe -X POST "http://127.0.0.1:8000/identities/register" `
 
 **Stdout (CLI):** UUID of new identity, e.g. `550e8400-e29b-41d4-a716-446655440000`
 
-Re-running enroll for the same identity/model **updates** the embedding row (upsert by unique constraint).
+Registering the same person again **adds** the photo. It never replaces one, and a name or face that belongs to somebody else is refused ([rules](../how-to/register-identities.md#same-name-same-face)).
 
 ## Matching logic
 

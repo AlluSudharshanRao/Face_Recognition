@@ -1,26 +1,36 @@
-"""HTTP identity registration (create / enroll / list / deactivate)."""
+"""HTTP identity registration (create / enroll / list / delete)."""
 
 from __future__ import annotations
 
 import logging
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+import redis
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
+from fr_core.db.locks import lock_history_for_erasing
 from fr_core.embeddings import FaceNotFoundError, get_embedder
+from fr_core.embeddings.erasure import anonymise, delete_photos, photos_of
+from fr_core.embeddings.quality import PhotoNotUsableError, embed_reference_photo
+from fr_core.embeddings.registration import RegistrationConflict, add_photo, register_face
 from fr_core.embeddings.store import (
     create_identity,
     deactivate_identity,
-    find_active_identity_by_name,
     get_identity,
     list_identities,
-    upsert_embedding,
 )
+from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings
+from fr_core.visit.aggregate import RedisVisitStore
+from fr_core.voting.store import RedisVotingStore
 from fr_ingest.admin_auth import require_admin
-from fr_ingest.deps import get_app_settings
+from fr_ingest.deps import get_app_settings, get_s3_client
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
 from fr_worker.db import session_scope
 
@@ -30,7 +40,7 @@ router = APIRouter(prefix="/identities", tags=["identities"], dependencies=[Depe
 
 
 class CreateIdentityBody(BaseModel):
-    display_name: str = Field(min_length=1, max_length=200)
+    display_name: str = Field(min_length=1, max_length=200, pattern=NO_NUL_PATTERN)
 
 
 class IdentityOut(BaseModel):
@@ -66,50 +76,39 @@ def list_people(include_inactive: bool = False) -> list[IdentityOut]:
 
 @router.post("/register", status_code=201)
 def register_person(
-    display_name: str = Form(..., min_length=1, max_length=200),
+    display_name: str = Form(..., min_length=1, max_length=200, pattern=NO_NUL_PATTERN),
     frame: UploadFile = File(...),
+    separate_person: bool = Form(
+        default=False, description="Register somebody new even if the name or the face is already known.",
+    ),
     settings: AppSettings = Depends(get_app_settings),
 ) -> dict[str, Any]:
-    """One-shot: create identity + enroll reference photo."""
+    """One-shot: create a person from a photo, or add a photo if name and face are already theirs."""
     name = display_name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="display_name is required")
 
-    try:
-        validated = read_and_validate_jpeg(frame.file, max_bytes=settings.ingest_max_upload_bytes)
-    except JpegValidationError as e:
-        raise HTTPException(status_code=415, detail=str(e)) from e
-
-    embedder = get_embedder(settings)
-    try:
-        # Embed outside the DB transaction so InsightFace does not hold a connection.
-        vector = embedder.embed(validated.data)
-        with session_scope() as session:
-            identity = find_active_identity_by_name(session, display_name=name)
-            created = identity is None
-            if identity is None:
-                identity = create_identity(session, display_name=name)
-            result = upsert_embedding(
-                session,
-                identity_id=identity.id,
-                image_bytes=validated.data,
-                embedder=embedder,
-                model_name=embedder.model_name,
-                vector=vector,
-            )
-    except FaceNotFoundError as e:
-        raise HTTPException(status_code=422, detail=f"no face detected: {e}") from e
+    vector, model_name = _embed_upload(frame, settings)
+    with _conflicts_as_http(), session_scope() as session:
+        result = register_face(
+            session,
+            display_name=name,
+            vector=vector,
+            model_name=model_name,
+            min_similarity=settings.match_min_similarity,
+            max_photos=settings.identity_max_photos,
+            separate_person=separate_person,
+        )
 
     logger.info(
         "identity registered",
         extra={
             "request_id": "-",
             "identity_id": result["identity_id"],
-            "display_name": name,
-            "created": created,
+            "identity_created": result["created"],
         },
     )
-    return {"ok": True, "status": "active", "created": created, **result}
+    return {"ok": True, "status": "active", **result}
 
 
 @router.get("/{identity_id}", response_model=IdentityOut)
@@ -122,45 +121,71 @@ def get_person(identity_id: uuid.UUID) -> IdentityOut:
 
 
 @router.delete("/{identity_id}", response_model=IdentityOut)
-def deactivate_person(identity_id: uuid.UUID) -> IdentityOut:
+def delete_person(
+    identity_id: uuid.UUID,
+    erase: bool = Query(
+        default=False, description="Also delete their photos and remove their name from the history.",
+    ),
+    settings: AppSettings = Depends(get_app_settings),
+    s3: Any = Depends(get_s3_client),
+) -> IdentityOut:
+    """Stop recognising a person and delete their face data. This cannot be undone."""
+    # Committed first, so that no new photos of them are recognised while the old ones go.
     with session_scope() as session:
         identity = deactivate_identity(session, identity_id)
         if identity is None:
             raise HTTPException(status_code=404, detail="identity not found")
-        return _to_out(identity)
+        removed = _to_out(identity)
+    if not erase:
+        return removed
+
+    try:
+        with session_scope() as session, _redis(settings) as client:
+            lock_history_for_erasing(session)
+            open_visits = RedisVisitStore(client)
+            photos = photos_of(session, identity_id, visits=open_visits.find_person(str(identity_id)))
+            delete_photos(s3, settings.s3_bucket_raw, photos)
+            # After the photos: if deleting them fails, the next try still has to find them.
+            open_visits.forget_person(str(identity_id))
+            RedisVotingStore(client).forget_person(str(identity_id))
+            identity = get_identity(session, identity_id)
+            anonymise(session, identity)
+            return _to_out(identity)
+    except (BotoCoreError, ClientError, RedisError, RuntimeError) as exc:
+        logger.exception("erasing a person failed", extra={"identity_id": str(identity_id)})
+        raise HTTPException(
+            status_code=502, detail="the person is no longer recognised, but not everything was erased; try again",
+        ) from exc
+
+
+def _redis(settings: AppSettings) -> redis.Redis:
+    return redis.Redis.from_url(
+        settings.redis_url, decode_responses=True, socket_connect_timeout=3, socket_timeout=10,
+    )
 
 
 @router.post("/{identity_id}/enroll")
 def enroll_photo(
     identity_id: uuid.UUID,
     frame: UploadFile = File(...),
+    replace: bool = Form(default=False, description="Remove this person's other photos."),
+    allow_mismatch: bool = Form(default=False, description="Accept a photo that does not look like this person."),
     settings: AppSettings = Depends(get_app_settings),
 ) -> dict[str, Any]:
+    """Add a reference photo, for example with glasses or from another angle."""
+    vector, model_name = _embed_upload(frame, settings)
     try:
-        validated = read_and_validate_jpeg(frame.file, max_bytes=settings.ingest_max_upload_bytes)
-    except JpegValidationError as e:
-        raise HTTPException(status_code=415, detail=str(e)) from e
-
-    embedder = get_embedder(settings)
-    try:
-        vector = embedder.embed(validated.data)
-        with session_scope() as session:
-            if get_identity(session, identity_id) is None:
-                raise HTTPException(status_code=404, detail="identity not found")
-            result = upsert_embedding(
+        with _conflicts_as_http(), session_scope() as session:
+            result = add_photo(
                 session,
                 identity_id=identity_id,
-                image_bytes=validated.data,
-                embedder=embedder,
-                model_name=embedder.model_name,
                 vector=vector,
+                model_name=model_name,
+                min_similarity=settings.match_min_similarity,
+                max_photos=settings.identity_max_photos,
+                replace=replace,
+                allow_mismatch=allow_mismatch,
             )
-    except HTTPException:
-        raise
-    except FaceNotFoundError as e:
-        raise HTTPException(status_code=422, detail=f"no face detected: {e}") from e
-    except ValueError as e:
-        raise HTTPException(status_code=409, detail=str(e)) from e
     except KeyError:
         raise HTTPException(status_code=404, detail="identity not found") from None
 
@@ -169,3 +194,26 @@ def enroll_photo(
         extra={"request_id": "-", "identity_id": str(identity_id), "model_name": result["model_name"]},
     )
     return {"ok": True, **result}
+
+
+def _embed_upload(frame: UploadFile, settings: AppSettings) -> tuple[list[float], str]:
+    """Validate and embed a reference photo, outside any DB transaction because it is slow."""
+    try:
+        validated = read_and_validate_jpeg(frame.file, max_bytes=settings.ingest_max_upload_bytes)
+    except JpegValidationError as e:
+        raise HTTPException(status_code=415, detail=str(e)) from e
+    embedder = get_embedder(settings)
+    try:
+        return embed_reference_photo(embedder, validated.data), embedder.model_name
+    except FaceNotFoundError as e:
+        raise HTTPException(status_code=422, detail=f"no face detected: {e}") from e
+    except PhotoNotUsableError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+
+
+@contextmanager
+def _conflicts_as_http() -> Iterator[None]:
+    try:
+        yield
+    except RegistrationConflict as e:
+        raise HTTPException(status_code=409, detail=e.detail) from e

@@ -92,6 +92,8 @@ def test_record_and_finalize_aggregates_identities() -> None:
     assert name == "Alice"
 
     mark_finalized(store, agg, ttl_seconds=60)
+    closed = store.load("dev1", visit_id)
+    assert (closed.tracks, closed.identities) == ({}, {})  # no names or faces are kept
     again = record_frame_faces(
         store,
         visit_id=visit_id,

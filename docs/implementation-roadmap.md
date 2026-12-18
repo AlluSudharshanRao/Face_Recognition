@@ -74,3 +74,9 @@ Full specification: **[Feedback and retraining (planned)](future/feedback-and-re
 | 4 Clip upload | Done — `POST /ingest/video`; GPU/real push still open |
 
 Full specification: **[Multi-identity video](future/multi-identity-video.md)**.
+
+## Liveness detection (planned)
+
+A photo of a registered person is recognised as that person, so a match must not unlock anything. Detecting this needs an extra model, which has not been downloaded.
+
+Full specification: **[Liveness detection](future/liveness-detection.md)**.

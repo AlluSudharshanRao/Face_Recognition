@@ -28,6 +28,7 @@ class InsightFaceEmbedder:
             import cv2  # noqa: F401
             import numpy as np  # noqa: F401
             from insightface.app import FaceAnalysis
+            from insightface.utils import face_align
         except ImportError as exc:
             raise ImportError(
                 'InsightFace backend requires optional deps: pip install -e ".[ml]"'
@@ -35,6 +36,7 @@ class InsightFaceEmbedder:
 
         self._cv2 = cv2
         self._np = np
+        self._align = face_align
         self._model_pack = model_pack
         self._model_name = model_name
         self._dim = INSIGHTFACE_EMBEDDING_DIM
@@ -63,7 +65,10 @@ class InsightFaceEmbedder:
 
     def embed_all(self, image_bytes: bytes, *, max_faces: int = 5) -> list[FaceEmbedding]:
         arr = self._np.frombuffer(image_bytes, dtype=self._np.uint8)
-        img = self._cv2.imdecode(arr, self._cv2.IMREAD_COLOR)
+        try:
+            img = self._cv2.imdecode(arr, self._cv2.IMREAD_COLOR)
+        except self._cv2.error as exc:
+            raise FaceNotFoundError("could not decode image bytes as a color JPEG/PNG") from exc
         if img is None:
             raise FaceNotFoundError("could not decode image bytes as a color JPEG/PNG")
 
@@ -76,7 +81,9 @@ class InsightFaceEmbedder:
             return float((bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
 
         ordered = sorted(detected, key=_area, reverse=True)
-        if max_faces > 0:
+        if 0 < max_faces < len(ordered):
+            if max_faces > 1:
+                logger.warning("%d faces in one image; only the largest %d are used", len(ordered), max_faces)
             ordered = ordered[:max_faces]
 
         results: list[FaceEmbedding] = []
@@ -90,11 +97,31 @@ class InsightFaceEmbedder:
             bbox = [float(x) for x in face.bbox]
             det_score = float(getattr(face, "det_score", 0.0) or 0.0)
             quality = det_score if det_score > 0 else min(1.0, _area(face) / 100_000.0)
+            pose = getattr(face, "pose", None)  # (pitch, yaw, roll); not in every model pack
             results.append(
                 FaceEmbedding(
                     bbox=bbox,
                     embedding=_l2_normalize(vec),
                     quality=quality,
+                    sharpness=self._sharpness(img, face.kps),
+                    pitch=float(pose[0]) if pose is not None else None,
+                    yaw=float(pose[1]) if pose is not None else None,
                 )
             )
         return results
+
+    def _sharpness(self, img: Any, landmarks: Any) -> float:
+        """Fine detail in the face, in the direction that has least of it.
+
+        Motion blur keeps edges along the movement sharp, so an average would miss it.
+        Contrast is normalized, so a dark face is not mistaken for a blurry one.
+        """
+        cv2, np = self._cv2, self._np
+        crop = self._align.norm_crop(img, landmarks, 112)
+        gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.float32)[20:100, 16:96]
+        gray = cv2.GaussianBlur((gray - gray.mean()) / (gray.std() + 4), (0, 0), 1)
+        detail = []
+        for dy, dx in ((1, 0), (0, 1), (1, 1), (1, -1)):
+            curve = np.roll(gray, (dy, dx), (0, 1)) + np.roll(gray, (-dy, -dx), (0, 1)) - 2 * gray
+            detail.append(float(curve[2:-2, 2:-2].var()) / (dy * dy + dx * dx) ** 2)
+        return min(detail) * 10_000

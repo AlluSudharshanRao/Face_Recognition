@@ -27,7 +27,7 @@ def test_stage3_ingest_uploads_to_minio_and_publishes_kafka() -> None:
     group_id = f"pytest-ingest-{int(time.time() * 1000)}"
     c = Consumer(
         {
-            "bootstrap.servers": "localhost:19092",
+            "bootstrap.servers": "127.0.0.1:19092",
             "group.id": group_id,
             "auto.offset.reset": "earliest",
         }

@@ -12,22 +12,28 @@ from starlette.requests import Request
 from starlette.responses import Response
 
 from fr_core.observability.metrics import observe_http_request
-from fr_core.settings import AppSettings, get_settings
-from fr_ingest.deps import get_app_settings
+from fr_ingest.deps import settings_for_request
 
 logger = logging.getLogger("fr_ingest.http")
 
 
-def _settings_for_request(request: Request) -> AppSettings | None:
-    """Prefer FastAPI dependency overrides (unit tests); otherwise load env settings."""
-    override = request.app.dependency_overrides.get(get_app_settings)
-    if override is not None:
-        return override()
-    try:
-        return get_settings()
-    except Exception:
-        logger.debug("settings unavailable for metrics; skipping", exc_info=True)
-        return None
+# Any other method would add a label value of the caller's choosing.
+_KNOWN_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
+
+
+def _observe(request: Request, *, status_code: int, duration_s: float) -> None:
+    settings = settings_for_request(request)
+    if settings is None:
+        return
+    # The route's pattern, not the path: ids in paths would each add their own metrics.
+    route = request.scope.get("route")
+    observe_http_request(
+        method=request.method if request.method in _KNOWN_METHODS else "OTHER",
+        path=getattr(route, "path", None) or "unmatched",
+        status_code=status_code,
+        duration_seconds=duration_s,
+        settings=settings,
+    )
 
 
 class RequestContextMiddleware(BaseHTTPMiddleware):
@@ -42,7 +48,9 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         try:
             response = await call_next(request)
         except Exception:
-            duration_ms = int((time.perf_counter() - start) * 1000)
+            duration_s = time.perf_counter() - start
+            duration_ms = int(duration_s * 1000)
+            _observe(request, status_code=500, duration_s=duration_s)
             logger.exception(
                 "request failed",
                 extra={"request_id": request_id, "path": request.url.path, "duration_ms": duration_ms},
@@ -52,15 +60,7 @@ class RequestContextMiddleware(BaseHTTPMiddleware):
         duration_s = time.perf_counter() - start
         duration_ms = int(duration_s * 1000)
         response.headers["X-Request-ID"] = request_id
-        settings = _settings_for_request(request)
-        if settings is not None:
-            observe_http_request(
-                method=request.method,
-                path=request.url.path,
-                status_code=response.status_code,
-                duration_seconds=duration_s,
-                settings=settings,
-            )
+        _observe(request, status_code=response.status_code, duration_s=duration_s)
         logger.info(
             "request completed",
             extra={

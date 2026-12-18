@@ -8,6 +8,9 @@ import sys
 from datetime import datetime, timezone
 from typing import Any
 
+# Everything else on a record was passed by the caller as ``extra``.
+_RECORD_FIELDS = frozenset(vars(logging.makeLogRecord({}))) | {"message", "asctime", "taskName", "color_message"}
+
 
 class JsonLogFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
@@ -17,9 +20,9 @@ class JsonLogFormatter(logging.Formatter):
             "logger": record.name,
             "message": record.getMessage(),
         }
-        for key in ("request_id", "device_id", "path", "status_code", "duration_ms"):
-            if hasattr(record, key):
-                payload[key] = getattr(record, key)
+        for key, value in vars(record).items():
+            if key not in _RECORD_FIELDS:
+                payload.setdefault(key, value)
         if record.exc_info:
             payload["exc_info"] = self.formatException(record.exc_info)
         return json.dumps(payload, default=str)

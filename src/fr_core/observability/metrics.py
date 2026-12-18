@@ -10,6 +10,18 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("fr_core.metrics")
 
+# Device ids come from the outside; each one adds a metric that is kept until the worker stops.
+MAX_DEVICE_LABELS = 100
+_device_labels: set[str] = set()
+
+
+def _device_label(device_id: str) -> str:
+    if device_id not in _device_labels:
+        if len(_device_labels) >= MAX_DEVICE_LABELS:
+            return "other"
+        _device_labels.add(device_id)
+    return device_id
+
 # Lazy singletons so imports work without prometheus-client installed.
 _COUNTERS: dict | None = None
 _HISTOGRAM: object | None = None
@@ -91,7 +103,7 @@ def record_worker_processed(device_id: str, settings: AppSettings) -> None:
     if not metrics_enabled(settings):
         return
     try:
-        _worker_metrics()["processed"].labels(device_id=device_id).inc()
+        _worker_metrics()["processed"].labels(device_id=_device_label(device_id)).inc()
     except Exception:
         logger.debug("failed to record worker processed metric", exc_info=True)
 
