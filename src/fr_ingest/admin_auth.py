@@ -11,6 +11,11 @@ from fr_ingest.deps import get_app_settings
 from fastapi import Depends
 
 
+def _header_bytes(value: str) -> bytes:
+    """The bytes the client sent: headers are decoded as Latin-1, whatever they contain."""
+    return value.encode("latin-1", errors="replace").strip()
+
+
 def require_admin(
     settings: AppSettings = Depends(get_app_settings),
     authorization: str | None = Header(default=None),
@@ -29,11 +34,12 @@ def require_admin(
             detail="ADMIN_API_TOKEN is not configured",
         )
 
-    provided: str | None = None
+    provided = b""
     if x_admin_token and x_admin_token.strip():
-        provided = x_admin_token.strip()
+        provided = _header_bytes(x_admin_token)
     elif authorization and authorization.lower().startswith("bearer "):
-        provided = authorization[7:].strip()
+        provided = _header_bytes(authorization[7:])
 
-    if not provided or not hmac.compare_digest(provided, expected):
+    # As bytes, because compare_digest raises on text that is not plain ASCII.
+    if not provided or not hmac.compare_digest(provided, expected.encode("utf-8")):
         raise HTTPException(status_code=401, detail="invalid or missing admin token")

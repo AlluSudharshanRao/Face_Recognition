@@ -189,6 +189,22 @@ class RedisVisitStore:
                 idle.append(aggregate)
         return idle
 
+    def find_person(self, identity_id: str) -> list[VisitAggregate]:
+        """Visits in Redis, open or just closed, in which this person was recognised."""
+        return [
+            VisitAggregate.from_dict(json.loads(raw))
+            for key in self._client.scan_iter("fr:visit:*", count=500)
+            if identity_id in (raw := self._client.get(key) or "")
+        ]
+
+    def forget_person(self, identity_id: str) -> None:
+        """Remove somebody from these visits. The caller keeps workers from saving meanwhile."""
+        for visit in self.find_person(identity_id):
+            _remove_person(visit, identity_id)
+            key = _visit_key(visit.device_id, visit.visit_id)
+            # Not save(): that would restart the time after which the visit counts as over.
+            self._client.set(key, json.dumps(visit.to_dict()), keepttl=True, xx=True)
+
 
 class InMemoryVisitStore:
     """Test double without Redis."""
@@ -399,9 +415,8 @@ def record_frame_faces(
 
 def mark_finalized(store: VisitStore, aggregate: VisitAggregate, *, ttl_seconds: int) -> VisitAggregate:
     aggregate.finalized = True
-    # Drop embeddings from Redis once the visit is closed (event metadata never stores them).
-    for track in aggregate.tracks.values():
-        track.pop("embeddings", None)
+    # Only needed until the event is saved, and no names or faces should be kept without need.
+    aggregate.tracks, aggregate.identities = {}, {}
     store.save(aggregate, ttl_seconds=ttl_seconds)
     return aggregate
 
@@ -413,6 +428,18 @@ def _named_by(track: dict[str, Any]) -> tuple[str | None, int]:
     if identity_id and (2 * hits > looks or (hits >= 2 and hits >= MIN_NAMED_SHARE * looks)):
         return identity_id, hits
     return None, 0
+
+
+def _remove_person(visit: VisitAggregate, identity_id: str) -> None:
+    visit.identities.pop(identity_id, None)
+    for track_id, track in list(visit.tracks.items()):
+        if _named_by(track)[0] == identity_id:
+            del visit.tracks[track_id]
+            continue
+        # Somebody else, who was mistaken for this person in a few frames.
+        track["matches"].pop(identity_id, None)
+        if track.get("identity_id") == identity_id:
+            track.update(identity_id=None, display_name=None, max_similarity=0.0)
 
 
 def confirmed_identities(aggregate: VisitAggregate) -> list[dict[str, Any]]:
@@ -465,18 +492,31 @@ def unknown_track_count(aggregate: VisitAggregate) -> int:
 
 
 def visit_summary(aggregate: VisitAggregate) -> str:
-    def name(entry: dict[str, Any]) -> str:
-        return str(entry["display_name"] or entry["identity_id"])
+    return summary_text(
+        aggregate.camera_name,
+        {
+            "identities": confirmed_identities(aggregate),
+            "possible_identities": possible_identities(aggregate),
+            "unknown_track_count": unknown_track_count(aggregate),
+            "unclear_face_sightings": aggregate.unclear_face_sightings,
+        },
+    )
 
-    names = [name(e) for e in confirmed_identities(aggregate)]
-    unknown = unknown_track_count(aggregate)
+
+def summary_text(camera_name: str | None, visit: dict[str, Any]) -> str:
+    """One line about a visit, from the fields that its event stores."""
+    def name(entry: dict[str, Any]) -> str:
+        return str(entry.get("display_name") or entry["identity_id"])
+
+    names = [name(e) for e in visit.get("identities") or []]
+    unknown = visit.get("unknown_track_count") or 0
     parts: list[str] = []
     if names:
         parts.append(" and ".join(names) if len(names) <= 3 else f"{', '.join(names[:3])} +{len(names) - 3} more")
     if unknown:
-        possible = ", ".join(name(e) for e in possible_identities(aggregate))
+        possible = ", ".join(name(e) for e in visit.get("possible_identities") or [])
         parts.append(f"{unknown} unknown{'' if unknown == 1 else 's'}" + (f" (possibly {possible})" if possible else ""))
     if not parts:
-        what = "somebody, face not clear enough" if aggregate.unclear_face_sightings else "no faces"
-        return f"Visit at {aggregate.camera_name} ({what})"
-    return f"{' and '.join(parts)} at {aggregate.camera_name}"
+        what = "somebody, face not clear enough" if visit.get("unclear_face_sightings") else "no faces"
+        return f"Visit at {camera_name} ({what})"
+    return f"{' and '.join(parts)} at {camera_name}"

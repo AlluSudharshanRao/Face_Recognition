@@ -19,10 +19,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Video:** the whole clip is sampled instead of the first 15 seconds, with correct frame times; damaged files give a `warning`
 - **Infra:** Redpanda advertises `127.0.0.1` instead of `localhost`, which can mean IPv6 and delayed first messages by up to 20 seconds. Set `KAFKA_BROKERS=127.0.0.1:19092` in `.env` and recreate the container
 - **Registration:** registering an existing name with another face is refused (`409`) instead of replacing that person's face
+- **Security:** requests sent by other websites are refused, and pages without sign-in only work under local names, IP addresses and `TRUSTED_HOSTS`
+- **Security:** a JWT with a `device_id` claim only sees results of that device
+- **Ingest:** a slow upload, object store or queue no longer holds up other requests; oversized bodies are refused while they arrive (`413`); a frame reported as failed is not delivered later
+- **Health:** `/healthz` checks database, Redis, queue and storage, and returns `503` when one is down
+- **Logs:** all structured fields are written, so notification logs say who and where
+- **Metrics:** paths are recorded as routes instead of once per id; at most 100 device labels; crashes are counted
+- **Auth:** a non-English character in the admin token no longer causes a 500
+- **Config:** settings that can never work are refused at startup
+- **Tests:** failure drills check that the worker recovers; a test without a `unit` or `integration` marker is an error
 
 ### Changed
 
-- **Database:** migration `20261218_0004` allows several reference photos per person. Run `alembic upgrade head` before starting the new version
+- **Privacy:** camera photos are deleted after `FRAME_RETENTION_DAYS` (default **30**; `0` keeps them). `DELETE /identities/{id}` now deletes the person's face data, and `?erase=true` also their photos and their name in the history
+- **MLflow:** enrollment runs no longer contain the person's name and photo
+- **Database:** migration `20261218_0004` allows several reference photos per person. Run `alembic upgrade head` before starting the new version. Migration `20261218_0005` **permanently deletes** the face data of people who were deactivated earlier
 - **API:** `/identities/register` and `/identities/{id}/enroll` add photos, and return `409` with a `code` on conflicts; new form fields `separate_person`, `replace`, `allow_mismatch`; unsuitable reference photos get `422`
 - **API:** top-level `matched` / `identity_id` of a frame result describe the largest *recognised* face
 - **Events:** one frame can lead to several events; `request_id` of an event from a frame with several faces ends in `:{identity_id}` or `:unknown`

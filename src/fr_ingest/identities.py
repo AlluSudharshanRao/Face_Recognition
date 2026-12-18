@@ -1,4 +1,4 @@
-"""HTTP identity registration (create / enroll / list / deactivate)."""
+"""HTTP identity registration (create / enroll / list / delete)."""
 
 from __future__ import annotations
 
@@ -8,10 +8,15 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+import redis
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 
+from fr_core.db.locks import lock_history_for_erasing
 from fr_core.embeddings import FaceNotFoundError, get_embedder
+from fr_core.embeddings.erasure import anonymise, delete_photos, photos_of
 from fr_core.embeddings.quality import PhotoNotUsableError, embed_reference_photo
 from fr_core.embeddings.registration import RegistrationConflict, add_photo, register_face
 from fr_core.embeddings.store import (
@@ -22,8 +27,10 @@ from fr_core.embeddings.store import (
 )
 from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings
+from fr_core.visit.aggregate import RedisVisitStore
+from fr_core.voting.store import RedisVotingStore
 from fr_ingest.admin_auth import require_admin
-from fr_ingest.deps import get_app_settings
+from fr_ingest.deps import get_app_settings, get_s3_client
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
 from fr_worker.db import session_scope
 
@@ -98,7 +105,6 @@ def register_person(
         extra={
             "request_id": "-",
             "identity_id": result["identity_id"],
-            "display_name": name,
             "identity_created": result["created"],
         },
     )
@@ -115,12 +121,47 @@ def get_person(identity_id: uuid.UUID) -> IdentityOut:
 
 
 @router.delete("/{identity_id}", response_model=IdentityOut)
-def deactivate_person(identity_id: uuid.UUID) -> IdentityOut:
+def delete_person(
+    identity_id: uuid.UUID,
+    erase: bool = Query(
+        default=False, description="Also delete their photos and remove their name from the history.",
+    ),
+    settings: AppSettings = Depends(get_app_settings),
+    s3: Any = Depends(get_s3_client),
+) -> IdentityOut:
+    """Stop recognising a person and delete their face data. This cannot be undone."""
+    # Committed first, so that no new photos of them are recognised while the old ones go.
     with session_scope() as session:
         identity = deactivate_identity(session, identity_id)
         if identity is None:
             raise HTTPException(status_code=404, detail="identity not found")
-        return _to_out(identity)
+        removed = _to_out(identity)
+    if not erase:
+        return removed
+
+    try:
+        with session_scope() as session, _redis(settings) as client:
+            lock_history_for_erasing(session)
+            open_visits = RedisVisitStore(client)
+            photos = photos_of(session, identity_id, visits=open_visits.find_person(str(identity_id)))
+            delete_photos(s3, settings.s3_bucket_raw, photos)
+            # After the photos: if deleting them fails, the next try still has to find them.
+            open_visits.forget_person(str(identity_id))
+            RedisVotingStore(client).forget_person(str(identity_id))
+            identity = get_identity(session, identity_id)
+            anonymise(session, identity)
+            return _to_out(identity)
+    except (BotoCoreError, ClientError, RedisError, RuntimeError) as exc:
+        logger.exception("erasing a person failed", extra={"identity_id": str(identity_id)})
+        raise HTTPException(
+            status_code=502, detail="the person is no longer recognised, but not everything was erased; try again",
+        ) from exc
+
+
+def _redis(settings: AppSettings) -> redis.Redis:
+    return redis.Redis.from_url(
+        settings.redis_url, decode_responses=True, socket_connect_timeout=3, socket_timeout=10,
+    )
 
 
 @router.post("/{identity_id}/enroll")

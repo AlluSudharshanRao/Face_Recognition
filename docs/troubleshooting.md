@@ -18,6 +18,8 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | ------- | ----- | --- |
 | `415` on upload | JPEG has `FF D8` … `FF D9` | Use valid JPEG; see [HTTP API](reference/http-ingestion-api.md) |
 | `502` s3/kafka | Stack up? | Verify Stage 1; check `S3_ENDPOINT`, `KAFKA_BROKERS` |
+| `403` "host name is not trusted" or "other websites" on our own page | Opened through a tunnel, domain or proxy | Add the host name to `TRUSTED_HOSTS` and restart |
+| `503` on `/healthz` | `checks` names what is down | Start it; the reason is in the `fr_ingest` log |
 | `401` on `/ingest/frame` | `AUTH_MODE=required` | Set `AUTH_MODE=disabled` locally or provide JWT |
 | `401` on `/identities*` | Wrong/missing token | Send `X-Admin-Token` matching `ADMIN_API_TOKEN` in `.env` |
 | `422` register / no face | InsightFace backend | Use a clear face photo, or stub backend for byte-identical tests |

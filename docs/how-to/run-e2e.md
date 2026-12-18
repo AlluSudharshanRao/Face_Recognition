@@ -45,10 +45,10 @@ copy .env.example .env
 | ----- | --------- | -------- |
 | `ingest_s3_unreachable` | Bad `S3_ENDPOINT` | HTTP **502**, s3 in detail |
 | `ingest_kafka_unreachable` | Bad `KAFKA_BROKERS` | HTTP **502**, kafka in detail |
-| `worker_postgres_unreachable` | Bad `DATABASE_URL` | Worker **raises** |
-| `worker_redis_unreachable` | Bad `REDIS_URL` | Worker **raises** (voting) |
+| `worker_postgres_unreachable` | Bad `DATABASE_URL` | An error the worker **retries**; afterwards the same frame succeeds |
+| `worker_redis_unreachable` | Bad `REDIS_URL` | An error the worker **retries**; afterwards the same frame succeeds |
 
-Drills use invalid `127.0.0.1:1` ports — your running Compose stack is not stopped.
+Drills use the closed port `127.0.0.1:59999` — your running Compose stack is not stopped.
 
 ## Pytest
 

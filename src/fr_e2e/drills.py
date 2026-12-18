@@ -22,7 +22,8 @@ from fr_ingest.deps import (
 )
 from fr_worker import db as worker_db
 from fr_worker.deps import get_s3_client as worker_get_s3_client
-from fr_worker.worker import process_incoming
+from fr_worker.errors import describe_error, is_retryable
+from fr_worker.worker import STAGE_VOTING, process_incoming
 
 # Ports that should refuse connections quickly on localhost.
 _BAD_HOST = "127.0.0.1"
@@ -134,6 +135,28 @@ def drill_ingest_kafka_unreachable(settings: AppSettings) -> DrillResult:
     )
 
 
+def _recovery_drill(
+    settings: AppSettings, incoming: FrameIncomingMessage, *, name: str, outage: Exception | None,
+) -> DrillResult:
+    """After the outage: was it one the worker waits out, and does the same frame then go through?"""
+    try:
+        process_incoming(incoming, settings=settings, s3=worker_get_s3_client(settings))
+        with worker_db.session_scope() as session:
+            recovered = worker_db.already_succeeded(
+                session, request_id=incoming.request_id, stage=STAGE_VOTING,
+            )
+        after = "frame processed" if recovered else "frame not recorded"
+    except Exception as exc:
+        recovered, after = False, f"failed again: {describe_error(exc)}"
+    during = describe_error(outage) if outage else "no error"
+    return DrillResult(
+        name=name,
+        passed=outage is not None and is_retryable(outage) and recovered,
+        expected="an error the worker retries, then the same frame succeeds",
+        observed=f"during: {during:.120} | after: {after:.120}",
+    )
+
+
 def drill_worker_postgres_unreachable(settings: AppSettings) -> DrillResult:
     import os
 
@@ -145,11 +168,11 @@ def drill_worker_postgres_unreachable(settings: AppSettings) -> DrillResult:
     get_settings.cache_clear()
 
     s3 = worker_get_s3_client(settings)
-    failed = False
+    outage: Exception | None = None
     try:
         process_incoming(incoming, settings=settings, s3=s3)
-    except Exception:
-        failed = True
+    except Exception as exc:
+        outage = exc
     finally:
         if prev is None:
             os.environ.pop("DATABASE_URL", None)
@@ -158,12 +181,7 @@ def drill_worker_postgres_unreachable(settings: AppSettings) -> DrillResult:
         worker_db.reset_engine_for_tests()
         get_settings.cache_clear()
 
-    return DrillResult(
-        name="worker_postgres_unreachable",
-        passed=failed,
-        expected="worker raises when Postgres is unreachable",
-        observed="exception raised" if failed else "no exception",
-    )
+    return _recovery_drill(settings, incoming, name="worker_postgres_unreachable", outage=outage)
 
 
 def drill_worker_redis_unreachable(settings: AppSettings) -> DrillResult:
@@ -175,20 +193,15 @@ def drill_worker_redis_unreachable(settings: AppSettings) -> DrillResult:
 
     incoming = _upload_frame(settings, device_id="e2e-drill-redis", seed=3)
     s3 = worker_get_s3_client(settings)
-    failed = False
+    outage: Exception | None = None
     try:
         process_incoming(incoming, settings=bad, s3=s3)
-    except Exception:
-        failed = True
+    except Exception as exc:
+        outage = exc
     finally:
         get_settings.cache_clear()
 
-    return DrillResult(
-        name="worker_redis_unreachable",
-        passed=failed,
-        expected="worker raises when Redis is unreachable (voting)",
-        observed="exception raised" if failed else "no exception",
-    )
+    return _recovery_drill(settings, incoming, name="worker_redis_unreachable", outage=outage)
 
 
 def run_all_drills(*, settings: AppSettings | None = None) -> list[DrillResult]:

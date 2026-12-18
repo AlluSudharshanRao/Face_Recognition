@@ -11,6 +11,12 @@ from fr_core.settings import get_settings
 from fr_ingest.deps import reset_cached_clients_for_tests
 
 
+@pytest.fixture(autouse=True)
+def leave_photo_expiry_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Workers started by tests must not change how long the developer's own photos are kept."""
+    monkeypatch.setattr("fr_worker.worker.apply_frame_retention", lambda *_args: None)
+
+
 @pytest.fixture
 def stack(monkeypatch: pytest.MonkeyPatch):
     """Private topics and Redis database, so a worker running on this machine is not involved."""

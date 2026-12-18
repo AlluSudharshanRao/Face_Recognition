@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 import pytest
 import redis.exceptions as redis_exc
 import sqlalchemy.exc as sa_exc
-from botocore.exceptions import ClientError, EndpointConnectionError
+from botocore.exceptions import NoCredentialsError, ClientError, EndpointConnectionError
 
 from fr_core.schemas import FrameIncomingMessage
 from fr_worker import worker
@@ -104,6 +104,9 @@ def _run(
 
     monkeypatch.setattr(worker, "get_app_settings", lambda: settings)
     monkeypatch.setattr(worker, "configure_logging", lambda _level: None)
+    # The worker starts even if the photo expiry rule cannot be set right now.
+    retention = MagicMock(side_effect=NoCredentialsError())
+    monkeypatch.setattr(worker, "apply_frame_retention", retention)
     monkeypatch.setattr(worker, "build_consumer", lambda *_a, **_k: consumer)
     monkeypatch.setattr(worker, "build_producer", lambda _s: producer)
     for name in ("get_s3_client", "get_embedder", "build_voter", "build_visit_store", "build_dispatcher"):
@@ -115,6 +118,8 @@ def _run(
         worker.run(max_messages=1, idle_timeout_s=5)
     except Exception as exc:
         return committed, exc
+    finally:
+        retention.assert_called_once()
     return committed, None
 
 

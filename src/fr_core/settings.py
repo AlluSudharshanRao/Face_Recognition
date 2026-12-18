@@ -5,10 +5,12 @@ from __future__ import annotations
 from functools import lru_cache
 from typing import Literal
 
+from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
+from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from fr_core.db.models import NotificationChannel
+from fr_core.db.models import DEFAULT_EMBEDDING_DIM, NotificationChannel
 
 
 COMMON_SETTINGS_CONFIG = SettingsConfigDict(
@@ -84,10 +86,27 @@ class AppSettings(DatabaseSettings):
         "None = auto (on when AUTH_MODE=disabled, off when required).",
     )
 
-    log_level: str = Field(default="INFO", validation_alias="LOG_LEVEL")
+    trusted_hosts: str = Field(
+        default="",
+        validation_alias="TRUSTED_HOSTS",
+        description="Comma-separated host names (a tunnel, for example) under which browsers may use pages "
+        "and APIs that need no sign-in. Local names and IP addresses always may.",
+    )
+
+    log_level: Literal["NOTSET", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL"] = Field(
+        default="INFO", validation_alias="LOG_LEVEL",
+    )
+
+    frame_retention_days: int = Field(
+        default=30,
+        ge=0,
+        validation_alias="FRAME_RETENTION_DAYS",
+        description="Camera photos are deleted after this many days (0 = never).",
+    )
 
     ingest_max_upload_bytes: int = Field(
         default=5_242_880,
+        gt=0,
         validation_alias="INGEST_MAX_UPLOAD_BYTES",
         description="Maximum JPEG upload size in bytes (default 5 MiB).",
     )
@@ -100,12 +119,12 @@ class AppSettings(DatabaseSettings):
     jwt_audience: str | None = Field(default=None, validation_alias="JWT_AUDIENCE")
     jwt_issuer: str | None = Field(default=None, validation_alias="JWT_ISSUER")
 
-    embedding_backend: str = Field(
+    embedding_backend: Literal["deterministic", "insightface"] = Field(
         default="deterministic",
         validation_alias="EMBEDDING_BACKEND",
         description="Embedding provider: deterministic (CI/stub) or insightface (real faces).",
     )
-    embedding_dim: int = Field(default=512, validation_alias="EMBEDDING_DIM")
+    embedding_dim: int = Field(default=DEFAULT_EMBEDDING_DIM, validation_alias="EMBEDDING_DIM")
     embedding_model_name: str = Field(
         default="deterministic-v1",
         validation_alias="EMBEDDING_MODEL_NAME",
@@ -117,11 +136,15 @@ class AppSettings(DatabaseSettings):
     )
     embedding_det_size: int = Field(
         default=640,
+        ge=32,
+        multiple_of=32,  # the detector works on a grid of 32 pixels
         validation_alias="EMBEDDING_DET_SIZE",
         description="InsightFace detector input size (square).",
     )
     match_min_similarity: float = Field(
         default=0.92,
+        gt=0,
+        le=1,
         validation_alias="MATCH_MIN_SIMILARITY",
         description="Minimum cosine similarity (0–1) to accept a known identity match. "
         "Use ~0.40 for InsightFace; ~0.92 for the deterministic stub.",
@@ -210,7 +233,7 @@ class AppSettings(DatabaseSettings):
     )
 
     metrics_enabled: bool = Field(default=True, validation_alias="METRICS_ENABLED")
-    worker_metrics_port: int = Field(default=9101, validation_alias="WORKER_METRICS_PORT")
+    worker_metrics_port: int = Field(default=9101, ge=1, le=65535, validation_alias="WORKER_METRICS_PORT")
 
     mlflow_enabled: bool = Field(default=False, validation_alias="MLFLOW_ENABLED")
     mlflow_tracking_uri: str = Field(
@@ -232,6 +255,35 @@ class AppSettings(DatabaseSettings):
         description="Log each match as an MLflow run (verbose; off by default).",
     )
 
+    @field_validator(
+        "database_url", "redis_url", "kafka_brokers", "s3_endpoint", "s3_access_key", "s3_secret_key",
+        "s3_bucket_raw", "s3_bucket_crops", "s3_bucket_events", "s3_bucket_models",
+        "kafka_topic_frames_incoming", "kafka_topic_frames_failed",
+    )
+    @classmethod
+    def _not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("must not be empty")
+        return value
+
+    @field_validator("trusted_hosts")
+    @classmethod
+    def _host_names_only(cls, value: str) -> str:
+        for name in value.split(","):
+            if set(name) & set("/:*"):
+                raise ValueError(f"{name.strip()!r} must be a plain host name, without scheme, port or wildcard")
+        return value
+
+    @field_validator("embedding_backend", mode="before")
+    @classmethod
+    def _lower_case(cls, value: object) -> object:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("log_level", mode="before")
+    @classmethod
+    def _upper_case(cls, value: object) -> object:
+        return value.strip().upper() if isinstance(value, str) else value
+
     @field_validator("notification_channel", mode="before")
     @classmethod
     def _coerce_notification_channel(cls, value: object) -> object:
@@ -243,7 +295,35 @@ class AppSettings(DatabaseSettings):
     def _jwt_when_required(self) -> AppSettings:
         if self.auth_mode == "required" and not (self.jwt_public_key_pem and self.jwt_public_key_pem.strip()):
             raise ValueError("JWT_PUBLIC_KEY_PEM is required when AUTH_MODE=required")
+        if self.auth_mode == "required":
+            # Environment variables often carry line breaks as a backslash and an n.
+            self.jwt_public_key_pem = self.jwt_public_key_pem.replace("\\n", "\n")
+            try:
+                key = load_pem_public_key(self.jwt_public_key_pem.strip().encode())
+            except ValueError as exc:
+                raise ValueError("JWT_PUBLIC_KEY_PEM is not a valid PEM public key") from exc
+            if not isinstance(key, RSAPublicKey):
+                raise ValueError("JWT_PUBLIC_KEY_PEM must be an RSA key (tokens are RS256)")
         return self
+
+    @model_validator(mode="after")
+    def _settings_fit_together(self) -> AppSettings:
+        """Refuse combinations that start without an error but can never work."""
+        if self.vote_min_matches > self.vote_window_size:
+            raise ValueError(
+                f"VOTE_MIN_MATCHES ({self.vote_min_matches}) is more than VOTE_WINDOW_SIZE "
+                f"({self.vote_window_size}) can hold, so nobody would ever be reported"
+            )
+        if self.embedding_dim != DEFAULT_EMBEDDING_DIM:
+            raise ValueError(f"EMBEDDING_DIM={DEFAULT_EMBEDDING_DIM} is the only size the database can store")
+        if self.kafka_topic_frames_failed == self.kafka_topic_frames_incoming:
+            raise ValueError("KAFKA_TOPIC_FRAMES_FAILED must differ from KAFKA_TOPIC_FRAMES_INCOMING")
+        if self.notification_channel != NotificationChannel.LOG:
+            raise ValueError(f"NOTIFICATION_CHANNEL={self.notification_channel.value} is not available yet; use log")
+        return self
+
+    def trusted_host_names(self) -> set[str]:
+        return {name.strip().lower() for name in self.trusted_hosts.split(",") if name.strip()}
 
     def is_tools_register_enabled(self) -> bool:
         """Webcam register UI: explicit flag, else only when AUTH_MODE=disabled."""
@@ -263,7 +343,9 @@ class AppSettings(DatabaseSettings):
             "s3_bucket_raw": self.s3_bucket_raw,
             "auth_mode": self.auth_mode,
             "tools_register_enabled": str(self.is_tools_register_enabled()),
+            "trusted_hosts": self.trusted_hosts,
             "log_level": self.log_level,
+            "frame_retention_days": str(self.frame_retention_days),
             "ingest_max_upload_bytes": str(self.ingest_max_upload_bytes),
             "ingest_idempotency_ttl_seconds": str(self.ingest_idempotency_ttl_seconds),
             "embedding_backend": self.embedding_backend,

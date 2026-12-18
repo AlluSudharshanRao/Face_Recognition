@@ -67,6 +67,16 @@ def test_photos_survive_downgrade_and_upgrade(repo_root: str) -> None:
         assert max(r.created_at for r in everything) in {r.created_at for r in kept}
         alembic("upgrade", "head")
         assert photos() == everything
+
+        # People removed by an older version lose their face data, nobody else does.
+        with engine.begin() as conn:
+            removed = str(uuid.uuid4())
+            conn.execute(text("INSERT INTO identities (id, display_name, status) VALUES (:id, 'y', 'inactive')"), {"id": removed})
+            photo(conn, removed, 3, 1)
+        alembic("downgrade", "20261218_0004")
+        assert len(photos()) == len(everything) + 1
+        alembic("upgrade", "head")
+        assert photos() == everything
         # The models describe the same table as the migrations (audit_log.id differs, harmlessly).
         check = run_cmd([sys.executable, "-m", "alembic", "check"], cwd=repo_root, env=env)
         assert "upgrade operations" in check.stdout and "identity_embeddings" not in check.stdout

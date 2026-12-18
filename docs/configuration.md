@@ -1,6 +1,6 @@
 # Configuration reference
 
-Runtime configuration is loaded from the process environment and optional local files `.env` / `.env.local` (see `AppSettings` in `src/fr_core/settings.py`). Values are validated at startup; missing required fields cause an immediate error.
+Runtime configuration is loaded from the process environment and optional local files `.env` / `.env.local` (see `AppSettings` in `src/fr_core/settings.py`). Values are validated at startup; missing required fields, and combinations that could never work (such as `VOTE_MIN_MATCHES` above `VOTE_WINDOW_SIZE`), cause an immediate error.
 
 Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys) · [Stage reference](stages/README.md)
 
@@ -28,6 +28,8 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `JWT_ISSUER` | No | - | Optional expected JWT `iss` claim for ingestion. |
 | `ADMIN_API_TOKEN` | Recommended when exposing ingest | - | Shared secret for `/identities*` registration APIs (`X-Admin-Token` or Bearer). Set before Cloudflare Tunnel / LAN exposure. |
 | `TOOLS_REGISTER_ENABLED` | No | auto | Webcam UI `/tools/register`. `true`/`false`, or unset = **on** when `AUTH_MODE=disabled`, **off** when `required`. |
+| `TRUSTED_HOSTS` | No | - | Comma-separated host names, such as a tunnel's, under which browsers may use pages and APIs that need no sign-in. `localhost`, local machine names and IP addresses always may. Plain names only: no scheme, port or wildcard. |
+| `FRAME_RETENTION_DAYS` | No | `30` | Camera photos are deleted from object storage after this many days; `0` keeps them forever. Applied when the worker starts. |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity for application code. |
 | `INGEST_MAX_UPLOAD_BYTES` | No | `5242880` | Max allowed JPEG upload size (bytes). |
 | `INGEST_IDEMPOTENCY_TTL_SECONDS` | No | `86400` | Redis cache TTL for `Idempotency-Key` replays. |
@@ -52,7 +54,7 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
 | `VOTE_MIN_MATCHES` | No | `3` | Recent frames a person must appear in before an event is committed. |
 | `EVENT_COOLDOWN_SECONDS` | No | `60` | Cooldown after a committed event, per person and camera. Strangers are told apart by their faces. |
-| `NOTIFICATION_CHANNEL` | No | `log` | Notification channel (`log` stub for local dev). |
+| `NOTIFICATION_CHANNEL` | No | `log` | Notification channel. Only `log` is available so far; others are refused at startup. |
 | `NOTIFICATION_DESTINATION` | No | `local://log` | Destination string stored on `notifications` rows. |
 
 ### Worker-only environment variables
@@ -98,7 +100,9 @@ See [Stage reference](stages/README.md) for behavior and idempotency rules.
 - Never commit `.env` or real credentials. `.env` is gitignored.
 - For production, prefer a secrets manager and inject env vars at deploy time; `.env` files are for local development only.
 - When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN`, set `TOOLS_REGISTER_ENABLED=false` unless you intend open webcam enroll, prefer `AUTH_MODE=required` for device ingest (`/ingest/frame`, `/ingest/video`, `/ingest/result`, `/ingest/visit`), and keep Docker + worker running for the tunnel to work.
-- If JWTs include a `device_id` claim, it must match the multipart `device_id` on ingest.
+- If JWTs include a `device_id` claim, it must match the multipart `device_id` on ingest, and results and visits of other devices look `pending`. A token **without** that claim can read the results of all devices.
+- Requests sent by other websites in somebody's browser are refused (`403`). Cameras and command-line tools are not affected.
+- Personal data: photos expire after `FRAME_RETENTION_DAYS`. Events, notifications and the audit log keep names and times until a person is erased (`DELETE /identities/{id}?erase=true`).
 - Local Compose maps Postgres to host port **5433** by default (see `.env.example`) so it does not collide with a native Windows Postgres on `5432`.
 
 ## Kafka message schema (ingestion -> workers)

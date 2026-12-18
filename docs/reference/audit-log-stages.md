@@ -37,6 +37,7 @@ Table: `audit_log`. Each worker pass on a `request_id` may append multiple rows 
 ```json
 {
   "s3_key": "raw/...",
+  "device_id": "dev1",
   "matched": true,
   "identity_id": "550e8400-e29b-41d4-a716-446655440000",
   "display_name": "Alice",
@@ -112,7 +113,7 @@ A visit closed because its device went quiet has its `visit_finalized` row under
 
 ### `worker.failed` — Frame set aside
 
-Written with status `failed` when a frame can never be processed. The Kafka message is copied to `KAFKA_TOPIC_FRAMES_FAILED` and the worker moves on. `detail_json.error` holds the reason. Outages are retried instead and do not write this row.
+Written with status `failed` when a frame can never be processed. The Kafka message is copied to `KAFKA_TOPIC_FRAMES_FAILED` and the worker moves on. `detail_json.error` holds the reason, `detail_json.device_id` the device. Outages are retried instead and do not write this row.
 
 ## Idempotency rule
 

@@ -8,6 +8,7 @@ from typing import Any
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
+from fr_core.db.locks import lock_history_for_erasing, lock_registration
 from fr_core.db.models import Identity, IdentityEmbedding, IdentityStatus
 from fr_core.embeddings.embedder import Embedder
 from fr_core.embeddings.match import MatchResult
@@ -53,10 +54,15 @@ def list_identities(session: Session, *, include_inactive: bool = False) -> list
 
 
 def deactivate_identity(session: Session, identity_id: uuid.UUID) -> Identity | None:
+    """Stop recognising somebody and delete their face data; nothing uses it any more."""
+    # Wait for photos being added to them, and for frames they were just recognised in.
+    lock_registration(session)
+    lock_history_for_erasing(session)
     identity = session.get(Identity, identity_id)
     if identity is None:
         return None
     identity.status = IdentityStatus.INACTIVE
+    session.execute(delete(IdentityEmbedding).where(IdentityEmbedding.identity_id == identity_id))
     session.flush()
     return identity
 

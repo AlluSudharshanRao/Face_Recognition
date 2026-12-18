@@ -85,6 +85,7 @@ class Pipeline:
             return uuid.uuid4()
 
         monkeypatch.setattr(db, "session_scope", scope)
+        monkeypatch.setattr(worker, "lock_history_for_saving", lambda s: s.audit)  # must have a session
         monkeypatch.setattr(db, "already_succeeded", lambda s, *, request_id, stage: bool(rows(s, request_id, stage)))
         monkeypatch.setattr(
             db, "successful_audit_detail", lambda s, *, request_id, stage: rows(s, request_id, stage)[-1]["detail_json"],

@@ -33,6 +33,13 @@ def run_cmd(
     return CmdResult(stdout=p.stdout, stderr=p.stderr, returncode=p.returncode)
 
 
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """CI selects tests by marker, so a test without one would silently never run there."""
+    unmarked = [i.nodeid for i in items if not (i.get_closest_marker("unit") or i.get_closest_marker("integration"))]
+    if unmarked:
+        raise pytest.UsageError("mark these tests as unit or integration: " + ", ".join(unmarked))
+
+
 @pytest.fixture(scope="session")
 def repo_root() -> str:
     # tests/ is at repo_root/tests; walk up one directory

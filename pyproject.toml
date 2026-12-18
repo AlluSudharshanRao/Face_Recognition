@@ -29,7 +29,7 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["ruff>=0.3", "mypy>=1.8"]
-test = ["pytest>=8.2", "pytest-timeout>=2.3", "httpx>=0.27"]
+test = ["pytest>=8.2", "pytest-timeout>=2.3", "httpx>=0.27", "prometheus-client>=0.20"]
 observability = ["mlflow>=2.14", "prometheus-client>=0.20"]
 ml = [
   "insightface>=0.7.3",

@@ -63,7 +63,7 @@ If the file is damaged, the readable part is processed and the response has a `w
 2. `cloudflared tunnel --url http://127.0.0.1:8001`
 3. Use the printed `https://….trycloudflare.com` base URL in the curls above.
 
-Before exposing publicly: set a strong `ADMIN_API_TOKEN`, prefer `AUTH_MODE=required` for device ingest, and set `TOOLS_REGISTER_ENABLED=false` unless you intend open enroll.
+Before exposing publicly: set a strong `ADMIN_API_TOKEN`, prefer `AUTH_MODE=required` for device ingest, and set `TOOLS_REGISTER_ENABLED=false` unless you intend open enroll (which then also needs the tunnel's host name in `TRUSTED_HOSTS`).
 
 ## Config knobs
 

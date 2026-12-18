@@ -4,11 +4,14 @@ import asyncio
 import hashlib
 import io
 import logging
+import threading
 import time
 import uuid
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
@@ -29,12 +32,15 @@ from fr_core.settings import AppSettings
 from fr_core.visit.aggregate import VisitStore
 from fr_ingest.auth import require_auth as _require_auth
 from fr_ingest.deps import (
+    KAFKA_DELIVERY_TIMEOUT_S,
     get_app_settings,
     get_idempotency_store,
     get_kafka_producer,
     get_s3_client,
     get_visit_store,
 )
+from fr_ingest.guard import RequestGuardMiddleware
+from fr_ingest.health import Checks, HealthReporter, get_health_checks
 from fr_ingest.identities import register_person, router as identities_router
 from fr_ingest.idempotency import IdempotencyStore, IdempotentResult
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg, validate_jpeg_bytes
@@ -42,11 +48,21 @@ from fr_ingest.logging_setup import configure_logging
 from fr_ingest.middleware import RequestContextMiddleware
 from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.s3_keys import raw_frame_key
-from fr_ingest.video import VideoSampleError, sample_video
+from fr_ingest.video import VideoSample, VideoSampleError, sample_video
 from fr_ingest.visits import AmbiguousVisitError, fetch_visit_outcome
 
 logger = logging.getLogger("fr_ingest.ingest")
 _bearer = HTTPBearer(auto_error=False)
+
+T = TypeVar("T")
+
+# Uploads get threads of their own. In an outage they wait for seconds, and must not use up the
+# threads that answer everything else.
+_upload_threads = ThreadPoolExecutor(max_workers=32, thread_name_prefix="upload")
+
+
+async def _in_upload_thread(work: Callable[[], T]) -> T:
+    return await asyncio.get_running_loop().run_in_executor(_upload_threads, work)
 
 
 def get_jwt_claims(
@@ -56,14 +72,16 @@ def get_jwt_claims(
     return _require_auth(settings, credentials)
 
 
+def _claimed_device(claims: dict[str, Any] | None) -> str | None:
+    """The only device this token may act for, or None if it is not limited to one."""
+    claimed = (claims or {}).get("device_id")
+    return None if claimed is None else str(claimed)
+
+
 def _assert_device_claim(claims: dict[str, Any] | None, device_id: str) -> None:
     """If the JWT carries device_id, it must match the form field."""
-    if not claims:
-        return
-    claimed = claims.get("device_id")
-    if claimed is None:
-        return
-    if str(claimed) != device_id:
+    claimed = _claimed_device(claims)
+    if claimed is not None and claimed != device_id:
         raise HTTPException(status_code=403, detail="token device_id does not match form device_id")
 
 
@@ -85,19 +103,32 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(title="fr-ingest", version="0.1.0", lifespan=lifespan)
-    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(RequestGuardMiddleware)
+    app.add_middleware(RequestContextMiddleware)  # added last, so it also logs refused requests
+    health = HealthReporter()
     app.include_router(identities_router)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:
-        return {"status": "ok"}
+    def healthz(checks: Checks = Depends(get_health_checks)) -> JSONResponse:
+        """200 when everything needed to accept frames is reachable, else 503."""
+        results = health.report(checks)
+        healthy = all(result == "ok" for result in results.values())
+        return JSONResponse(
+            {"status": "ok" if healthy else "unavailable", "checks": results},
+            status_code=200 if healthy else 503,
+        )
 
     @app.get("/tools/register")
     def register_webcam_page(settings: AppSettings = Depends(get_app_settings)) -> FileResponse:
         """Laptop webcam capture UI (no admin token in the browser)."""
         _require_tools_register(settings)
         page = Path(__file__).resolve().parent / "static" / "register.html"
-        return FileResponse(page, media_type="text/html; charset=utf-8")
+        return FileResponse(
+            page,
+            media_type="text/html; charset=utf-8",
+            # Another site must not show this page in a frame and trick somebody into clicking.
+            headers={"Content-Security-Policy": "frame-ancestors 'none'", "X-Frame-Options": "DENY"},
+        )
 
     @app.post("/tools/register", status_code=201)
     def register_webcam_submit(
@@ -126,10 +157,13 @@ def create_app() -> FastAPI:
     @app.get("/ingest/result/{request_id}")
     def ingest_result(
         request_id: str,
-        _claims: dict[str, Any] | None = Depends(get_jwt_claims),
+        claims: dict[str, Any] | None = Depends(get_jwt_claims),
     ) -> dict[str, Any]:
-        """Poll match outcome for a previously accepted frame (same JWT gate as ingest)."""
-        outcome = fetch_match_outcome(request_id)
+        """Poll match outcome for a previously accepted frame (same JWT gate as ingest).
+
+        A token for one device only sees that device's frames; others look pending.
+        """
+        outcome = fetch_match_outcome(request_id, device_id=_claimed_device(claims))
         if outcome is None:
             return {"request_id": request_id, "match_status": "pending", "matched": False}
         return {"request_id": request_id, **outcome}
@@ -150,8 +184,8 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail="visit_id is required")
         if device_id is not None:
             _assert_device_claim(claims, device_id)
-        elif claims and claims.get("device_id") is not None:
-            device_id = str(claims["device_id"])
+        else:
+            device_id = _claimed_device(claims)
         try:
             return fetch_visit_outcome(
                 vid, visit_store=visit_store, device_id=device_id, request_id=request_id,
@@ -186,8 +220,8 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=422, detail="device_id and camera_name are required")
         _assert_device_claim(claims, device_id)
 
-        raw = await video.read()
-        if len(raw) > settings.video_max_upload_bytes:
+        # The size is known before the file is read into memory.
+        if video.size is None or video.size > settings.video_max_upload_bytes:
             raise HTTPException(
                 status_code=413,
                 detail=f"video exceeds VIDEO_MAX_UPLOAD_BYTES ({settings.video_max_upload_bytes})",
@@ -195,23 +229,25 @@ def create_app() -> FastAPI:
 
         filename = (video.filename or "clip.mp4").lower()
         suffix = Path(filename).suffix or ".mp4"
-        try:
-            sample = await asyncio.to_thread(
-                sample_video,
-                raw,
-                target_fps=settings.video_sample_fps,
-                max_frames=min(settings.video_max_frames, settings.visit_max_frames),
-                suffix=suffix,
-            )
-        except VideoSampleError as exc:
-            raise HTTPException(status_code=415, detail=str(exc)) from exc
 
-        vid = (visit_id or "").strip() or uuid.uuid4().hex
-        for _, jpeg in sample.frames:
+        def sample_and_check() -> VideoSample:
             try:
-                validate_jpeg_bytes(jpeg, max_bytes=settings.ingest_max_upload_bytes)
+                sample = sample_video(
+                    video.file.read(),
+                    target_fps=settings.video_sample_fps,
+                    max_frames=min(settings.video_max_frames, settings.visit_max_frames),
+                    suffix=suffix,
+                )
+                for _, jpeg in sample.frames:
+                    validate_jpeg_bytes(jpeg, max_bytes=settings.ingest_max_upload_bytes)
+            except VideoSampleError as exc:
+                raise HTTPException(status_code=415, detail=str(exc)) from exc
             except JpegValidationError as exc:
                 raise HTTPException(status_code=415, detail=f"sampled frame invalid: {exc}") from exc
+            return sample
+
+        sample = await _in_upload_thread(sample_and_check)
+        vid = (visit_id or "").strip() or uuid.uuid4().hex
 
         request_ids = [uuid.uuid4().hex for _ in sample.frames]
 
@@ -233,8 +269,7 @@ def create_app() -> FastAPI:
                 for frame_request_id, (offset_ms, jpeg) in zip(request_ids, sample.frames, strict=True)
             ]
 
-        # In a thread, because a long clip is hundreds of uploads and other requests must go on.
-        s3_keys = await asyncio.to_thread(publish_all)
+        s3_keys = await _in_upload_thread(publish_all)
 
         logger.info(
             "video accepted",
@@ -307,36 +342,41 @@ def create_app() -> FastAPI:
             if not idempotency_key:
                 raise HTTPException(status_code=422, detail="Idempotency-Key must not be blank")
 
-        try:
-            lock = store.lock(device_id, idempotency_key) if idempotency_key else nullcontext()
-            with lock:
-                return await _ingest_frame(
-                    request=request, frame=frame, device_id=device_id, camera_name=camera_name,
-                    timestamp_ms=timestamp_ms, location=location, visit_id=visit_id, visit_end=visit_end,
-                    key=idempotency_key,
-                    wait_seconds=wait_seconds,
-                    settings=settings, store=store, s3=s3, producer=producer,
-                )
-        except LockError as exc:
-            raise HTTPException(status_code=409, detail="Frame upload already in progress") from exc
-        except RedisError as exc:
-            raise HTTPException(status_code=503, detail="Idempotency store unavailable") from exc
+        def accept() -> tuple[str, str]:
+            try:
+                # Taken and released in this one thread, because a Redis lock belongs to its thread.
+                with store.lock(device_id, idempotency_key) if idempotency_key else nullcontext():
+                    return _accept_frame(
+                        new_request_id=request.state.frame_request_id,
+                        frame=frame, device_id=device_id, camera_name=camera_name,
+                        timestamp_ms=timestamp_ms, location=location, visit_id=visit_id, visit_end=visit_end,
+                        key=idempotency_key,
+                        settings=settings, store=store, s3=s3, producer=producer,
+                    )
+            except LockError as exc:
+                raise HTTPException(status_code=409, detail="Frame upload already in progress") from exc
+            except RedisError as exc:
+                raise HTTPException(status_code=503, detail="Idempotency store unavailable") from exc
+
+        request_id, s3_key = await _in_upload_thread(accept)
+        return await _frame_response(request_id, s3_key, wait_seconds=wait_seconds)
 
     return app
 
 
-async def _ingest_frame(
-    *, request: Request, frame: UploadFile, device_id: str, camera_name: str,
+def _accept_frame(
+    *, new_request_id: str, frame: UploadFile, device_id: str, camera_name: str,
     timestamp_ms: int, location: str | None, visit_id: str | None, visit_end: bool,
-    key: str | None, wait_seconds: int,
+    key: str | None,
     settings: AppSettings,
     store: IdempotencyStore, s3: Any, producer: Any,
-) -> JSONResponse:
+) -> tuple[str, str]:
+    """Validate, store and queue one frame; return its request_id and s3_key."""
     cached = store.get(device_id, key) if key else None
     if cached is not None and cached.complete:
-        return await _frame_response(cached.request_id, cached.s3_key, wait_seconds=wait_seconds)
+        return cached.request_id, cached.s3_key
 
-    request_id = cached.request_id if cached else request.state.frame_request_id
+    request_id = cached.request_id if cached else new_request_id
     log_extra = {"request_id": request_id, "device_id": device_id}
     provisional_key = raw_frame_key(
         device_id=device_id,
@@ -416,7 +456,7 @@ async def _ingest_frame(
         "frame accepted",
         extra={**log_extra, "s3_key": s3_key, "bytes": validated.size_bytes},
     )
-    return await _frame_response(request_id, s3_key, wait_seconds=wait_seconds)
+    return request_id, s3_key
 
 
 async def _frame_response(request_id: str, s3_key: str, *, wait_seconds: int) -> JSONResponse:
@@ -474,9 +514,11 @@ def _publish_jpeg_frame(
         raise HTTPException(status_code=502, detail=f"s3 upload failed: {type(e).__name__}") from e
 
     delivery: list[Any] = []
+    delivered = threading.Event()
 
     def on_delivery(error: Any, _message: Any) -> None:
         delivery.append(error)
+        delivered.set()
 
     try:
         producer.produce(
@@ -485,7 +527,9 @@ def _publish_jpeg_frame(
             key=device_id.encode("utf-8"),
             on_delivery=on_delivery,
         )
-        producer.flush(10)
+        # Another upload's flush may be the one that runs our callback, just after ours returns.
+        if producer.flush(KAFKA_DELIVERY_TIMEOUT_S) == 0:
+            delivered.wait(1)
         if not delivery or delivery[0] is not None:
             raise RuntimeError(f"Kafka delivery failed: {delivery[0] if delivery else 'timed out'}")
     except Exception as e:  # pragma: no cover

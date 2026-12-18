@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fr_core.observability.metrics import metrics_enabled, observe_http_request
 from fr_core.observability.mlflow_tracking import mlflow_enabled
 from fr_core.settings import AppSettings
+
+pytestmark = pytest.mark.unit
 
 
 def test_metrics_disabled_is_noop(monkeypatch) -> None:

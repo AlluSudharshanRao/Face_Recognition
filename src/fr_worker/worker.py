@@ -7,13 +7,16 @@ import time
 import uuid
 from typing import Any
 
+from botocore.exceptions import BotoCoreError, ClientError
 from confluent_kafka import Consumer, KafkaException, Message, Producer
 
+from fr_core.db.locks import lock_history_for_saving
 from fr_core.db.models import AuditStatus
 from fr_core.embeddings import get_embedder, search_matches
 from fr_core.embeddings.embedder import Embedder, FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.match import MatchResult
 from fr_core.embeddings.quality import is_clear
+from fr_core.retention import apply_frame_retention
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
 from fr_core.notifications import build_dispatcher, persist_and_dispatch_notification
@@ -117,6 +120,7 @@ def _write_no_face_match(
         message="no face detected",
         detail_json={
             "s3_key": incoming.s3_key,
+            "device_id": incoming.device_id,
             "matched": False,
             "no_face": True,
             "face_count": 0,
@@ -172,6 +176,7 @@ def _write_match(
     recognised = [row for row in rows if row["matched"]]
     detail: dict[str, Any] = {
         "s3_key": incoming.s3_key,
+        "device_id": incoming.device_id,
         "matched": bool(recognised),
         "model_name": model_name,
         "min_similarity": min_similarity,
@@ -368,6 +373,7 @@ def finalize_idle_visits(
         )
         try:
             with db.session_scope() as session:
+                lock_history_for_saving(session)
                 detail = _persist_visit(
                     last_frame, settings=settings, session=session, agg=agg, dispatcher=dispatcher,
                 )
@@ -521,6 +527,7 @@ def process_incoming(
     body: bytes | None = None
 
     with db.session_scope() as session:
+        lock_history_for_saving(session)
         if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_VOTING):
             closed_visit = _finish_saved_frame(
                 incoming, settings=settings, session=session, visit_store=visit_store, dispatcher=dispatcher,
@@ -537,6 +544,7 @@ def process_incoming(
 
         model_name = embedder.model_name
         with db.session_scope() as session:
+            lock_history_for_saving(session)
             if faces:
                 db.write_audit(
                     session,
@@ -655,7 +663,7 @@ def _set_aside(
                 stage=STAGE_FAILED,
                 status=AuditStatus.FAILED,
                 message=f"set aside on {settings.kafka_topic_frames_failed}",
-                detail_json={"error": error},
+                detail_json={"error": error, "device_id": incoming.device_id},
             )
     except Exception:
         logger.warning("could not record the failed frame in audit_log", exc_info=True)
@@ -715,6 +723,10 @@ def run(
     consumer = build_consumer(settings, group_id=group_id, auto_offset_reset=auto_offset_reset)
     consumer.subscribe([settings.kafka_topic_frames_incoming])
     s3 = get_s3_client(settings)
+    try:
+        apply_frame_retention(s3, settings)
+    except (BotoCoreError, ClientError):
+        logger.warning("could not apply FRAME_RETENTION_DAYS; will try at the next start", exc_info=True)
     embedder = get_embedder(settings)
     voter = build_voter(settings)
     visit_store = build_visit_store(settings)

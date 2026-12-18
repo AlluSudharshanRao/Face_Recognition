@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from fr_core.db.models import Event, EventType, RecognitionStatus
+from fr_core.db.models import Event, EventType, Identity, RecognitionStatus
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.visit.aggregate import (
     VisitAggregate,
@@ -23,6 +23,18 @@ from fr_core.visit.aggregate import (
     visit_summary,
 )
 from fr_core.voting.types import VoteDecision, VoteResult
+
+
+def _update_names(session: Session, entries: list[dict[str, Any]]) -> None:
+    """Use people's current names: a quiet visit is read before erasing somebody is locked out."""
+    ids = {uuid.UUID(entry["identity_id"]) for entry in entries if entry.get("identity_id")}
+    if not ids:
+        return
+    rows = session.execute(select(Identity.id, Identity.display_name).where(Identity.id.in_(ids)))
+    names = {str(identity_id): name for identity_id, name in rows}
+    for entry in entries:
+        if entry.get("identity_id") in names:
+            entry["display_name"] = names[entry["identity_id"]]
 
 
 def persist_committed_event(
@@ -97,6 +109,7 @@ def persist_visit_event(
         return existing.id, False
 
     observed_at = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=aggregate.last_ts_ms or incoming.timestamp_ms)
+    _update_names(session, [*aggregate.identities.values(), *aggregate.tracks.values()])
     identity_raw, similarity, _display = primary_identity(aggregate)
     identity_id = uuid.UUID(identity_raw) if identity_raw else None
     if identity_id is not None:

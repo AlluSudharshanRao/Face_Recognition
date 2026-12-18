@@ -34,6 +34,8 @@ Enter a display name → **Start camera** → **Capture** → **Register**. No a
 
 **Enablement:** `/tools/register` is on when `AUTH_MODE=disabled` (default local). Set `TOOLS_REGISTER_ENABLED=false` before sharing a tunnel URL, or leave auto-off when `AUTH_MODE=required`. curl/API clients still use `X-Admin-Token` on `/identities/*`.
 
+In a browser the page only works under `localhost`, a local machine name or an IP address, and other websites that send requests to it get `403`. To use it through a tunnel, or behind a proxy that changes the `Host` header, add the public host name to `TRUSTED_HOSTS` and restart.
+
 ### Same name, same face
 
 | Name | Face | Result |
@@ -56,7 +58,7 @@ Browsers only allow the camera on **localhost** or **HTTPS** (e.g. Cloudflare Tu
 | `POST` | `/identities/{id}/enroll` | Add a reference photo (`replace=true` removes the others) |
 | `GET` | `/identities` | List people (`?include_inactive=true` optional) |
 | `GET` | `/identities/{id}` | Get one |
-| `DELETE` | `/identities/{id}` | Deactivate (stops matching) |
+| `DELETE` | `/identities/{id}` | Stop recognising them and delete their face data (`?erase=true` removes everything) |
 
 Auth (all routes): `X-Admin-Token: <ADMIN_API_TOKEN>` or `Authorization: Bearer <ADMIN_API_TOKEN>`.
 
@@ -151,6 +153,28 @@ curl -X POST "$BASE/identities/register" \
 ```
 
 Always set a non-empty `ADMIN_API_TOKEN` before exposing a tunnel.
+
+## Delete a person
+
+```bash
+curl -X DELETE -H "X-Admin-Token: $TOKEN" "$BASE/identities/ID"
+curl -X DELETE -H "X-Admin-Token: $TOKEN" "$BASE/identities/ID?erase=true"
+```
+
+Both **cannot be undone**.
+
+| | Without `erase` | With `erase=true` |
+| --- | --- | --- |
+| Recognised from now on | no | no |
+| Face data | deleted | deleted |
+| Name in events, notifications and the audit log | kept | replaced by `erased person` |
+| Photos that show them | kept until `FRAME_RETENTION_DAYS` | deleted, with all photos of their visits, also if others are in them |
+
+A person who was already deleted can still be erased with the same call. If erasing answers `502`, they are no longer recognised, but something is left: send it again.
+
+A visit that only *possibly* showed them belongs to somebody else: there, just the frames that matched them are deleted.
+
+Erasing only finds photos in which the person was recognised. Other photos of them expire after `FRAME_RETENTION_DAYS`. It does not reach log files, database backups, or MLflow runs made by older versions, which contain the name and the photo.
 
 ## Then recognize
 

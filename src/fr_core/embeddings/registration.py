@@ -5,9 +5,9 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from fr_core.db.locks import lock_registration
 from fr_core.db.models import Identity, IdentityStatus
 from fr_core.embeddings.store import (
     add_embedding,
@@ -18,11 +18,6 @@ from fr_core.embeddings.store import (
     search_best_match,
     search_matches,
 )
-
-# Any constant works: it makes registrations wait for each other, so two at the same moment
-# cannot both decide that a name is free.
-_REGISTRATION_LOCK = 0x46525245
-
 
 class RegistrationConflict(ValueError):
     """The request could mix up two people; the caller has to say what they meant."""
@@ -50,7 +45,7 @@ def register_face(
     ``separate_person`` says this really is somebody new, despite the name or the likeness.
     """
     name = clean_name(display_name)
-    _lock(session)
+    lock_registration(session)  # two at the same moment must not both find the name free
     namesakes = find_active_identities_by_name(session, display_name=name)
     alike = [m.identity_id for m in search_matches(session, vector, model_name=model_name, min_similarity=min_similarity)]
     # Of several people who look like this (twins), the one with this name is meant.
@@ -92,7 +87,7 @@ def add_photo(
     allow_mismatch: bool = False,
 ) -> dict[str, Any]:
     """Add a reference photo to one person, or with ``replace`` make it their only one."""
-    _lock(session)
+    lock_registration(session)
     identity = session.get(Identity, identity_id)
     if identity is None:
         raise KeyError(f"identity not found: {identity_id}")
@@ -127,7 +122,3 @@ def _add_photo(
             identity,
         )
     return result
-
-
-def _lock(session: Session) -> None:
-    session.execute(select(func.pg_advisory_xact_lock(_REGISTRATION_LOCK)))

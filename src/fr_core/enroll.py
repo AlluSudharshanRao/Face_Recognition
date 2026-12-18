@@ -57,8 +57,6 @@ def main(argv: list[str] | None = None) -> int:
 
     log_enroll_run(
         settings=settings,
-        display_name=args.name,
-        image_path=args.image,
         identity_id=identity_id,
         image_bytes=len(image_bytes),
     )

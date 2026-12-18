@@ -4,6 +4,13 @@ Service: **`fr_ingest`** (FastAPI). Default base URL: `http://localhost:8000` (b
 
 Also reachable over LAN (`http://<host-lan-ip>:8000`) or a Cloudflare quick tunnel (`https://….trycloudflare.com`) — see [Register identities](../how-to/register-identities.md#expose-for-another-device-terminal-testing).
 
+## Refused requests
+
+| Status | When |
+| ------ | ---- |
+| `403` | The request was sent by another website in somebody's browser, or a browser uses a host name that is not in `TRUSTED_HOSTS` while no sign-in is needed |
+| `413` | The body is larger than `INGEST_MAX_UPLOAD_BYTES` (videos: `VIDEO_MAX_UPLOAD_BYTES`) plus 1 MiB for the form. It is refused while it arrives |
+
 ## Endpoints
 
 ### Identity registration
@@ -26,7 +33,7 @@ If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, these routes are open (l
 | `POST` | `/identities/{id}/enroll` | multipart: `frame` (JPEG), optional `replace`, `allow_mismatch` | `200` add a photo |
 | `GET` | `/identities` | — | `200` list (`?include_inactive=true`) |
 | `GET` | `/identities/{id}` | — | `200` one person |
-| `DELETE` | `/identities/{id}` | — | `200` deactivate |
+| `DELETE` | `/identities/{id}` | — | `200`; deletes their face data. `?erase=true` also deletes their photos and removes their name from the history |
 
 **`POST /identities/register` response `201`:**
 
@@ -62,7 +69,7 @@ Registering never replaces a photo. If the name and the face both belong to a kn
 | `face_already_registered` | This face belongs to another registered person | Check the name; `separate_person=true` on register or `allow_mismatch=true` on enroll if they only look alike |
 | `face_mismatch` | Enroll: the photo does not look like this person | `allow_mismatch=true`, or `replace=true` to start over |
 | `too_many_photos` | The person has `IDENTITY_MAX_PHOTOS` photos | `replace=true` removes the others |
-| `identity_inactive` | Enroll: the person was deactivated | Register them again |
+| `identity_inactive` | Enroll: the person was deleted | Register them again |
 
 | Status | When |
 | ------ | ---- |
@@ -87,17 +94,22 @@ Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED
 
 ### `GET /healthz`
 
-Liveness probe.
+Whether everything needed to accept frames can be reached. Needs no sign-in, and repeats its last answer for 5 seconds.
 
-**Response `200`:**
+**Response `200`**, or `503` with `"status": "unavailable"`:
 
 ```json
-{ "status": "ok" }
+{
+  "status": "ok",
+  "checks": { "database": "ok", "redis": "ok", "queue": "ok", "storage": "ok" }
+}
 ```
+
+A check is `ok` or `failed`; the reason is in the service's log. The worker is not checked: it has its own metrics.
 
 ### `GET /ingest/result/{request_id}`
 
-Poll the worker match outcome for a frame that was already accepted. Uses the same JWT gate as `POST /ingest/frame` when `AUTH_MODE=required`.
+Poll the worker match outcome for a frame that was already accepted. Uses the same JWT gate as `POST /ingest/frame` when `AUTH_MODE=required`. With a token that has a `device_id` claim, frames of other devices look `pending`.
 
 **Response `200`:**
 
