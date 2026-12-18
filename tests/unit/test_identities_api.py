@@ -93,3 +93,32 @@ def test_tools_register_respects_enabled_flag() -> None:
 
     enabled = _client(_settings(AUTH_MODE="disabled", TOOLS_REGISTER_ENABLED=None))
     assert enabled.get("/tools/register").status_code == 200
+
+
+@pytest.mark.unit
+def test_register_succeeds_with_info_logging(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Log extras must not reuse LogRecord attribute names (e.g. ``created``)."""
+    identity_id = "00000000-0000-0000-0000-000000000001"
+    module = "fr_ingest.identities"
+    monkeypatch.setattr(f"{module}.session_scope", MagicMock())
+    monkeypatch.setattr(f"{module}.get_embedder", lambda settings: MagicMock())
+    monkeypatch.setattr(f"{module}.find_active_identity_by_name", lambda session, display_name: None)
+    monkeypatch.setattr(f"{module}.create_identity", lambda session, display_name: MagicMock())
+    monkeypatch.setattr(
+        f"{module}.upsert_embedding", lambda session, **kwargs: {"identity_id": identity_id}
+    )
+    client = _client()
+    caplog.set_level("INFO", logger=module)
+
+    resp = client.post(
+        "/identities/register",
+        headers={"X-Admin-Token": "test-admin"},
+        data={"display_name": "Alice"},
+        files={"frame": ("a.jpg", io.BytesIO(b"\xff\xd8\xff\xd9"), "image/jpeg")},
+    )
+
+    assert resp.status_code == 201
+    assert resp.json()["created"] is True
+    assert "identity registered" in caplog.messages

@@ -106,7 +106,7 @@ def register_person(
             "request_id": "-",
             "identity_id": result["identity_id"],
             "display_name": name,
-            "created": created,
+            "identity_created": created,
         },
     )
     return {"ok": True, "status": "active", "created": created, **result}
