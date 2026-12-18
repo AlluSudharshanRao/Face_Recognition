@@ -18,7 +18,7 @@ If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, registration is open (lo
 
 You need **1 clear face JPEG**; more photos (up to `IDENTITY_MAX_PHOTOS`) help with glasses, beards and other angles. With InsightFace, the photo must show one person, facing the camera, sharp and close enough (face at least 60 pixels). Smaller faces in the background are fine.
 
-> **Limit:** the system cannot tell a live face from a picture of one. Do not use a match to unlock anything.
+> **Limit:** the system cannot tell a live face from a picture of one. Do not use a match to unlock anything. See [Liveness detection (planned)](../future/liveness-detection.md).
 
 The API always accepts an uploaded JPEG — it does **not** open a camera. For live laptop capture, use the local page below (browser opens the webcam, then POSTs the frame).
 

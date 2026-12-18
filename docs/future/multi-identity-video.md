@@ -56,7 +56,7 @@ flowchart LR
 ## Remaining work
 
 - SORT-quality tracking (today faces are linked by position and likeness; a person is named on evidence per track)
-- Liveness detection (a photo of a registered person is recognised as that person)
+- [Liveness detection](liveness-detection.md) (a photo of a registered person is recognised as that person)
 - Face crops in MinIO on the visit event
 - Production push/SMS channels (notify is still a log stub by default)
 - GPU worker / higher FPS sampling
