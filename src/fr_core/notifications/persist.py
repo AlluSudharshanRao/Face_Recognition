@@ -33,6 +33,9 @@ def _build_payload(event: Event) -> dict[str, Any]:
         "raw_s3_key": event.raw_s3_key,
         "location": event.location,
     }
+    for key in ("people_count", "unclear", "possible_identities"):
+        if key in meta:
+            payload[key] = meta[key]
     if meta.get("visit_id"):
         payload["visit_id"] = meta.get("visit_id")
         payload["summary"] = meta.get("summary")
@@ -42,6 +45,7 @@ def _build_payload(event: Event) -> dict[str, Any]:
         payload["unknown_track_count"] = meta.get("unknown_track_count")
         payload["unknown_face_sightings"] = meta.get("unknown_face_sightings")
         payload["max_unknowns_in_one_frame"] = meta.get("max_unknowns_in_one_frame")
+        payload["unclear_face_sightings"] = meta.get("unclear_face_sightings")
     return payload
 
 

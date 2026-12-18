@@ -42,7 +42,7 @@ from fr_ingest.logging_setup import configure_logging
 from fr_ingest.middleware import RequestContextMiddleware
 from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.s3_keys import raw_frame_key
-from fr_ingest.video import VideoSampleError, sample_video_jpegs
+from fr_ingest.video import VideoSampleError, sample_video
 from fr_ingest.visits import AmbiguousVisitError, fetch_visit_outcome
 
 logger = logging.getLogger("fr_ingest.ingest")
@@ -101,13 +101,16 @@ def create_app() -> FastAPI:
 
     @app.post("/tools/register", status_code=201)
     def register_webcam_submit(
-        display_name: str = Form(..., min_length=1, max_length=200),
+        display_name: str = Form(..., min_length=1, max_length=200, pattern=NO_NUL_PATTERN),
         frame: UploadFile = File(...),
+        separate_person: bool = Form(default=False),
         settings: AppSettings = Depends(get_app_settings),
     ) -> dict[str, Any]:
         """Same-origin capture submit when tools register is enabled."""
         _require_tools_register(settings)
-        return register_person(display_name=display_name, frame=frame, settings=settings)
+        return register_person(
+            display_name=display_name, frame=frame, separate_person=separate_person, settings=settings,
+        )
 
     @app.get("/metrics")
     def metrics() -> Response:
@@ -193,7 +196,8 @@ def create_app() -> FastAPI:
         filename = (video.filename or "clip.mp4").lower()
         suffix = Path(filename).suffix or ".mp4"
         try:
-            frames = sample_video_jpegs(
+            sample = await asyncio.to_thread(
+                sample_video,
                 raw,
                 target_fps=settings.video_sample_fps,
                 max_frames=min(settings.video_max_frames, settings.visit_max_frames),
@@ -203,33 +207,34 @@ def create_app() -> FastAPI:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
 
         vid = (visit_id or "").strip() or uuid.uuid4().hex
-        base_ts = timestamp_ms
-        request_ids: list[str] = []
-        s3_keys: list[str] = []
-
-        for index, jpeg in enumerate(frames):
+        for _, jpeg in sample.frames:
             try:
-                validated = validate_jpeg_bytes(jpeg, max_bytes=settings.ingest_max_upload_bytes)
+                validate_jpeg_bytes(jpeg, max_bytes=settings.ingest_max_upload_bytes)
             except JpegValidationError as exc:
                 raise HTTPException(status_code=415, detail=f"sampled frame invalid: {exc}") from exc
-            frame_request_id = uuid.uuid4().hex
-            frame_ts = min(base_ts + index * 500, MAX_FRAME_TIMESTAMP_MS)
-            visit_end = index == len(frames) - 1
-            s3_key = _publish_jpeg_frame(
-                jpeg_bytes=validated.data,
-                request_id=frame_request_id,
-                device_id=device_id,
-                camera_name=camera_name,
-                timestamp_ms=frame_ts,
-                location=location,
-                visit_id=vid,
-                visit_end=visit_end,
-                settings=settings,
-                s3=s3,
-                producer=producer,
-            )
-            request_ids.append(frame_request_id)
-            s3_keys.append(s3_key)
+
+        request_ids = [uuid.uuid4().hex for _ in sample.frames]
+
+        def publish_all() -> list[str]:
+            return [
+                _publish_jpeg_frame(
+                    jpeg_bytes=jpeg,
+                    request_id=frame_request_id,
+                    device_id=device_id,
+                    camera_name=camera_name,
+                    timestamp_ms=min(timestamp_ms + offset_ms, MAX_FRAME_TIMESTAMP_MS),
+                    location=location,
+                    visit_id=vid,
+                    visit_end=frame_request_id == request_ids[-1],
+                    settings=settings,
+                    s3=s3,
+                    producer=producer,
+                )
+                for frame_request_id, (offset_ms, jpeg) in zip(request_ids, sample.frames, strict=True)
+            ]
+
+        # In a thread, because a long clip is hundreds of uploads and other requests must go on.
+        s3_keys = await asyncio.to_thread(publish_all)
 
         logger.info(
             "video accepted",
@@ -237,17 +242,21 @@ def create_app() -> FastAPI:
                 "request_id": request.state.frame_request_id,
                 "device_id": device_id,
                 "visit_id": vid,
-                "frames": len(frames),
+                "frames": len(sample.frames),
             },
         )
 
         body: dict[str, Any] = {
             "visit_id": vid,
-            "frame_count": len(frames),
+            "frame_count": len(sample.frames),
+            "duration_seconds": round(sample.duration_ms / 1000, 1),
+            "sampled_every_seconds": round(sample.interval_ms / 1000, 2),
             "request_ids": request_ids,
             "s3_keys": s3_keys,
             "status": "accepted",
         }
+        if not sample.complete:
+            body["warning"] = "the video ended early or is damaged; only the readable part was checked"
         if wait_seconds > 0:
             visit_outcome = await _wait_for_visit_async(
                 vid,

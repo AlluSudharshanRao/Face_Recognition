@@ -33,11 +33,13 @@ def format_visit_outcome(visit_id: str, event: Event | None) -> dict[str, Any]:
         "confidence": float(event.confidence) if event.confidence is not None else None,
         "summary": meta.get("summary"),
         "identities": meta.get("identities") or [],
+        "possible_identities": meta.get("possible_identities") or [],
         "tracks": meta.get("tracks") or [],
         "frame_count": meta.get("frame_count"),
         "unknown_track_count": meta.get("unknown_track_count"),
         "unknown_face_sightings": meta.get("unknown_face_sightings"),
         "max_unknowns_in_one_frame": meta.get("max_unknowns_in_one_frame"),
+        "unclear_face_sightings": meta.get("unclear_face_sightings"),
     }
 
 

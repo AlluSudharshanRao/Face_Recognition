@@ -14,12 +14,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Ingest:** over-long `device_id`, `camera_name`, `location` and `visit_id` are rejected with 422, and JPEGs above 100 megapixels with 415
 - **Visits:** a visit without `visit_end` is finalized after `VISIT_IDLE_TIMEOUT_SECONDS` instead of vanishing; a failed database commit no longer loses the event; visits are scoped per device, and a reused `visit_id` gets its own event (`request_id` is now `visit:{first frame request_id}`)
 
+- **Voting:** every face in a frame counts, not only the largest, and each person gets their own event; a second stranger is reported while the first is on cooldown. A name that matched too rarely is passed on as `possible_identities` of an unknown event
+- **Visits:** one matching frame no longer names a whole visit (`VISIT_MIN_MATCHES`); weak matches are listed in `possible_identities`. A visit that reaches `VISIT_MAX_FRAMES` continues in a new visit
+- **Video:** the whole clip is sampled instead of the first 15 seconds, with correct frame times; damaged files give a `warning`
+- **Infra:** Redpanda advertises `127.0.0.1` instead of `localhost`, which can mean IPv6 and delayed first messages by up to 20 seconds. Set `KAFKA_BROKERS=127.0.0.1:19092` in `.env` and recreate the container
+- **Registration:** registering an existing name with another face is refused (`409`) instead of replacing that person's face
+
+### Changed
+
+- **Database:** migration `20261218_0004` allows several reference photos per person. Run `alembic upgrade head` before starting the new version
+- **API:** `/identities/register` and `/identities/{id}/enroll` add photos, and return `409` with a `code` on conflicts; new form fields `separate_person`, `replace`, `allow_mismatch`; unsuitable reference photos get `422`
+- **API:** top-level `matched` / `identity_id` of a frame result describe the largest *recognised* face
+- **Events:** one frame can lead to several events; `request_id` of an event from a frame with several faces ends in `:{identity_id}` or `:unknown`
+- **Defaults:** `EMBED_MAX_FACES_PER_FRAME` 5 → 20, `VISIT_MAX_FRAMES` 60 → 300, `VIDEO_MAX_FRAMES` 30 → 240, `VISIT_TRACK_EMB_THRESHOLD` 0.55 → 0.40
+
 ### Security
 
 - **Infra:** Compose publishes all ports on `127.0.0.1` only
 
 ### Added
 
+- **Face quality:** faces too small, blurred or uncertain to recognise are marked `clear: false` and no longer counted as separate strangers
+- **Reference photos:** up to `IDENTITY_MAX_PHOTOS` per person
 - **Registration API:** `POST /identities/register`, list/enroll/deactivate under `/identities` with `ADMIN_API_TOKEN`
 - **Ingest match result:** optional `wait_seconds` on `POST /ingest/frame` and `GET /ingest/result/{request_id}`
 - **Embeddings:** Optional InsightFace backend (`EMBEDDING_BACKEND=insightface`, `pip install -e ".[ml]"`); pgvector dim widened to 512; deterministic stub remains CI default

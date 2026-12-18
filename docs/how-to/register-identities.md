@@ -16,7 +16,9 @@ Restart `fr_ingest` after changing `.env`.
 
 If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, registration is open (local-only; do not expose a tunnel in that mode).
 
-You need **1 clear face JPEG** today (one embedding per person per `EMBEDDING_MODEL_NAME`).
+You need **1 clear face JPEG**; more photos (up to `IDENTITY_MAX_PHOTOS`) help with glasses, beards and other angles. With InsightFace, the photo must show one person, facing the camera, sharp and close enough (face at least 60 pixels). Smaller faces in the background are fine.
+
+> **Limit:** the system cannot tell a live face from a picture of one. Do not use a match to unlock anything.
 
 The API always accepts an uploaded JPEG — it does **not** open a camera. For live laptop capture, use the local page below (browser opens the webcam, then POSTs the frame).
 
@@ -32,7 +34,16 @@ Enter a display name → **Start camera** → **Capture** → **Register**. No a
 
 **Enablement:** `/tools/register` is on when `AUTH_MODE=disabled` (default local). Set `TOOLS_REGISTER_ENABLED=false` before sharing a tunnel URL, or leave auto-off when `AUTH_MODE=required`. curl/API clients still use `X-Admin-Token` on `/identities/*`.
 
-Re-registering the **same display name** updates that active identity’s embedding (does not create a duplicate person).
+### Same name, same face
+
+| Name | Face | Result |
+| ---- | ---- | ------ |
+| new | new | New person |
+| known | same person | The photo is **added** to that person |
+| known | different | `409 name_in_use` — nothing is changed |
+| different | known | `409 face_already_registered` — nothing is changed |
+
+If it really is somebody else (two people called Alex, twins), send `separate_person=true`, or press **This is a different person** on the page. Names are compared without regard to case.
 
 Browsers only allow the camera on **localhost** or **HTTPS** (e.g. Cloudflare Tunnel URL + `/tools/register`). Plain `http://192.168.x.x` often blocks `getUserMedia`.
 
@@ -42,7 +53,7 @@ Browsers only allow the camera on **localhost** or **HTTPS** (e.g. Cloudflare Tu
 | ------ | ---- | ------- |
 | `POST` | `/identities/register` | One-shot: create person + enroll photo |
 | `POST` | `/identities` | Create person only (JSON `{"display_name":"Alice"}`) |
-| `POST` | `/identities/{id}/enroll` | Add/replace reference photo |
+| `POST` | `/identities/{id}/enroll` | Add a reference photo (`replace=true` removes the others) |
 | `GET` | `/identities` | List people (`?include_inactive=true` optional) |
 | `GET` | `/identities/{id}` | Get one |
 | `DELETE` | `/identities/{id}` | Deactivate (stops matching) |
@@ -77,10 +88,12 @@ curl -X POST "http://127.0.0.1:8000/identities/register" \
 {
   "ok": true,
   "status": "active",
+  "created": true,
   "identity_id": "...",
   "display_name": "Alice",
   "model_name": "deterministic-v1",
-  "embedding_dim": 512
+  "embedding_dim": 512,
+  "photo_count": 1
 }
 ```
 

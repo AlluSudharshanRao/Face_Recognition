@@ -41,9 +41,18 @@ Table: `audit_log`. Each worker pass on a `request_id` may append multiple rows 
   "identity_id": "550e8400-e29b-41d4-a716-446655440000",
   "display_name": "Alice",
   "similarity": 0.9567,
-  "model_name": "deterministic-v1"
+  "model_name": "deterministic-v1",
+  "face_count": 2,
+  "unknown_count": 1,
+  "unclear_count": 0,
+  "faces": [
+    { "bbox": [200, 30, 280, 130], "quality": 0.9, "clear": true, "matched": false },
+    { "bbox": [10, 20, 60, 80], "quality": 0.9, "clear": true, "matched": true, "identity_id": "550e8400-...", "display_name": "Alice", "similarity": 0.9567 }
+  ]
 }
 ```
+
+The top-level person is the largest **recognised** face.
 
 **Example (unknown):**
 
@@ -67,9 +76,15 @@ Table: `audit_log`. Each worker pass on a `request_id` may append multiple rows 
   "vote_count": 3,
   "event_id": "...",
   "identity_id": "...",
-  "event_created": true
+  "event_created": true,
+  "events": [
+    { "event_id": "...", "event_created": true, "vote_result": "commit_match", "vote_count": 3, "identity_id": "..." },
+    { "event_id": "...", "event_created": true, "vote_result": "commit_unknown", "vote_count": 3, "identity_id": null }
+  ]
 }
 ```
+
+`events` has one entry per event this frame led to; the first is repeated at the top level.
 
 `vote_result` values (per-frame path): `pending`, `commit_match`, `commit_unknown`, `cooldown`, `no_face`.
 
@@ -82,8 +97,6 @@ When `visit_id` is set, the same audit stage records visit aggregation instead o
 | `visit_already_finalized` | Late frame after finalize |
 
 A visit closed because its device went quiet has its `visit_finalized` row under the event's `request_id` (`visit:...`), not under a frame.
-
-`stage5.match` succeeded detail may include `face_count` and `faces[]` (multi-face).
 
 ### `stage7.notify` — Notification
 

@@ -127,16 +127,28 @@ class AppSettings(DatabaseSettings):
         "Use ~0.40 for InsightFace; ~0.92 for the deterministic stub.",
     )
     embed_max_faces_per_frame: int = Field(
-        default=5,
+        default=20,
         gt=0,
         validation_alias="EMBED_MAX_FACES_PER_FRAME",
-        description="Max faces to embed/match per JPEG (InsightFace multi-face Phase 1).",
+        description="Max faces to match per JPEG, largest first; a warning is logged if more are found.",
+    )
+    identity_max_photos: int = Field(
+        default=10,
+        gt=0,
+        validation_alias="IDENTITY_MAX_PHOTOS",
+        description="Reference photos kept per person and embedding model.",
     )
     visit_max_frames: int = Field(
-        default=60,
+        default=300,
         gt=0,
         validation_alias="VISIT_MAX_FRAMES",
-        description="Auto-finalize a visit after this many frames if visit_end was not sent.",
+        description="Close a visit after this many frames; later frames start the next one.",
+    )
+    visit_min_matches: int = Field(
+        default=2,
+        gt=0,
+        validation_alias="VISIT_MIN_MATCHES",
+        description="Frames in which somebody must be recognised before a visit is put in their name.",
     )
     visit_idle_timeout_seconds: int = Field(
         default=60,
@@ -157,10 +169,10 @@ class AppSettings(DatabaseSettings):
         description="Target FPS when sampling JPEGs from an uploaded video clip.",
     )
     video_max_frames: int = Field(
-        default=30,
+        default=240,
         gt=0,
         validation_alias="VIDEO_MAX_FRAMES",
-        description="Max frames extracted from one video upload.",
+        description="Max frames from one video; longer clips are sampled less often, never cut short.",
     )
     video_max_upload_bytes: int = Field(
         default=52_428_800,
@@ -176,7 +188,7 @@ class AppSettings(DatabaseSettings):
         description="Min bbox IoU to link a face to an existing visit track.",
     )
     visit_track_emb_threshold: float = Field(
-        default=0.55,
+        default=0.40,
         ge=0.0,
         le=1.0,
         validation_alias="VISIT_TRACK_EMB_THRESHOLD",

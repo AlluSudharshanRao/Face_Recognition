@@ -13,7 +13,7 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `APP_ENV` | No | `local` | Deployment flavor: `local`, `staging`, or `prod`. |
 | `DATABASE_URL` | Yes | - | SQLAlchemy-style URL for PostgreSQL (for example `postgresql+psycopg://user:pass@host:5432/db`). |
 | `REDIS_URL` | Yes | - | Redis connection URL (for example `redis://localhost:6379/0`). |
-| `KAFKA_BROKERS` | Yes | - | Comma-separated or single broker list (for example `localhost:19092`). Format may be refined when the producer client is added. |
+| `KAFKA_BROKERS` | Yes | - | Comma-separated or single broker list (for example `127.0.0.1:19092`). Format may be refined when the producer client is added. |
 | `KAFKA_TOPIC_FRAMES_INCOMING` | No | `frames.incoming` | Topic name for validated frame jobs. |
 | `S3_ENDPOINT` | Yes | - | S3-compatible API endpoint (MinIO locally, for example `http://localhost:9000`). |
 | `S3_ACCESS_KEY` | Yes | - | S3 access key id. |
@@ -37,19 +37,21 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `EMBEDDING_INSIGHTFACE_MODEL` | No | `buffalo_l` | InsightFace model pack when backend is `insightface`. |
 | `EMBEDDING_DET_SIZE` | No | `640` | Detector input size for InsightFace. |
 | `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). |
-| `EMBED_MAX_FACES_PER_FRAME` | No | `5` | Max faces to embed/match per JPEG (multi-face Phase 1). |
-| `VISIT_MAX_FRAMES` | No | `60` | Auto-finalize a visit after this many frames if `visit_end` was not sent. |
+| `EMBED_MAX_FACES_PER_FRAME` | No | `20` | Max faces to embed/match per JPEG, largest first. The worker logs a warning when a frame has more. |
+| `IDENTITY_MAX_PHOTOS` | No | `10` | Max reference photos per person and embedding model. |
+| `VISIT_MAX_FRAMES` | No | `300` | Finalize a visit after this many frames; later frames continue in a new visit. Also caps the frames taken from one video. |
+| `VISIT_MIN_MATCHES` | No | `2` | Frames in which someone must be recognised before a visit is named after them (`1` if the visit has only one frame with faces). |
 | `VISIT_IDLE_TIMEOUT_SECONDS` | No | `60` | Finalize a visit when no frame has arrived for this long and `visit_end` was not sent. |
 | `VISIT_REDIS_TTL_SECONDS` | No | `300` | How long a finalized visit is remembered so late frames are ignored. |
 | `VISIT_TRACK_IOU_THRESHOLD` | No | `0.25` | Min bbox IoU to link faces into one visit track. |
-| `VISIT_TRACK_EMB_THRESHOLD` | No | `0.55` | Min embedding cosine to link faces into one visit track. |
-| `VIDEO_SAMPLE_FPS` | No | `2` | Target FPS when sampling JPEGs from `POST /ingest/video`. |
-| `VIDEO_MAX_FRAMES` | No | `30` | Max frames extracted per video upload. |
+| `VISIT_TRACK_EMB_THRESHOLD` | No | `0.40` | Min embedding cosine to link faces into one visit track. |
+| `VIDEO_SAMPLE_FPS` | No | `2` | Target FPS when sampling JPEGs from `POST /ingest/video`. Long videos are sampled less often, so that the whole clip is covered. |
+| `VIDEO_MAX_FRAMES` | No | `240` | Max frames extracted per video upload (2 minutes at 2 FPS before sampling thins out). |
 | `VIDEO_MAX_UPLOAD_BYTES` | No | `52428800` | Max video upload size (50 MiB). |
-| `VOTE_WINDOW_SIZE` | No | `5` | Max recent votes stored per device/camera in Redis. |
+| `VOTE_WINDOW_SIZE` | No | `5` | Max recent frames remembered per device/camera in Redis. |
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
-| `VOTE_MIN_MATCHES` | No | `3` | Agreeing votes required before committing an event. |
-| `EVENT_COOLDOWN_SECONDS` | No | `60` | Cooldown after a committed event (per identity/camera). |
+| `VOTE_MIN_MATCHES` | No | `3` | Recent frames a person must appear in before an event is committed. |
+| `EVENT_COOLDOWN_SECONDS` | No | `60` | Cooldown after a committed event, per person and camera. Strangers are told apart by their faces. |
 | `NOTIFICATION_CHANNEL` | No | `log` | Notification channel (`log` stub for local dev). |
 | `NOTIFICATION_DESTINATION` | No | `local://log` | Destination string stored on `notifications` rows. |
 

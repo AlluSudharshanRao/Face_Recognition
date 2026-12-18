@@ -14,21 +14,42 @@ Scoped per **device** so two devices can reuse the same idempotency key safely.
 
 | Key | Type | TTL | Value |
 | --- | ---- | --- | ----- |
-| `fr:vote:{device_id}:{camera_name}` | list | ~`2 × VOTE_WINDOW_SECONDS` | JSON vote records (LPUSH, LTRIM) |
-| `fr:cooldown:{device_id}:{camera_name}:{identity_key}` | string | `EVENT_COOLDOWN_SECONDS` | `"1"` |
+| `fr:camera:["{device_id}", "{camera_name}"]` | string | 24 hours after the last frame (longer if a window or cooldown is) | JSON state of one camera |
 
-**Vote JSON shape:**
+**State JSON shape** (embeddings shortened):
 
 ```json
 {
-  "identity_id": "550e8400-e29b-41d4-a716-446655440000",
-  "request_id": "a1b2c3d4...",
-  "ts_ms": 1710000000000,
-  "similarity": 0.9567
+  "version": 1,
+  "frames": [
+    {
+      "request_id": "a1b2c3d4...",
+      "ts_ms": 1710000000000,
+      "source": { "request_id": "a1b2c3d4...", "device_id": "doorbell-01" },
+      "face_count": 2,
+      "faces": [
+        { "id": "...", "identity_id": "550e8400-...", "display_name": "Alice", "similarity": 0.95, "embedding": [0.01], "clear": true, "used": false },
+        { "id": "...", "identity_id": null, "display_name": null, "similarity": null, "embedding": [0.02], "clear": true, "used": true }
+      ]
+    }
+  ],
+  "reported": [
+    { "identity_id": null, "embeddings": [[0.02]], "unclear": false, "last_ts_ms": 1710000000000, "until": 1710000060.0 }
+  ],
+  "pending": null
 }
 ```
 
-`identity_id` is `null` in JSON for unknown (non-match) votes. Cooldown `identity_key` uses `__unknown__` for unknown bucket.
+- `frames` holds the last `VOTE_WINDOW_SIZE` frames, newest first. `identity_id` is `null` for an unrecognised face. `used` faces already led to a report and cannot lead to another.
+- `reported` lists who is on cooldown. Strangers are recognised by `embeddings`, which follow the person while the cooldown lasts.
+- `pending` holds people whose event is being saved. Their cooldown starts once the database commit succeeds.
+- Votes are compared by frame time, so the long expiry does not make old votes count. It lets a report survive an outage.
+- State with another `version` is dropped, so an upgrade forgets recent votes and cooldowns once.
+- The document is changed in a `WATCH` transaction, so two workers cannot overwrite each other.
+
+**Privacy:** this key holds face embeddings of unregistered visitors until it expires, a day after the last frame. Open visits (below) hold them too.
+
+The keys `fr:vote:*` and `fr:cooldown:*` of earlier versions are no longer read and expire on their own.
 
 ## Visit aggregation (Phase 2)
 

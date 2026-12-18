@@ -8,7 +8,8 @@ A single frame match is **not** enough to alert the homeowner. Stage 6 requires 
 
 | Scenario | Expected |
 | -------- | -------- |
-| N agreeing votes in window | One `events` row (`recognition_status` matched or unknown) |
+| Someone seen in N frames of the window | One `events` row for them (`recognition_status` matched or unknown) |
+| Another person during that cooldown | Their own `events` row |
 | Consensus during cooldown | `vote_result: cooldown` in audit; **no** second event |
 
 Default: `VOTE_MIN_MATCHES=3` within `VOTE_WINDOW_SECONDS=30`.
@@ -34,55 +35,40 @@ sequenceDiagram
   participant PG as PostgreSQL
 
   loop Each frame
-    W->>R: LPUSH vote JSON
-    W->>R: LTRIM window
-    W->>W: count votes in time window
-  end
-  alt count >= VOTE_MIN_MATCHES and not cooldown
-    W->>PG: INSERT events
-    W->>R: SET cooldown TTL
-    W->>R: DEL vote list
-    W->>PG: audit commit_match / commit_unknown
-  else if consensus but cooldown
-    W->>PG: audit cooldown
-  else
-    W->>PG: audit pending
+    W->>R: add faces to camera state (atomic)
+    W->>W: count recent frames per person
+    alt someone seen in VOTE_MIN_MATCHES frames, not on cooldown
+      W->>PG: INSERT events (one per person), notifications, audit commit_*
+      W->>R: start their cooldown, drop their used votes
+    else seen often enough but on cooldown
+      W->>PG: audit cooldown
+    else
+      W->>PG: audit pending
+    end
   end
 ```
 
-## Vote record (Redis)
-
-[List details](../reference/redis-key-patterns.md)
-
-```json
-{
-  "identity_id": "550e8400-e29b-41d4-a716-446655440000",
-  "request_id": "frame-request-id",
-  "ts_ms": 1710000000001,
-  "similarity": 0.95
-}
-```
-
-`identity_id: null` → unknown vote bucket (`__unknown__`).
+State in Redis: [key and JSON shape](../reference/redis-key-patterns.md#temporal-voting-stage-6).
 
 ## Consensus algorithm (summary)
 
-1. Keep votes with `ts_ms >= now - VOTE_WINDOW_SECONDS`.
-2. Group by `identity_id` (or unknown).
-3. If any group has **≥ `VOTE_MIN_MATCHES`**, pick winner (highest count, then avg similarity).
-4. If cooldown key exists for that identity/camera → **COOLDOWN**.
-5. Else insert `events`, set cooldown, **clear vote list**.
+1. Take the last `VOTE_WINDOW_SIZE` frames that are within `VOTE_WINDOW_SECONDS` of this one.
+2. Set aside everybody on cooldown. Sort the other faces into **people** by likeness; a matching name only joins faces that also look alike.
+3. Somebody seen in **≥ `VOTE_MIN_MATCHES`** frames is reported: `commit_match` if that many frames matched, or more than half of those they were seen in; otherwise `commit_unknown` (with `possible_identities` if some matched).
+4. If no stranger was seen often enough, but that many frames show some stranger, report them together.
+5. Cooldowns start only after the database commit, so a failed commit loses nothing.
 
 ## `events` row (example)
 
 | Column | Example |
 | ------ | ------- |
-| `request_id` | Id of **consensus frame** (winning vote's `request_id`) |
+| `request_id` | Id of the person's best frame. If that frame shows several faces, `:{identity_id}` or `:unknown` is appended (a hash if that exceeds 100 characters) |
 | `device_id` | From Kafka message |
 | `recognition_status` | `matched` or `unknown` |
 | `matched_identity_id` | UUID if matched |
 | `confidence` | Similarity as `Numeric(5,4)` |
-| `raw_s3_key` | From triggering message |
+| `raw_s3_key` | From the same frame |
+| `metadata_json` | `vote_count`, `people_count` (strangers reported together), `unclear` (nobody could be seen clearly), `possible_identities` (names that matched too rarely) |
 
 ```sql
 SELECT request_id, recognition_status::text, matched_identity_id, confidence

@@ -5,16 +5,23 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from fr_core.db.models import Identity, IdentityEmbedding, IdentityStatus
 from fr_core.embeddings.embedder import Embedder
 from fr_core.embeddings.match import MatchResult
 
+_SAME_PHOTO_DISTANCE = 1e-6
+
+
+def clean_name(name: str) -> str:
+    """Names that only differ in spacing are the same name."""
+    return " ".join(name.split())
+
 
 def create_identity(session: Session, *, display_name: str) -> Identity:
-    identity = Identity(display_name=display_name.strip(), status=IdentityStatus.ACTIVE)
+    identity = Identity(display_name=clean_name(display_name), status=IdentityStatus.ACTIVE)
     session.add(identity)
     session.flush()
     return identity
@@ -24,16 +31,18 @@ def get_identity(session: Session, identity_id: uuid.UUID) -> Identity | None:
     return session.get(Identity, identity_id)
 
 
-def find_active_identity_by_name(session: Session, *, display_name: str) -> Identity | None:
-    """Return the most recently created active identity with this exact display_name."""
-    name = display_name.strip()
+def find_active_identities_by_name(session: Session, *, display_name: str) -> list[Identity]:
+    """Active people with this name, ignoring case and extra spaces, newest first."""
+    stored_name = func.btrim(func.regexp_replace(Identity.display_name, r"\s+", " ", "g"))
     stmt = (
         select(Identity)
-        .where(Identity.display_name == name, Identity.status == IdentityStatus.ACTIVE)
+        .where(
+            func.lower(stored_name) == func.lower(clean_name(display_name)),
+            Identity.status == IdentityStatus.ACTIVE,
+        )
         .order_by(Identity.created_at.desc())
-        .limit(1)
     )
-    return session.scalars(stmt).first()
+    return list(session.scalars(stmt).all())
 
 
 def list_identities(session: Session, *, include_inactive: bool = False) -> list[Identity]:
@@ -52,51 +61,35 @@ def deactivate_identity(session: Session, identity_id: uuid.UUID) -> Identity | 
     return identity
 
 
-def upsert_embedding(
-    session: Session,
-    *,
-    identity_id: uuid.UUID,
-    image_bytes: bytes,
-    embedder: Embedder,
-    model_name: str | None = None,
-    vector: list[float] | None = None,
-) -> dict[str, Any]:
-    """Upsert the identity's vector for this model.
+def count_photos(session: Session, identity_id: uuid.UUID, *, model_name: str) -> int:
+    return session.scalar(
+        select(func.count()).select_from(IdentityEmbedding).where(
+            IdentityEmbedding.identity_id == identity_id, IdentityEmbedding.model_name == model_name,
+        )
+    ) or 0
 
-    Pass ``vector`` when the caller already embedded outside the DB session
-    (avoids holding a connection during InsightFace).
-    """
+
+def add_embedding(
+    session: Session, *, identity_id: uuid.UUID, vector: list[float], model_name: str, replace: bool = False,
+) -> dict[str, Any]:
+    """Store one more reference photo. Sending the same photo again changes nothing."""
     identity = session.get(Identity, identity_id)
     if identity is None:
         raise KeyError(f"identity not found: {identity_id}")
-    if identity.status != IdentityStatus.ACTIVE:
-        raise ValueError("identity is inactive")
-
-    model = model_name or embedder.model_name
-    embedding = vector if vector is not None else embedder.embed(image_bytes)
-
-    row = session.scalar(
-        select(IdentityEmbedding).where(
-            IdentityEmbedding.identity_id == identity.id,
-            IdentityEmbedding.model_name == model,
-        )
-    )
-    if row is None:
-        session.add(
-            IdentityEmbedding(
-                identity_id=identity.id,
-                model_name=model,
-                embedding=embedding,
-            )
-        )
-    else:
-        row.embedding = embedding
-    session.flush()
+    photos = (IdentityEmbedding.identity_id == identity_id, IdentityEmbedding.model_name == model_name)
+    if replace:
+        session.execute(delete(IdentityEmbedding).where(*photos))
+    distance = IdentityEmbedding.embedding.cosine_distance(vector)
+    closest = session.scalar(select(func.min(distance)).where(*photos))
+    if closest is None or closest > _SAME_PHOTO_DISTANCE:
+        session.add(IdentityEmbedding(identity_id=identity_id, model_name=model_name, embedding=vector))
+        session.flush()
     return {
-        "identity_id": str(identity.id),
+        "identity_id": str(identity_id),
         "display_name": identity.display_name,
-        "model_name": model,
-        "embedding_dim": len(embedding),
+        "model_name": model_name,
+        "embedding_dim": len(vector),
+        "photo_count": count_photos(session, identity_id, model_name=model_name),
     }
 
 
@@ -108,49 +101,38 @@ def enroll_identity(
     embedder: Embedder,
     model_name: str | None = None,
 ) -> uuid.UUID:
-    """Create an active identity and store its embedding (one row per model)."""
+    """Create a person from a photo without any checks (tests and drills)."""
     identity = create_identity(session, display_name=display_name)
-    upsert_embedding(
+    add_embedding(
         session,
         identity_id=identity.id,
-        image_bytes=image_bytes,
-        embedder=embedder,
-        model_name=model_name,
+        vector=embedder.embed(image_bytes),
+        model_name=model_name or embedder.model_name,
     )
     return identity.id
 
 
-def search_best_match(
-    session: Session,
-    query: list[float],
-    *,
-    model_name: str,
-    min_similarity: float,
-) -> MatchResult | None:
-    """Return the closest active identity if cosine similarity meets the threshold."""
-    distance = IdentityEmbedding.embedding.cosine_distance(query)
+def search_matches(
+    session: Session, query: list[float], *, model_name: str, min_similarity: float,
+) -> list[MatchResult]:
+    """Return every active person with a photo that is similar enough, closest first."""
+    distance = func.min(IdentityEmbedding.embedding.cosine_distance(query)).label("distance")
     stmt = (
-        select(
-            IdentityEmbedding.identity_id,
-            Identity.display_name,
-            distance.label("distance"),
-        )
-        .join(Identity, Identity.id == IdentityEmbedding.identity_id)
-        .where(IdentityEmbedding.model_name == model_name)
-        .where(Identity.status == IdentityStatus.ACTIVE)
+        select(Identity.id, Identity.display_name, distance)
+        .join(IdentityEmbedding, Identity.id == IdentityEmbedding.identity_id)
+        .where(IdentityEmbedding.model_name == model_name, Identity.status == IdentityStatus.ACTIVE)
+        .group_by(Identity.id, Identity.display_name)
+        .having(distance <= 1.0 - min_similarity)
         .order_by(distance)
-        .limit(1)
     )
-    row = session.execute(stmt).first()
-    if row is None:
-        return None
+    return [
+        MatchResult(identity_id=row.id, display_name=row.display_name, similarity=1.0 - float(row.distance))
+        for row in session.execute(stmt)
+    ]
 
-    similarity = 1.0 - float(row.distance)
-    if similarity < min_similarity:
-        return None
 
-    return MatchResult(
-        identity_id=row.identity_id,
-        display_name=row.display_name,
-        similarity=similarity,
-    )
+def search_best_match(
+    session: Session, query: list[float], *, model_name: str, min_similarity: float,
+) -> MatchResult | None:
+    """Return the active person with the closest photo, if it is similar enough."""
+    return next(iter(search_matches(session, query, model_name=model_name, min_similarity=min_similarity)), None)

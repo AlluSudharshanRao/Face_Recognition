@@ -4,46 +4,16 @@ from __future__ import annotations
 
 import io
 import time
-import uuid
 
 import pytest
-import redis
 from confluent_kafka import Consumer
-from confluent_kafka.admin import AdminClient, NewTopic
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
 from fr_core.schemas import FrameIncomingMessage
-from fr_core.settings import get_settings
 from fr_ingest.app import create_app
-from fr_ingest.deps import reset_cached_clients_for_tests
 from fr_worker.deps import build_producer
 from fr_worker.worker import run as run_worker
-
-
-@pytest.fixture
-def stack(monkeypatch: pytest.MonkeyPatch):
-    """Private topics and Redis database, so a worker running on this machine is not involved."""
-    suffix = uuid.uuid4().hex[:8]
-    topics = [f"pytest.in.{suffix}", f"pytest.failed.{suffix}"]
-    redis_url = get_settings().redis_url.rsplit("/", 1)[0] + "/15"
-    monkeypatch.setenv("KAFKA_TOPIC_FRAMES_INCOMING", topics[0])
-    monkeypatch.setenv("KAFKA_TOPIC_FRAMES_FAILED", topics[1])
-    monkeypatch.setenv("REDIS_URL", redis_url)
-    monkeypatch.setenv("VISIT_IDLE_TIMEOUT_SECONDS", "2")
-    monkeypatch.setenv("METRICS_ENABLED", "false")
-    reset_cached_clients_for_tests()
-    settings = get_settings()
-    admin = AdminClient({"bootstrap.servers": settings.kafka_brokers})
-    for future in admin.create_topics([NewTopic(t, 1, 1) for t in topics]).values():
-        future.result(10)
-    client = redis.from_url(redis_url)
-    client.flushdb()
-    yield suffix, settings
-    client.flushdb()
-    for future in admin.delete_topics(topics).values():
-        future.result(10)
-    reset_cached_clients_for_tests()
 
 
 def _send(client: TestClient, device: str, seed: str, *, ts: int = 1_710_000_000_000, **form: str) -> str:

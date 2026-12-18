@@ -82,8 +82,9 @@ services:
       - start
       - --kafka-addr
       - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      # Not localhost: that can mean IPv6, where nothing listens, and clients then wait for seconds.
       - --advertise-kafka-addr
-      - internal://redpanda:9092,external://localhost:19092
+      - internal://redpanda:9092,external://127.0.0.1:19092
       - --pandaproxy-addr
       - internal://0.0.0.0:8082,external://0.0.0.0:18082
       - --advertise-pandaproxy-addr

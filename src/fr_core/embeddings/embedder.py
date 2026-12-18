@@ -18,11 +18,22 @@ class FaceNotFoundError(Exception):
 
 @dataclass(frozen=True)
 class FaceEmbedding:
-    """One detected face: bbox (x1,y1,x2,y2), L2-normalized embedding, quality score."""
+    """One detected face: bbox (x1,y1,x2,y2), L2-normalized embedding, detection confidence.
+
+    ``sharpness``, ``yaw`` and ``pitch`` (degrees) are None when the embedder cannot measure them.
+    """
 
     bbox: list[float]
     embedding: list[float]
     quality: float
+    sharpness: float | None = None
+    yaw: float | None = None
+    pitch: float | None = None
+
+    @property
+    def size(self) -> float:
+        """Shorter side of the bounding box in pixels."""
+        return min(self.bbox[2] - self.bbox[0], self.bbox[3] - self.bbox[1])
 
 
 class Embedder(Protocol):

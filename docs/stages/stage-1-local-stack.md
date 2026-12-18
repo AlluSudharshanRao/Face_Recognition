@@ -85,7 +85,7 @@ sequenceDiagram
 | --------------- | --------- |
 | `DATABASE_URL` | `postgresql+psycopg://app:app@localhost:5432/app` |
 | `REDIS_URL` | `redis://localhost:6379/0` |
-| `KAFKA_BROKERS` | `localhost:19092` |
+| `KAFKA_BROKERS` | `127.0.0.1:19092` |
 | `S3_ENDPOINT` | `http://localhost:9000` |
 
 ## Operations

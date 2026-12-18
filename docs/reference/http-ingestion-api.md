@@ -21,9 +21,9 @@ If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, these routes are open (l
 
 | Method | Path | Body | Success |
 | ------ | ---- | ---- | ------- |
-| `POST` | `/identities/register` | multipart: `display_name`, `frame` (JPEG) | `201` create + enroll |
+| `POST` | `/identities/register` | multipart: `display_name`, `frame` (JPEG), optional `separate_person` | `201` create + enroll, or add a photo (`created: false`) |
 | `POST` | `/identities` | JSON `{"display_name":"Alice"}` | `201` create only |
-| `POST` | `/identities/{id}/enroll` | multipart: `frame` (JPEG) | `200` upsert embedding |
+| `POST` | `/identities/{id}/enroll` | multipart: `frame` (JPEG), optional `replace`, `allow_mismatch` | `200` add a photo |
 | `GET` | `/identities` | — | `200` list (`?include_inactive=true`) |
 | `GET` | `/identities/{id}` | — | `200` one person |
 | `DELETE` | `/identities/{id}` | — | `200` deactivate |
@@ -34,20 +34,43 @@ If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, these routes are open (l
 {
   "ok": true,
   "status": "active",
+  "created": true,
   "identity_id": "...",
   "display_name": "Alice",
   "model_name": "deterministic-v1",
-  "embedding_dim": 512
+  "embedding_dim": 512,
+  "photo_count": 1
 }
 ```
+
+Registering never replaces a photo. If the name and the face both belong to a known person, the photo is added to that person. If only one of them does, the answer is `409`:
+
+```json
+{
+  "detail": {
+    "code": "name_in_use",
+    "message": "another person is already registered as Alice, with a different face",
+    "identity_id": "...",
+    "display_name": "Alice"
+  }
+}
+```
+
+| `code` | Meaning | What to do |
+| ------ | ------- | ---------- |
+| `name_in_use` | Somebody with this name has a different face | `separate_person=true` for a second person with this name, or `/enroll` with `allow_mismatch=true` if it is the same person |
+| `face_already_registered` | This face belongs to another registered person | Check the name; `separate_person=true` on register or `allow_mismatch=true` on enroll if they only look alike |
+| `face_mismatch` | Enroll: the photo does not look like this person | `allow_mismatch=true`, or `replace=true` to start over |
+| `too_many_photos` | The person has `IDENTITY_MAX_PHOTOS` photos | `replace=true` removes the others |
+| `identity_inactive` | Enroll: the person was deactivated | Register them again |
 
 | Status | When |
 | ------ | ---- |
 | `401` | Missing/wrong admin token |
 | `415` | Invalid JPEG |
-| `422` | Empty name, or no face detected (InsightFace) |
+| `422` | Empty name, no face detected, or a photo that is unsuitable as a reference: several people, face too small, blurry, or turned away (InsightFace) |
 | `404` | Unknown `identity_id` on get/enroll/delete |
-| `409` | Enroll conflict (e.g. inactive identity) |
+| `409` | The photo or name could mix up two people (see the codes above) |
 
 Example:
 
@@ -89,10 +112,14 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
   "no_face": false,
   "model_name": "deterministic-v1",
   "face_count": 2,
+  "unknown_count": 1,
+  "unclear_count": 0,
   "faces": [
     {
       "bbox": [10.0, 20.0, 110.0, 140.0],
       "quality": 0.98,
+      "clear": true,
+      "sharpness": 31.4,
       "matched": true,
       "identity_id": "...",
       "display_name": "Alice",
@@ -101,6 +128,8 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
     {
       "bbox": [200.0, 30.0, 280.0, 130.0],
       "quality": 0.81,
+      "clear": true,
+      "sharpness": 27.9,
       "matched": false
     }
   ]
@@ -109,7 +138,10 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
 
 `match_status` is one of: `pending`, `matched`, `unknown`, `no_face`, `failed` (the frame could not be processed and was set aside).
 
-Top-level `matched` / `identity_id` / `similarity` describe the **primary** face (largest bbox). `faces` lists every detected face in the frame (Phase 1 multi-face; voting/notify still use primary only unless `visit_id` is set).
+Top-level `matched` / `identity_id` / `similarity` describe the **largest recognised** face, even when a stranger stands in front. `faces` lists every detected face, largest first, and every one of them counts for events.
+
+- `clear` is false for a face too small, blurred or uncertain to recognise anybody by. `sharpness` is present with InsightFace only.
+- `unknown_count` is the number of clear faces that match nobody; `unclear_count` the number of unrecognised faces that are not clear.
 
 ### `GET /ingest/visit/{visit_id}`
 
@@ -120,7 +152,7 @@ Poll the **finalized visit** event for a wake burst (`visit_id` from form fields
 | `device_id` | no | Device that sent the visit. Without it, a `visit_id` used by several devices returns `409`. Defaults to the JWT `device_id` claim. |
 | `request_id` | no | `request_id` of any frame in the visit. Use it when a device reuses visit ids, to avoid reading an earlier visit. |
 
-A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES`, or after `VISIT_IDLE_TIMEOUT_SECONDS` without frames. A device that sends the same `visit_id` again later (by frame timestamp) starts a new visit.
+A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES` (further frames continue in a new visit with the same id), or after `VISIT_IDLE_TIMEOUT_SECONDS` without frames. A device that sends the same `visit_id` again later (by frame timestamp) starts a new visit.
 
 **Response when pending:**
 
@@ -128,11 +160,13 @@ A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES`, or after `VISIT_IDLE
 { "visit_id": "550e8400-...", "status": "pending" }
 ```
 
-**Response when finalized:** includes `summary`, `identities`, `tracks`, `frame_count`, `recognition_status`, and primary `matched_identity_id`.
+**Response when finalized:** includes `summary`, `identities`, `possible_identities`, `tracks`, `frame_count`, `unknown_track_count`, `unclear_face_sightings`, `recognition_status`, and primary `matched_identity_id` (the person recognised in the most frames).
+
+`identities` lists people with enough evidence (`VISIT_MIN_MATCHES`). Somebody recognised in too few frames is in `possible_identities` instead, and the summary says so: `1 unknown (possibly Alice) at front`.
 
 ### `POST /ingest/video`
 
-Upload a short video clip; the server samples JPEGs (see `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`) and ingests them as **one visit** (`visit_end` on the last frame). Requires OpenCV (`pip install -e ".[ml]"`).
+Upload a short video clip; the server samples JPEGs across the **whole** clip (see `VIDEO_SAMPLE_FPS` / `VIDEO_MAX_FRAMES`) and ingests them as **one visit** (`visit_end` on the last frame). Requires OpenCV (`pip install -e ".[ml]"`).
 
 | Part | Location | Required | Description |
 | ---- | -------- | -------- | ----------- |
@@ -144,7 +178,9 @@ Upload a short video clip; the server samples JPEGs (see `VIDEO_SAMPLE_FPS` / `V
 | `wait_seconds` | form | no | `0`–`120`; wait for visit finalize |
 | `video` | file | yes | Short clip (mp4/mov/avi/…) |
 
-**Response `202`:** `{ "visit_id", "frame_count", "request_ids", "s3_keys", "status": "accepted" }`. With wait, may include finalized visit fields.
+**Response `202`:** `{ "visit_id", "frame_count", "duration_seconds", "sampled_every_seconds", "request_ids", "s3_keys", "status": "accepted" }`. `warning` is added when only part of the video could be read. With wait, may include finalized visit fields.
+
+Each frame gets `timestamp_ms` plus its position in the clip.
 
 ### `POST /ingest/frame`
 
@@ -219,8 +255,9 @@ May be `200` when match finished, or `202` with `match_status: "timeout"`:
 
 - `request_id` — server-assigned frame ID used by the audit log, Kafka message, and worker. The `X-Request-ID` header correlates the HTTP attempt.
 - `s3_key` — object key in `S3_BUCKET_RAW` (see [S3 key layout](s3-key-layout.md)).
-- `matched` / `match_status` — primary-face recognition result from the worker (not the multi-frame voting event).
-- `faces` / `face_count` — all faces matched in that JPEG when the worker used multi-face embed.
+- `matched` / `match_status` — whether anybody in this frame was recognised (not the multi-frame voting event).
+- `faces` / `face_count` — every face in that JPEG; see [`GET /ingest/result`](#get-ingestresultrequest_id).
+
 #### Error responses
 
 | Status | When | Example `detail` |

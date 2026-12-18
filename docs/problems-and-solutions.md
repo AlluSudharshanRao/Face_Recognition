@@ -367,7 +367,7 @@ Cross-cutting review of ingest, worker, embeddings, voting, and registration (20
 
 ### Bug: Duplicate identities for the same display name
 
-**Fix:** `POST /identities/register` reuses the latest active identity with that name and upserts the embedding (`created` flag in response).
+**Fix:** `POST /identities/register` reuses the active identity with that name (`created` flag in response). Since migration `20261218_0004` it does so only if the face fits too, and adds the photo instead of replacing it; otherwise it answers `409`.
 
 ### Perf / known limits (documented, not fully “fixed”)
 

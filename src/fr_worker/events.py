@@ -15,12 +15,14 @@ from fr_core.db.models import Event, EventType, RecognitionStatus
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.visit.aggregate import (
     VisitAggregate,
+    confirmed_identities,
+    possible_identities,
     primary_identity,
     tracks_for_event,
     unknown_track_count,
     visit_summary,
 )
-from fr_core.voting.engine import VoteDecision, VoteResult
+from fr_core.voting.types import VoteDecision, VoteResult
 
 
 def persist_committed_event(
@@ -34,7 +36,7 @@ def persist_committed_event(
     Returns ``(event_id, created)`` where ``created`` is False when the row already existed.
     """
     source = decision.source or incoming
-    commit_request_id = source.request_id
+    commit_request_id = decision.event_request_id or source.request_id
     existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one_or_none()
     if existing is not None:
         return existing.id, False
@@ -62,7 +64,12 @@ def persist_committed_event(
         raw_s3_key=source.s3_key,
         location=source.location,
         quality_hints=source.quality_hints,
-        metadata_json={"vote_count": decision.vote_count},
+        metadata_json={
+            "vote_count": decision.vote_count,
+            "people_count": decision.people_count,
+            "unclear": decision.unclear,
+            "possible_identities": list(decision.possible_identities),
+        },
     )
     try:
         # SAVEPOINT so a unique-race does not roll back prior audit rows in this session.
@@ -104,11 +111,13 @@ def persist_visit_event(
         "summary": visit_summary(aggregate),
         "frame_count": aggregate.frame_count,
         "request_ids": list(aggregate.request_ids),
-        "identities": list(aggregate.identities.values()),
+        "identities": confirmed_identities(aggregate),
+        "possible_identities": possible_identities(aggregate),
         "tracks": tracks_for_event(aggregate),
         "unknown_track_count": unknown_track_count(aggregate),
         "unknown_face_sightings": aggregate.unknown_face_sightings,
         "max_unknowns_in_one_frame": aggregate.max_unknowns_in_one_frame,
+        "unclear_face_sightings": aggregate.unclear_face_sightings,
     }
 
     event = Event(

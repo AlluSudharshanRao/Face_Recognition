@@ -5,11 +5,9 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from enum import Enum
+from typing import Any
 
 from fr_core.schemas import FrameIncomingMessage
-
-
-UNKNOWN_IDENTITY_KEY = "__unknown__"
 
 
 class VoteResult(str, Enum):
@@ -20,12 +18,32 @@ class VoteResult(str, Enum):
 
 
 @dataclass(frozen=True, slots=True)
-class FrameVote:
-    identity_id: uuid.UUID | None
-    request_id: str
-    ts_ms: int
-    similarity: float | None
-    source: FrameIncomingMessage | None = None
+class SeenFace:
+    """One face in one frame. ``identity_id`` is None when it matched nobody."""
 
-    def identity_key(self) -> str:
-        return str(self.identity_id) if self.identity_id is not None else UNKNOWN_IDENTITY_KEY
+    embedding: list[float]
+    identity_id: uuid.UUID | None = None
+    similarity: float | None = None
+    clear: bool = True
+    display_name: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VoteDecision:
+    """What one frame meant for one person, or for the unrecognised people in it."""
+
+    result: VoteResult
+    identity_id: uuid.UUID | None = None
+    similarity: float | None = None
+    vote_count: int = 0
+    source: FrameIncomingMessage | None = None
+    # Unique per person, because one frame can produce an event for each person in it.
+    event_request_id: str | None = None
+    people_count: int = 1
+    unclear: bool = False
+    # Registered people a reported stranger matched, but too rarely to be sure.
+    possible_identities: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def commits(self) -> bool:
+        return self.result in (VoteResult.COMMIT_MATCH, VoteResult.COMMIT_UNKNOWN)
