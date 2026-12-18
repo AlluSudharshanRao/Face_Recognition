@@ -52,6 +52,7 @@ def test_extra_fields_cannot_replace_the_standard_ones() -> None:
 @pytest.mark.unit
 @pytest.mark.parametrize("token", ["plain", "café-à", "ключ"])
 def test_admin_token_with_any_characters(token: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("fr_ingest.identities.session_scope", nullcontext)
     monkeypatch.setattr("fr_ingest.identities.list_identities", lambda *_a, **_k: [])
     client = _identities_client(_settings(ADMIN_API_TOKEN=token))
     sent = token.encode()

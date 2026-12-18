@@ -10,6 +10,7 @@ from confluent_kafka import Consumer
 from fastapi.testclient import TestClient
 
 from fr_core.schemas import FrameIncomingMessage
+from fr_core.settings import get_settings
 from fr_ingest.app import create_app
 
 
@@ -20,6 +21,7 @@ def test_stage3_ingest_uploads_to_minio_and_publishes_kafka() -> None:
       - docker compose stack running (Stage 1)
       - env vars set (copy .env.example -> .env) so AppSettings points at local stack
     """
+    settings = get_settings()
     app = create_app()
     client = TestClient(app)
 
@@ -27,12 +29,12 @@ def test_stage3_ingest_uploads_to_minio_and_publishes_kafka() -> None:
     group_id = f"pytest-ingest-{int(time.time() * 1000)}"
     c = Consumer(
         {
-            "bootstrap.servers": "127.0.0.1:19092",
+            "bootstrap.servers": settings.kafka_brokers,
             "group.id": group_id,
             "auto.offset.reset": "earliest",
         }
     )
-    c.subscribe(["frames.incoming"])
+    c.subscribe([settings.kafka_topic_frames_incoming])
 
     # Ensure the consumer has joined the group / received an assignment before producing.
     for _ in range(10):
@@ -53,12 +55,12 @@ def test_stage3_ingest_uploads_to_minio_and_publishes_kafka() -> None:
     # Verify object exists in MinIO.
     s3 = boto3.client(
         "s3",
-        endpoint_url="http://localhost:9000",
-        aws_access_key_id="minioadmin",
-        aws_secret_access_key="minioadmin",
+        endpoint_url=settings.s3_endpoint,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
         region_name="us-east-1",
     )
-    obj = s3.get_object(Bucket="frames-raw", Key=s3_key)
+    obj = s3.get_object(Bucket=settings.s3_bucket_raw, Key=s3_key)
     data = obj["Body"].read()
     assert data.startswith(b"\xff\xd8")
 
