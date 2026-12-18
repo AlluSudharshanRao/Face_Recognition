@@ -26,7 +26,7 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | Postgres auth fail on `5432` | Host Postgres vs Compose | Use host port **5433** (`DATABASE_URL` in `.env.example`) |
 | `502` `EndpointConnectionError` (S3) | MinIO stopped | `docker compose -f infra/docker-compose.yml up -d` |
 | `415` on `/ingest/video` | OpenCV / corrupt clip | `pip install -e ".[ml]"`; use a short mp4/mov |
-| Visit stuck `pending` | No finalize | Send `visit_end=true` or wait until `VISIT_MAX_FRAMES` |
+| Visit stuck `pending` | No finalize | Send `visit_end=true`, or wait `VISIT_IDLE_TIMEOUT_SECONDS`; check that the worker is running |
 | `422` `visit_end requires visit_id` | Form fields | Always pair `visit_end` with `visit_id` |
 
 ## Worker (Stages 4–7)

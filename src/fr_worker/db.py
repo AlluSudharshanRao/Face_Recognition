@@ -52,9 +52,13 @@ def session_scope():
 
 
 def already_succeeded(session: Session, *, request_id: str, stage: str) -> bool:
+    return has_audit(session, request_id=request_id, stage=stage, status=AuditStatus.SUCCEEDED)
+
+
+def has_audit(session: Session, *, request_id: str, stage: str, status: AuditStatus) -> bool:
     q = (
         select(AuditLog.id)
-        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == AuditStatus.SUCCEEDED)
+        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == status)
         .limit(1)
     )
     return session.execute(q).first() is not None

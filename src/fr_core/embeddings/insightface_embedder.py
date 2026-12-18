@@ -63,7 +63,10 @@ class InsightFaceEmbedder:
 
     def embed_all(self, image_bytes: bytes, *, max_faces: int = 5) -> list[FaceEmbedding]:
         arr = self._np.frombuffer(image_bytes, dtype=self._np.uint8)
-        img = self._cv2.imdecode(arr, self._cv2.IMREAD_COLOR)
+        try:
+            img = self._cv2.imdecode(arr, self._cv2.IMREAD_COLOR)
+        except self._cv2.error as exc:
+            raise FaceNotFoundError("could not decode image bytes as a color JPEG/PNG") from exc
         if img is None:
             raise FaceNotFoundError("could not decode image bytes as a color JPEG/PNG")
 

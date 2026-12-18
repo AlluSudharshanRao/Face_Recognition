@@ -46,6 +46,19 @@ class AppSettings(DatabaseSettings):
         validation_alias="KAFKA_TOPIC_FRAMES_INCOMING",
     )
 
+    kafka_topic_frames_failed: str = Field(
+        default="frames.failed",
+        validation_alias="KAFKA_TOPIC_FRAMES_FAILED",
+        description="Messages the worker could not process are copied here, then skipped.",
+    )
+    worker_retry_seconds: int = Field(
+        default=120,
+        ge=0,
+        le=240,  # stay below Kafka's 5 minute max.poll.interval.ms
+        validation_alias="WORKER_RETRY_SECONDS",
+        description="How long the worker retries one message during an outage before exiting.",
+    )
+
     s3_endpoint: str = Field(validation_alias="S3_ENDPOINT")
     s3_access_key: str = Field(validation_alias="S3_ACCESS_KEY")
     s3_secret_key: str = Field(validation_alias="S3_SECRET_KEY")
@@ -125,11 +138,17 @@ class AppSettings(DatabaseSettings):
         validation_alias="VISIT_MAX_FRAMES",
         description="Auto-finalize a visit after this many frames if visit_end was not sent.",
     )
+    visit_idle_timeout_seconds: int = Field(
+        default=60,
+        gt=0,
+        validation_alias="VISIT_IDLE_TIMEOUT_SECONDS",
+        description="Finalize a visit when no frame has arrived for this long (visit_end never sent).",
+    )
     visit_redis_ttl_seconds: int = Field(
         default=300,
         gt=0,
         validation_alias="VISIT_REDIS_TTL_SECONDS",
-        description="TTL for Redis visit aggregate keys (refreshed on each frame).",
+        description="How long a finalized visit is remembered in Redis so late frames are ignored.",
     )
     video_sample_fps: float = Field(
         default=2.0,

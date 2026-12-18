@@ -137,7 +137,7 @@ def test_visit_defers_then_finalizes_once(monkeypatch: pytest.MonkeyPatch) -> No
         frame2, settings=settings, s3=s3, embedder=embedder, voter=voter, visit_store=visit_store,
     )
     assert events == [visit_id]
-    assert notify_calls == [visit_event_request_id(visit_id)]
+    assert notify_calls == [visit_event_request_id("req_v1")]
     vote2 = [w for w in writes if w["stage"] == STAGE_VOTING][-1]
     assert vote2["detail_json"]["finalize_visit"] is True
     assert not any(w["stage"] == STAGE_NOTIFY and w["request_id"] == "req_v2" for w in writes)

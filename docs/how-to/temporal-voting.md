@@ -4,7 +4,7 @@
 
 After embedding match (Stage 5), the worker records each frame outcome in **Redis** and commits an **`events`** row only when consensus and cooldown rules pass.
 
-**Visit path:** if the Kafka message has a non-empty `visit_id`, temporal voting is **skipped**. Faces aggregate under `fr:visit:{visit_id}` until `visit_end` or `VISIT_MAX_FRAMES`. See [Multi-identity visit and video](multi-identity-video.md).
+**Visit path:** if the Kafka message has a non-empty `visit_id`, temporal voting is **skipped**. Faces aggregate per device in Redis until `visit_end`, `VISIT_MAX_FRAMES` or `VISIT_IDLE_TIMEOUT_SECONDS`. See [Multi-identity visit and video](multi-identity-video.md).
 
 ## How it works
 

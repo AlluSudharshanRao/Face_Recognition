@@ -6,9 +6,11 @@ import asyncio
 import time
 from typing import Any
 
-from fr_worker.db import already_succeeded, session_scope, successful_audit_detail
+from fr_core.db.models import AuditStatus
+from fr_worker.db import already_succeeded, has_audit, session_scope, successful_audit_detail
 
 STAGE_MATCH = "stage5.match"
+STAGE_FAILED = "worker.failed"
 
 
 def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
@@ -40,9 +42,11 @@ def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
 
 
 def fetch_match_outcome(request_id: str) -> dict[str, Any] | None:
-    """Return match fields when stage5.match has succeeded; else None (still pending)."""
+    """Return match fields once the worker is done with the frame; else None (still pending)."""
     with session_scope() as session:
         if not already_succeeded(session, request_id=request_id, stage=STAGE_MATCH):
+            if has_audit(session, request_id=request_id, stage=STAGE_FAILED, status=AuditStatus.FAILED):
+                return {"match_status": "failed", "matched": False}
             return None
         detail = successful_audit_detail(session, request_id=request_id, stage=STAGE_MATCH)
     return format_match_outcome(detail)

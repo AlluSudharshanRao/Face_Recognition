@@ -19,8 +19,8 @@ The doorbell camera **wakes** and **streams video**. The system must detect and 
 | Ingest | `POST /ingest/frame` (optional `visit_id` / `visit_end`); `POST /ingest/video`; `GET /ingest/visit/{visit_id}` |
 | InsightFace probe | Worker uses **`embed_all`** (up to `EMBED_MAX_FACES_PER_FRAME`). Enrollment / register still uses **`embed()`** (largest face) |
 | Without `visit_id` | Multi-face match on the JPEG; temporal voting + notify use the **primary** (largest) face; result includes `faces[]` |
-| With `visit_id` | Skip per-frame voting; aggregate faces/tracks in Redis; finalize on `visit_end` or `VISIT_MAX_FRAMES` |
-| Visit event / notify | One `events` row with `request_id=visit:{visit_id}`; payload includes `summary`, `identities`, `tracks` |
+| With `visit_id` | Skip per-frame voting; aggregate faces/tracks in Redis; finalize on `visit_end`, `VISIT_MAX_FRAMES` or `VISIT_IDLE_TIMEOUT_SECONDS` |
+| Visit event / notify | One `events` row with `request_id=visit:{first frame request_id}`; payload includes `summary`, `identities`, `tracks` |
 
 ---
 

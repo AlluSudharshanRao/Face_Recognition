@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Registration:** `POST /identities/register` and `/tools/register` no longer return 500 after saving the person
+- **Worker:** one unprocessable frame no longer stops the worker for good; it is copied to `frames.failed` and skipped. Outages are retried (`WORKER_RETRY_SECONDS`)
+- **Ingest:** over-long `device_id`, `camera_name`, `location` and `visit_id` are rejected with 422, and JPEGs above 100 megapixels with 415
+- **Visits:** a visit without `visit_end` is finalized after `VISIT_IDLE_TIMEOUT_SECONDS` instead of vanishing; a failed database commit no longer loses the event; visits are scoped per device, and a reused `visit_id` gets its own event (`request_id` is now `visit:{first frame request_id}`)
+
+### Security
+
+- **Infra:** Compose publishes all ports on `127.0.0.1` only
+
 ### Added
 
 - **Registration API:** `POST /identities/register`, list/enroll/deactivate under `/identities` with `ADMIN_API_TOKEN`

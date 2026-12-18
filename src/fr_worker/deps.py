@@ -3,7 +3,7 @@ from __future__ import annotations
 from functools import lru_cache
 
 import boto3
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, Producer
 
 from fr_core.settings import AppSettings, get_settings
 
@@ -25,6 +25,10 @@ def get_s3_client_cached(endpoint: str, access_key: str, secret_key: str):
 
 def get_s3_client(settings: AppSettings):
     return get_s3_client_cached(settings.s3_endpoint, settings.s3_access_key, settings.s3_secret_key)
+
+
+def build_producer(settings: AppSettings) -> Producer:
+    return Producer({"bootstrap.servers": settings.kafka_brokers})
 
 
 def build_consumer(settings: AppSettings, *, group_id: str, auto_offset_reset: str = "earliest") -> Consumer:

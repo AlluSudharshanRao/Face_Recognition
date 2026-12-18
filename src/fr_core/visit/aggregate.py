@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -13,13 +14,21 @@ import redis
 from fr_core.settings import AppSettings
 
 
-def visit_event_request_id(visit_id: str) -> str:
-    """Stable unique Event.request_id for a visit (avoids clashing with frame ids)."""
-    return f"visit:{visit_id.strip()}"
+# An open visit is closed by the worker, never by Redis expiry. This only limits how long
+# its state survives if no worker ever comes back.
+OPEN_VISIT_TTL_SECONDS = 7 * 24 * 3600
+
+_OPEN_VISITS_KEY = "fr:visits:open"
 
 
-def _visit_key(visit_id: str) -> str:
-    return f"fr:visit:{visit_id.strip()}"
+def visit_event_request_id(key: str) -> str:
+    """Event.request_id for a visit (the prefix avoids clashing with frame ids)."""
+    return f"visit:{key.strip()}"
+
+
+def _visit_key(device_id: str, visit_id: str) -> str:
+    # JSON keeps ("a:b", "c") and ("a", "b:c") apart.
+    return f"fr:visit:{json.dumps([device_id, visit_id.strip()])}"
 
 
 def _iou(a: list[float], b: list[float]) -> float:
@@ -66,6 +75,12 @@ class VisitAggregate:
     unknown_face_sightings: int = 0
     max_unknowns_in_one_frame: int = 0
     finalized: bool = False
+    partition: int | None = None
+
+    @property
+    def event_request_id(self) -> str:
+        """Unique per visit: a device that reuses a visit_id later still gets a new event."""
+        return visit_event_request_id(self.request_ids[0] if self.request_ids else self.visit_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -83,6 +98,7 @@ class VisitAggregate:
             "unknown_face_sightings": self.unknown_face_sightings,
             "max_unknowns_in_one_frame": self.max_unknowns_in_one_frame,
             "finalized": self.finalized,
+            "partition": self.partition,
         }
 
     @classmethod
@@ -102,14 +118,19 @@ class VisitAggregate:
             unknown_face_sightings=int(data.get("unknown_face_sightings") or 0),
             max_unknowns_in_one_frame=int(data.get("max_unknowns_in_one_frame") or 0),
             finalized=bool(data.get("finalized")),
+            partition=data.get("partition"),
         )
 
 
 class VisitStore(Protocol):
-    def load(self, visit_id: str) -> VisitAggregate | None:
+    def load(self, device_id: str, visit_id: str) -> VisitAggregate | None:
         ...
 
     def save(self, aggregate: VisitAggregate, *, ttl_seconds: int) -> None:
+        ...
+
+    def list_idle(self, saved_before: float) -> list[VisitAggregate]:
+        """Open visits last saved at or before this Unix time, oldest first."""
         ...
 
 
@@ -117,18 +138,34 @@ class RedisVisitStore:
     def __init__(self, client) -> None:
         self._client = client
 
-    def load(self, visit_id: str) -> VisitAggregate | None:
-        raw = self._client.get(_visit_key(visit_id))
+    def load(self, device_id: str, visit_id: str) -> VisitAggregate | None:
+        return self._load_key(_visit_key(device_id, visit_id))
+
+    def _load_key(self, key: str) -> VisitAggregate | None:
+        raw = self._client.get(key)
         if not raw:
             return None
         return VisitAggregate.from_dict(json.loads(raw))
 
     def save(self, aggregate: VisitAggregate, *, ttl_seconds: int) -> None:
-        self._client.set(
-            _visit_key(aggregate.visit_id),
-            json.dumps(aggregate.to_dict()),
-            ex=ttl_seconds,
-        )
+        key = _visit_key(aggregate.device_id, aggregate.visit_id)
+        pipe = self._client.pipeline()
+        pipe.set(key, json.dumps(aggregate.to_dict()), ex=ttl_seconds)
+        if aggregate.finalized:
+            pipe.zrem(_OPEN_VISITS_KEY, key)
+        else:
+            pipe.zadd(_OPEN_VISITS_KEY, {key: time.time()})
+        pipe.execute()
+
+    def list_idle(self, saved_before: float) -> list[VisitAggregate]:
+        idle: list[VisitAggregate] = []
+        for key in self._client.zrangebyscore(_OPEN_VISITS_KEY, "-inf", saved_before):
+            aggregate = self._load_key(key)
+            if aggregate is None or aggregate.finalized:
+                self._client.zrem(_OPEN_VISITS_KEY, key)
+            else:
+                idle.append(aggregate)
+        return idle
 
 
 class InMemoryVisitStore:
@@ -136,17 +173,29 @@ class InMemoryVisitStore:
 
     def __init__(self) -> None:
         self._data: dict[str, VisitAggregate] = {}
+        self._saved_at: dict[str, float] = {}
         self._lock = threading.Lock()
 
-    def load(self, visit_id: str) -> VisitAggregate | None:
+    def load(self, device_id: str, visit_id: str) -> VisitAggregate | None:
         with self._lock:
-            agg = self._data.get(visit_id.strip())
+            agg = self._data.get(_visit_key(device_id, visit_id))
             return VisitAggregate.from_dict(agg.to_dict()) if agg else None
 
     def save(self, aggregate: VisitAggregate, *, ttl_seconds: int) -> None:
         _ = ttl_seconds
         with self._lock:
-            self._data[aggregate.visit_id.strip()] = VisitAggregate.from_dict(aggregate.to_dict())
+            key = _visit_key(aggregate.device_id, aggregate.visit_id)
+            self._data[key] = VisitAggregate.from_dict(aggregate.to_dict())
+            self._saved_at[key] = time.time()
+
+    def list_idle(self, saved_before: float) -> list[VisitAggregate]:
+        with self._lock:
+            keys = sorted(self._data, key=self._saved_at.__getitem__)
+            return [
+                VisitAggregate.from_dict(self._data[key].to_dict())
+                for key in keys
+                if self._saved_at[key] <= saved_before and not self._data[key].finalized
+            ]
 
 
 def build_visit_store(settings: AppSettings, store: VisitStore | None = None) -> VisitStore:
@@ -243,10 +292,14 @@ def record_frame_faces(
     ttl_seconds: int,
     iou_threshold: float = 0.25,
     emb_threshold: float = 0.55,
+    idle_seconds: int = 60,
+    partition: int | None = None,
 ) -> VisitAggregate:
     """Merge one frame's face match rows into the visit aggregate (with tracking)."""
     visit_id = visit_id.strip()
-    agg = store.load(visit_id)
+    agg = store.load(device_id, visit_id)
+    if agg is not None and agg.finalized and timestamp_ms > agg.last_ts_ms + idle_seconds * 1000:
+        agg = None  # too late to belong to the closed visit: the device reused its visit_id
     if agg is None:
         agg = VisitAggregate(
             visit_id=visit_id,
@@ -254,16 +307,15 @@ def record_frame_faces(
             camera_name=camera_name,
             location=location,
         )
-    if agg.finalized:
-        return agg
+    if agg.finalized or request_id in agg.request_ids:
+        return agg  # late frame, or a retry of a frame that is already counted
 
-    if request_id not in agg.request_ids:
-        agg.frame_count += 1
-        agg.request_ids.append(request_id)
-        if s3_key:
-            agg.s3_keys.append(s3_key)
+    agg.frame_count += 1
+    agg.request_ids.append(request_id)
+    if s3_key:
+        agg.s3_keys.append(s3_key)
 
-    agg.device_id = device_id
+    agg.partition = partition
     agg.camera_name = camera_name
     if location is not None:
         agg.location = location
@@ -297,7 +349,7 @@ def record_frame_faces(
 
     agg.unknown_face_sightings += unknown_in_frame
     agg.max_unknowns_in_one_frame = max(agg.max_unknowns_in_one_frame, unknown_in_frame)
-    store.save(agg, ttl_seconds=ttl_seconds)
+    store.save(agg, ttl_seconds=max(ttl_seconds, OPEN_VISIT_TTL_SECONDS))
     return agg
 
 

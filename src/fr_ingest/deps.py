@@ -7,6 +7,7 @@ from confluent_kafka import Producer
 from fastapi import Depends
 
 from fr_core.settings import AppSettings, get_settings
+from fr_core.visit.aggregate import VisitStore, build_visit_store
 from fr_ingest.idempotency import IdempotencyStore, build_idempotency_store
 
 
@@ -52,10 +53,21 @@ def get_idempotency_store(settings: AppSettings = Depends(get_app_settings)) -> 
     return _store
 
 
+_visit_store: VisitStore | None = None
+
+
+def get_visit_store(settings: AppSettings = Depends(get_app_settings)) -> VisitStore:
+    global _visit_store
+    if _visit_store is None:
+        _visit_store = build_visit_store(settings)
+    return _visit_store
+
+
 def reset_cached_clients_for_tests() -> None:
     """Clear process-wide caches (unit tests only)."""
-    global _store
+    global _store, _visit_store
     _store = None
+    _visit_store = None
     get_s3_client_cached.cache_clear()
     get_kafka_producer_cached.cache_clear()
     get_settings.cache_clear()

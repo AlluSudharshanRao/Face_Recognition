@@ -107,13 +107,20 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
 }
 ```
 
-`match_status` is one of: `pending`, `matched`, `unknown`, `no_face`.
+`match_status` is one of: `pending`, `matched`, `unknown`, `no_face`, `failed` (the frame could not be processed and was set aside).
 
 Top-level `matched` / `identity_id` / `similarity` describe the **primary** face (largest bbox). `faces` lists every detected face in the frame (Phase 1 multi-face; voting/notify still use primary only unless `visit_id` is set).
 
 ### `GET /ingest/visit/{visit_id}`
 
 Poll the **finalized visit** event for a wake burst (`visit_id` from form fields). Same JWT gate as other ingest routes when `AUTH_MODE=required`.
+
+| Query | Required | Description |
+| ----- | -------- | ----------- |
+| `device_id` | no | Device that sent the visit. Without it, a `visit_id` used by several devices returns `409`. Defaults to the JWT `device_id` claim. |
+| `request_id` | no | `request_id` of any frame in the visit. Use it when a device reuses visit ids, to avoid reading an earlier visit. |
+
+A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES`, or after `VISIT_IDLE_TIMEOUT_SECONDS` without frames. A device that sends the same `visit_id` again later (by frame timestamp) starts a new visit.
 
 **Response when pending:**
 

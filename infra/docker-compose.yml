@@ -1,5 +1,6 @@
 # Local stack — Postgres (pgvector), Redis, MinIO, Redpanda, MLflow, Prometheus, Grafana.
 # From repo root:  docker compose -f infra/docker-compose.yml up -d
+# Ports are published on 127.0.0.1 only: these services use default passwords and hold face data.
 # Stop / remove:    docker compose -f infra/docker-compose.yml down
 
 name: face-recognition-local
@@ -13,7 +14,7 @@ services:
       POSTGRES_DB: app
     ports:
       # Host 5433 avoids conflict with a local Windows PostgreSQL on 5432.
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
@@ -26,7 +27,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
@@ -45,8 +46,8 @@ services:
       MINIO_ROOT_USER: minioadmin
       MINIO_ROOT_PASSWORD: minioadmin
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
@@ -101,10 +102,10 @@ services:
       - dev-container
       - --default-log-level=warn
     ports:
-      - "19092:19092"
-      - "9644:9644"
-      - "18081:18081"
-      - "18082:18082"
+      - "127.0.0.1:19092:19092"
+      - "127.0.0.1:9644:9644"
+      - "127.0.0.1:18081:18081"
+      - "127.0.0.1:18082:18082"
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
@@ -124,6 +125,7 @@ services:
       - |
         set -e
         rpk topic create frames.incoming -p 3 -r 1 --brokers redpanda:9092 || true
+        rpk topic create frames.failed -p 1 -r 1 --brokers redpanda:9092 || true
         rpk topic describe frames.incoming --brokers redpanda:9092
         echo "Kafka topic frames.incoming ready."
     restart: "no"
@@ -142,7 +144,7 @@ services:
       AWS_SECRET_ACCESS_KEY: minioadmin
       AWS_DEFAULT_REGION: us-east-1
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
@@ -168,12 +170,12 @@ services:
   blackbox:
     image: prom/blackbox-exporter:v0.25.0
     ports:
-      - "9115:9115"
+      - "127.0.0.1:9115:9115"
 
   prometheus:
     image: prom/prometheus:v2.54.1
     ports:
-      - "9090:9090"
+      - "127.0.0.1:9090:9090"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -190,7 +192,7 @@ services:
   grafana:
     image: grafana/grafana:11.2.0
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       GF_SECURITY_ADMIN_USER: admin
       GF_SECURITY_ADMIN_PASSWORD: admin

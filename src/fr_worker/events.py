@@ -18,7 +18,6 @@ from fr_core.visit.aggregate import (
     primary_identity,
     tracks_for_event,
     unknown_track_count,
-    visit_event_request_id,
     visit_summary,
 )
 from fr_core.voting.engine import VoteDecision, VoteResult
@@ -84,8 +83,8 @@ def persist_visit_event(
     *,
     aggregate: VisitAggregate,
 ) -> tuple[uuid.UUID, bool]:
-    """Insert one event for a finalized visit (idempotent on visit:{visit_id})."""
-    commit_request_id = visit_event_request_id(aggregate.visit_id)
+    """Insert one event for a finalized visit (idempotent per visit)."""
+    commit_request_id = aggregate.event_request_id
     existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one_or_none()
     if existing is not None:
         return existing.id, False

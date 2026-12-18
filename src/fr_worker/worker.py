@@ -7,7 +7,7 @@ import time
 import uuid
 from typing import Any
 
-from confluent_kafka import Consumer, KafkaException
+from confluent_kafka import Consumer, KafkaException, Message, Producer
 
 from fr_core.db.models import AuditStatus
 from fr_core.embeddings import get_embedder, search_best_match
@@ -18,6 +18,7 @@ from fr_core.settings import AppSettings
 from fr_core.notifications import build_dispatcher, persist_and_dispatch_notification
 from fr_core.notifications.dispatcher import NotificationDispatcher
 from fr_core.visit.aggregate import (
+    VisitAggregate,
     VisitStore,
     build_visit_store,
     mark_finalized,
@@ -28,7 +29,8 @@ from fr_core.visit.aggregate import (
 from fr_core.voting.engine import TemporalVoter, VoteDecision, VoteResult
 from fr_core.voting.factory import build_voter
 from fr_worker import db
-from fr_worker.deps import build_consumer, get_app_settings, get_s3_client
+from fr_worker.deps import build_consumer, build_producer, get_app_settings, get_s3_client
+from fr_worker.errors import describe_error, is_retryable
 from fr_worker.events import persist_committed_event, persist_visit_event
 from fr_ingest.logging_setup import configure_logging
 from fr_core.observability.metrics import (
@@ -45,6 +47,9 @@ STAGE_FETCH = "stage4.worker"
 STAGE_MATCH = "stage5.match"
 STAGE_VOTING = "stage6.voting"
 STAGE_NOTIFY = "stage7.notify"
+STAGE_FAILED = "worker.failed"
+
+VISIT_SWEEP_INTERVAL_S = 5.0
 
 
 def _fetch_frame_body(
@@ -314,8 +319,14 @@ def _apply_visit_aggregation(
     faces: list[dict[str, Any]],
     visit_store: VisitStore,
     dispatcher: NotificationDispatcher | None = None,
-) -> dict[str, Any]:
-    """Accumulate faces into a visit; finalize once on visit_end or max frames."""
+    partition: int | None = None,
+) -> tuple[dict[str, Any], VisitAggregate | None]:
+    """Accumulate faces into a visit; finalize once on visit_end or max frames.
+
+    Returns the audit detail and, when the visit was finalized, its aggregate. The caller
+    must mark that aggregate finalized only after the transaction commits: otherwise a
+    failed commit would leave a visit that looks finished but has no event.
+    """
     visit_id = str(incoming.visit_id).strip()
     db.write_audit(
         session,
@@ -339,7 +350,10 @@ def _apply_visit_aggregation(
         ttl_seconds=settings.visit_redis_ttl_seconds,
         iou_threshold=settings.visit_track_iou_threshold,
         emb_threshold=settings.visit_track_emb_threshold,
+        idle_seconds=settings.visit_idle_timeout_seconds,
+        partition=partition,
     )
+    closed_visit: VisitAggregate | None = None
 
     detail: dict[str, Any] = {
         "s3_key": incoming.s3_key,
@@ -355,22 +369,10 @@ def _apply_visit_aggregation(
         detail["vote_result"] = "visit_already_finalized"
         message = "visit already finalized; frame ignored for notify"
     elif should_finalize:
-        event_id, created = persist_visit_event(session, incoming, aggregate=agg)
-        mark_finalized(visit_store, agg, ttl_seconds=settings.visit_redis_ttl_seconds)
-        visit_msg = incoming.model_copy(update={"request_id": visit_event_request_id(visit_id)})
-        _dispatch_notification(
-            visit_msg, settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
-        )
-        pid, _, _ = primary_identity(agg)
         detail.update(
-            {
-                "vote_result": "visit_finalized",
-                "finalize_visit": True,
-                "event_id": str(event_id),
-                "event_created": created,
-                "identity_id": pid,
-            }
+            _persist_visit(incoming, settings=settings, session=session, agg=agg, dispatcher=dispatcher)
         )
+        closed_visit = agg
         message = "visit finalized; one event and notify"
     else:
         message = "visit frame recorded; notify deferred"
@@ -383,7 +385,82 @@ def _apply_visit_aggregation(
         message=message,
         detail_json=detail,
     )
-    return detail
+    return detail, closed_visit
+
+
+def _persist_visit(
+    incoming: FrameIncomingMessage,
+    *,
+    settings: AppSettings,
+    session: Any,
+    agg: VisitAggregate,
+    dispatcher: NotificationDispatcher | None,
+) -> dict[str, Any]:
+    """Write the visit's one event and notification; return audit detail."""
+    event_id, created = persist_visit_event(session, incoming, aggregate=agg)
+    _dispatch_notification(
+        incoming.model_copy(update={"request_id": agg.event_request_id}),
+        settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
+    )
+    pid, _, _ = primary_identity(agg)
+    return {
+        "vote_result": "visit_finalized",
+        "finalize_visit": True,
+        "event_id": str(event_id),
+        "event_request_id": agg.event_request_id,
+        "event_created": created,
+        "identity_id": pid,
+    }
+
+
+def finalize_idle_visits(
+    *,
+    settings: AppSettings,
+    visit_store: VisitStore,
+    dispatcher: NotificationDispatcher | None = None,
+    partitions: set[int] | None = None,
+) -> int:
+    """Close visits whose device went quiet without sending visit_end; return how many.
+
+    ``partitions`` limits this to visits whose frames this worker has fully caught up on,
+    so a backlog is never mistaken for silence.
+    """
+    closed = 0
+    for agg in visit_store.list_idle(time.time() - settings.visit_idle_timeout_seconds):
+        if partitions is not None and agg.partition is not None and agg.partition not in partitions:
+            continue
+        last_frame = FrameIncomingMessage(
+            request_id=agg.request_ids[-1],
+            device_id=agg.device_id,
+            camera_name=agg.camera_name,
+            timestamp_ms=agg.last_ts_ms,
+            s3_key=agg.s3_keys[-1] if agg.s3_keys else "",
+            location=agg.location,
+            visit_id=agg.visit_id,
+        )
+        try:
+            with db.session_scope() as session:
+                detail = _persist_visit(
+                    last_frame, settings=settings, session=session, agg=agg, dispatcher=dispatcher,
+                )
+                db.write_audit(
+                    session,
+                    request_id=agg.event_request_id,
+                    stage=STAGE_VOTING,
+                    status=AuditStatus.SUCCEEDED,
+                    message="visit went quiet; one event and notify",
+                    detail_json={**detail, "visit_id": agg.visit_id, "frame_count": agg.frame_count},
+                )
+        except Exception as exc:
+            if is_retryable(exc):
+                raise  # still open, so the next sweep tries again
+            record_worker_error(settings)
+            logger.exception("giving up on a visit that cannot be saved")
+        else:
+            closed += 1
+            record_worker_event_committed(detail["vote_result"], settings)
+        mark_finalized(visit_store, agg, ttl_seconds=settings.visit_redis_ttl_seconds)
+    return closed
 
 
 def _apply_temporal_voting(
@@ -461,6 +538,7 @@ def process_incoming(
     voter: TemporalVoter | None = None,
     visit_store: VisitStore | None = None,
     dispatcher: NotificationDispatcher | None = None,
+    partition: int | None = None,
 ) -> None:
     """Fetch object from S3, embed, match, vote, and notify on committed events.
 
@@ -476,6 +554,7 @@ def process_incoming(
     identity_id = None
     committed_now = False
     pending_body: bytes | None = None
+    closed_visit: VisitAggregate | None = None
 
     with db.session_scope() as session:
         if db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_VOTING):
@@ -486,9 +565,14 @@ def process_incoming(
                 event_id_raw = detail.get("event_id")
                 notify_incoming = incoming
                 if detail.get("finalize_visit") and incoming.visit_id:
-                    notify_incoming = incoming.model_copy(
-                        update={"request_id": visit_event_request_id(str(incoming.visit_id))},
+                    event_request_id = detail.get("event_request_id") or visit_event_request_id(
+                        str(incoming.visit_id)
                     )
+                    notify_incoming = incoming.model_copy(update={"request_id": event_request_id})
+                    # A crash right after the commit can leave the visit open in Redis.
+                    agg = visit_store.load(incoming.device_id, str(incoming.visit_id))
+                    if agg and not agg.finalized and incoming.request_id in agg.request_ids:
+                        closed_visit = agg
                 if event_id_raw and not db.already_succeeded(
                     session, request_id=notify_incoming.request_id, stage=STAGE_NOTIFY,
                 ):
@@ -506,13 +590,14 @@ def process_incoming(
                     session, request_id=incoming.request_id, stage=STAGE_MATCH,
                 )
                 if is_visit:
-                    visit_detail = _apply_visit_aggregation(
+                    visit_detail, closed_visit = _apply_visit_aggregation(
                         incoming,
                         settings=settings,
                         session=session,
                         faces=_faces_for_visit(detail),
                         visit_store=visit_store,
                         dispatcher=dispatcher,
+                        partition=partition,
                     )
                     if visit_detail.get("finalize_visit"):
                         committed_now = True
@@ -550,13 +635,14 @@ def process_incoming(
             with db.session_scope() as session:
                 _write_no_face_match(session, incoming, model_name=model_name, reason=str(exc))
                 if is_visit:
-                    visit_detail = _apply_visit_aggregation(
+                    visit_detail, closed_visit = _apply_visit_aggregation(
                         incoming,
                         settings=settings,
                         session=session,
                         faces=[],
                         visit_store=visit_store,
                         dispatcher=dispatcher,
+                        partition=partition,
                     )
                     if visit_detail.get("finalize_visit"):
                         committed_now = True
@@ -569,6 +655,8 @@ def process_incoming(
                         status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
                         detail_json={"vote_result": "no_face"},
                     )
+            if closed_visit is not None:
+                mark_finalized(visit_store, closed_visit, ttl_seconds=settings.visit_redis_ttl_seconds)
             if commit_result is not None and committed_now:
                 record_worker_event_committed(str(commit_result), settings)
             return
@@ -581,13 +669,14 @@ def process_incoming(
                 match_detail = db.successful_audit_detail(
                     session, request_id=incoming.request_id, stage=STAGE_MATCH,
                 )
-                visit_detail = _apply_visit_aggregation(
+                visit_detail, closed_visit = _apply_visit_aggregation(
                     incoming,
                     settings=settings,
                     session=session,
                     faces=_faces_for_visit(match_detail, faces),
                     visit_store=visit_store,
                     dispatcher=dispatcher,
+                    partition=partition,
                 )
                 if visit_detail.get("finalize_visit"):
                     committed_now = True
@@ -603,12 +692,99 @@ def process_incoming(
                     commit_result = decision.result.value
                     identity_id = decision.identity_id
 
+    if closed_visit is not None:
+        mark_finalized(visit_store, closed_visit, ttl_seconds=settings.visit_redis_ttl_seconds)
     if commit_result is not None and not is_visit:
         if committed_now:
             record_worker_event_committed(commit_result, settings)
         voter.finalize(incoming.device_id, incoming.camera_name, incoming.request_id, identity_id)
     elif commit_result is not None and is_visit and committed_now:
         record_worker_event_committed(str(commit_result), settings)
+
+
+def _process_with_retry(incoming: FrameIncomingMessage, *, settings: AppSettings, **deps: Any) -> None:
+    """Process one frame, waiting out short outages instead of failing the frame."""
+    give_up_at = time.monotonic() + settings.worker_retry_seconds
+    delay = 1.0
+    while True:
+        try:
+            process_incoming(incoming, settings=settings, **deps)
+            return
+        except Exception as exc:
+            record_worker_error(settings)
+            if not is_retryable(exc) or time.monotonic() + delay > give_up_at:
+                raise
+            logger.warning(
+                "dependency unavailable (%s); retrying in %.0fs", describe_error(exc), delay,
+                extra={"request_id": incoming.request_id, "device_id": incoming.device_id},
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, 15.0)
+
+
+def _set_aside(
+    msg: Message,
+    incoming: FrameIncomingMessage,
+    exc: Exception,
+    *,
+    settings: AppSettings,
+    producer: Producer,
+) -> None:
+    """Copy a message that can never succeed to the failed topic, so it can be skipped safely."""
+    error = describe_error(exc)
+    delivery: list[Any] = []
+    producer.produce(
+        settings.kafka_topic_frames_failed,
+        key=msg.key(),
+        value=msg.value(),
+        headers={"error": error.encode("utf-8")},
+        on_delivery=lambda err, _msg: delivery.append(err),
+    )
+    producer.flush(10)
+    if not delivery or delivery[0] is not None:
+        # Keep the original: without a copy, skipping it would lose the frame.
+        raise RuntimeError(f"could not set frame aside: {delivery[0] if delivery else 'timed out'}")
+
+    try:
+        with db.session_scope() as session:
+            db.write_audit(
+                session,
+                request_id=incoming.request_id[:100],
+                stage=STAGE_FAILED,
+                status=AuditStatus.FAILED,
+                message=f"set aside on {settings.kafka_topic_frames_failed}",
+                detail_json={"error": error},
+            )
+    except Exception:
+        logger.warning("could not record the failed frame in audit_log", exc_info=True)
+
+
+def _caught_up_partitions(consumer: Consumer) -> set[int]:
+    """Assigned partitions with no unread messages."""
+    caught_up: set[int] = set()
+    for tp in consumer.position(consumer.assignment()):
+        low, high = consumer.get_watermark_offsets(tp, timeout=5)
+        offset = tp.offset
+        if offset < 0:  # nothing read since assignment: resume point is the committed offset
+            offset = consumer.committed([tp], timeout=5)[0].offset
+        if (offset if offset >= 0 else low) >= high:
+            caught_up.add(tp.partition)
+    return caught_up
+
+
+def _sweep_idle_visits(
+    consumer: Consumer, *, settings: AppSettings, visit_store: VisitStore, dispatcher: NotificationDispatcher,
+) -> None:
+    try:
+        partitions = _caught_up_partitions(consumer)
+        if partitions:
+            finalize_idle_visits(
+                settings=settings, visit_store=visit_store, dispatcher=dispatcher, partitions=partitions,
+            )
+    except Exception as exc:
+        if not isinstance(exc, KafkaException) and not is_retryable(exc):
+            raise
+        logger.warning("could not close idle visits (%s); will retry", describe_error(exc))
 
 
 def run(
@@ -639,13 +815,23 @@ def run(
     s3 = get_s3_client(settings)
     embedder = get_embedder(settings)
     voter = build_voter(settings)
+    visit_store = build_visit_store(settings)
     dispatcher = build_dispatcher(settings)
+    producer = build_producer(settings)
 
     processed = 0
+    next_sweep = time.monotonic() + VISIT_SWEEP_INTERVAL_S
     deadline = time.time() + idle_timeout_s if idle_timeout_s is not None else None
 
     try:
         while True:
+            # A filtered run looks for one frame only; it must not act on other devices' visits.
+            if request_id_filter is None and time.monotonic() >= next_sweep:
+                _sweep_idle_visits(
+                    consumer, settings=settings, visit_store=visit_store, dispatcher=dispatcher,
+                )
+                next_sweep = time.monotonic() + VISIT_SWEEP_INTERVAL_S
+
             msg = consumer.poll(1.0)
             if msg is None:
                 if deadline is not None and time.time() > deadline:
@@ -672,17 +858,27 @@ def run(
                 continue
 
             try:
-                process_incoming(
+                _process_with_retry(
                     incoming,
                     settings=settings,
                     s3=s3,
                     embedder=embedder,
                     voter=voter,
+                    visit_store=visit_store,
                     dispatcher=dispatcher,
+                    partition=msg.partition(),
                 )
-            except Exception:
-                record_worker_error(settings)
-                raise
+            except Exception as exc:
+                if is_retryable(exc):
+                    raise  # the offset is not committed, so the frame is read again on restart
+                logger.exception(
+                    "frame cannot be processed; setting it aside",
+                    extra={"request_id": incoming.request_id, "device_id": incoming.device_id},
+                )
+                _set_aside(msg, incoming, exc, settings=settings, producer=producer)
+                record_worker_skipped(settings)
+                consumer.commit(message=msg, asynchronous=False)
+                continue
             consumer.commit(message=msg, asynchronous=False)
             record_worker_processed(incoming.device_id, settings)
             processed += 1

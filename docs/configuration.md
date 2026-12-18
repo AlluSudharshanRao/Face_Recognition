@@ -39,7 +39,8 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). |
 | `EMBED_MAX_FACES_PER_FRAME` | No | `5` | Max faces to embed/match per JPEG (multi-face Phase 1). |
 | `VISIT_MAX_FRAMES` | No | `60` | Auto-finalize a visit after this many frames if `visit_end` was not sent. |
-| `VISIT_REDIS_TTL_SECONDS` | No | `300` | TTL for Redis visit aggregate keys. |
+| `VISIT_IDLE_TIMEOUT_SECONDS` | No | `60` | Finalize a visit when no frame has arrived for this long and `visit_end` was not sent. |
+| `VISIT_REDIS_TTL_SECONDS` | No | `300` | How long a finalized visit is remembered so late frames are ignored. |
 | `VISIT_TRACK_IOU_THRESHOLD` | No | `0.25` | Min bbox IoU to link faces into one visit track. |
 | `VISIT_TRACK_EMB_THRESHOLD` | No | `0.55` | Min embedding cosine to link faces into one visit track. |
 | `VIDEO_SAMPLE_FPS` | No | `2` | Target FPS when sampling JPEGs from `POST /ingest/video`. |
@@ -60,6 +61,8 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `WORKER_MAX_MESSAGES` | No | unlimited | Exit after N valid messages (0 = unlimited). |
 | `WORKER_IDLE_TIMEOUT_S` | No | `30` when `MAX_MESSAGES` set | Stop polling after N seconds. |
 | `WORKER_AUTO_OFFSET_RESET` | No | `earliest` | `earliest` or `latest` for new consumer groups. |
+| `WORKER_RETRY_SECONDS` | No | `120` | How long to retry one frame while Postgres, Redis or object storage is down, before exiting (max 240). |
+| `KAFKA_TOPIC_FRAMES_FAILED` | No | `frames.failed` | Frames that can never be processed are copied here, then skipped. |
 
 ### Observability (MLflow, Prometheus)
 

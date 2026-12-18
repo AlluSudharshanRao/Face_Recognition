@@ -10,20 +10,30 @@ from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from redis.exceptions import LockError, RedisError
 
 from fr_core.observability.metrics import render_prometheus_metrics
-from fr_core.schemas import MAX_FRAME_TIMESTAMP_MS, FrameIncomingMessage
+from fr_core.schemas import (
+    MAX_CAMERA_NAME_CHARS,
+    MAX_DEVICE_ID_CHARS,
+    MAX_FRAME_TIMESTAMP_MS,
+    MAX_LOCATION_CHARS,
+    MAX_VISIT_ID_CHARS,
+    NO_NUL_PATTERN,
+    FrameIncomingMessage,
+)
 from fr_core.settings import AppSettings
+from fr_core.visit.aggregate import VisitStore
 from fr_ingest.auth import require_auth as _require_auth
 from fr_ingest.deps import (
     get_app_settings,
     get_idempotency_store,
     get_kafka_producer,
     get_s3_client,
+    get_visit_store,
 )
 from fr_ingest.identities import register_person, router as identities_router
 from fr_ingest.idempotency import IdempotencyStore, IdempotentResult
@@ -33,7 +43,7 @@ from fr_ingest.middleware import RequestContextMiddleware
 from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.s3_keys import raw_frame_key
 from fr_ingest.video import VideoSampleError, sample_video_jpegs
-from fr_ingest.visits import fetch_visit_outcome
+from fr_ingest.visits import AmbiguousVisitError, fetch_visit_outcome
 
 logger = logging.getLogger("fr_ingest.ingest")
 _bearer = HTTPBearer(auto_error=False)
@@ -124,28 +134,47 @@ def create_app() -> FastAPI:
     @app.get("/ingest/visit/{visit_id}")
     def get_visit_result(
         visit_id: str,
-        _claims: dict[str, Any] | None = Depends(get_jwt_claims),
+        device_id: str | None = Query(default=None, description="Device that sent the visit."),
+        request_id: str | None = Query(
+            default=None, description="A frame of the visit; needed to tell apart visits that reuse an id.",
+        ),
+        claims: dict[str, Any] | None = Depends(get_jwt_claims),
+        visit_store: VisitStore = Depends(get_visit_store),
     ) -> dict[str, Any]:
         """Poll the finalized visit event for a wake-burst visit_id."""
         vid = visit_id.strip()
         if not vid:
             raise HTTPException(status_code=422, detail="visit_id is required")
-        return fetch_visit_outcome(vid)
+        if device_id is not None:
+            _assert_device_claim(claims, device_id)
+        elif claims and claims.get("device_id") is not None:
+            device_id = str(claims["device_id"])
+        try:
+            return fetch_visit_outcome(
+                vid, visit_store=visit_store, device_id=device_id, request_id=request_id,
+            )
+        except AmbiguousVisitError as exc:
+            raise HTTPException(
+                status_code=409, detail="several devices used this visit_id; pass device_id",
+            ) from exc
+        except RedisError as exc:
+            raise HTTPException(status_code=503, detail="Visit store unavailable") from exc
 
     @app.post("/ingest/video")
     async def ingest_video(
         request: Request,
-        device_id: str = Form(...),
-        camera_name: str = Form(...),
+        device_id: str = Form(..., max_length=MAX_DEVICE_ID_CHARS, pattern=NO_NUL_PATTERN),
+        camera_name: str = Form(..., max_length=MAX_CAMERA_NAME_CHARS, pattern=NO_NUL_PATTERN),
         timestamp_ms: int = Form(..., ge=0, le=MAX_FRAME_TIMESTAMP_MS),
-        location: str | None = Form(default=None),
-        visit_id: str | None = Form(default=None),
+        location: str | None = Form(default=None, max_length=MAX_LOCATION_CHARS, pattern=NO_NUL_PATTERN),
+        visit_id: str | None = Form(default=None, max_length=MAX_VISIT_ID_CHARS, pattern=NO_NUL_PATTERN),
         wait_seconds: int = Form(default=0, ge=0, le=120),
         video: UploadFile = File(...),
         settings: AppSettings = Depends(get_app_settings),
         claims: dict[str, Any] | None = Depends(get_jwt_claims),
         s3: Any = Depends(get_s3_client),
         producer: Any = Depends(get_kafka_producer),
+        visit_store: VisitStore = Depends(get_visit_store),
     ) -> JSONResponse:
         """Accept a short video clip, sample JPEGs, and ingest them as one visit burst."""
         device_id = device_id.strip()
@@ -220,7 +249,13 @@ def create_app() -> FastAPI:
             "status": "accepted",
         }
         if wait_seconds > 0:
-            visit_outcome = await _wait_for_visit_async(vid, wait_seconds=float(wait_seconds))
+            visit_outcome = await _wait_for_visit_async(
+                vid,
+                device_id=device_id,
+                request_id=request_ids[0],
+                visit_store=visit_store,
+                wait_seconds=float(wait_seconds),
+            )
             body.update(visit_outcome)
             status = 200 if visit_outcome.get("status") == "finalized" else 202
             return JSONResponse(body, status_code=status)
@@ -229,11 +264,11 @@ def create_app() -> FastAPI:
     @app.post("/ingest/frame")
     async def ingest_frame(
         request: Request,
-        device_id: str = Form(...),
-        camera_name: str = Form(...),
+        device_id: str = Form(..., max_length=MAX_DEVICE_ID_CHARS, pattern=NO_NUL_PATTERN),
+        camera_name: str = Form(..., max_length=MAX_CAMERA_NAME_CHARS, pattern=NO_NUL_PATTERN),
         timestamp_ms: int = Form(..., ge=0, le=MAX_FRAME_TIMESTAMP_MS),
-        location: str | None = Form(default=None),
-        visit_id: str | None = Form(default=None),
+        location: str | None = Form(default=None, max_length=MAX_LOCATION_CHARS, pattern=NO_NUL_PATTERN),
+        visit_id: str | None = Form(default=None, max_length=MAX_VISIT_ID_CHARS, pattern=NO_NUL_PATTERN),
         visit_end: bool = Form(default=False),
         wait_seconds: int = Form(
             default=0,
@@ -450,12 +485,20 @@ def _publish_jpeg_frame(
     return s3_key
 
 
-async def _wait_for_visit_async(visit_id: str, *, wait_seconds: float) -> dict[str, Any]:
+async def _wait_for_visit_async(
+    visit_id: str, *, device_id: str, request_id: str, visit_store: VisitStore, wait_seconds: float,
+) -> dict[str, Any]:
     if wait_seconds <= 0:
         return {"status": "pending"}
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
-        outcome = await asyncio.to_thread(fetch_visit_outcome, visit_id)
+        outcome = await asyncio.to_thread(
+            fetch_visit_outcome,
+            visit_id,
+            visit_store=visit_store,
+            device_id=device_id,
+            request_id=request_id,
+        )
         if outcome.get("status") == "finalized":
             return outcome
         await asyncio.sleep(0.5)

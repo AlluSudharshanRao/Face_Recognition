@@ -81,6 +81,8 @@ When `visit_id` is set, the same audit stage records visit aggregation instead o
 | `visit_finalized` | Visit closed; one event + notify |
 | `visit_already_finalized` | Late frame after finalize |
 
+A visit closed because its device went quiet has its `visit_finalized` row under the event's `request_id` (`visit:...`), not under a frame.
+
 `stage5.match` succeeded detail may include `face_count` and `faces[]` (multi-face).
 
 ### `stage7.notify` — Notification
@@ -94,6 +96,10 @@ When `visit_id` is set, the same audit stage records visit aggregation instead o
   "channel": "log"
 }
 ```
+
+### `worker.failed` — Frame set aside
+
+Written with status `failed` when a frame can never be processed. The Kafka message is copied to `KAFKA_TOPIC_FRAMES_FAILED` and the worker moves on. `detail_json.error` holds the reason. Outages are retried instead and do not write this row.
 
 ## Idempotency rule
 

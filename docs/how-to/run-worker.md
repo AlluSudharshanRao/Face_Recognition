@@ -62,6 +62,15 @@ $env:WORKER_IDLE_TIMEOUT_S = "30"
 
 Voting, matching, and notification settings come from [Configuration](../configuration.md) (`VOTE_*`, `MATCH_*`, `NOTIFICATION_*`).
 
+## When a frame fails
+
+- **Postgres, Redis or object storage is down:** the worker retries the same frame for `WORKER_RETRY_SECONDS`, then exits without committing it. It is read again on restart, so nothing is lost.
+- **The frame itself is bad:** it is copied to `frames.failed`, recorded as `worker.failed` in `audit_log`, and skipped. List them with:
+
+```powershell
+docker compose -f infra/docker-compose.yml exec redpanda rpk topic consume frames.failed --brokers 127.0.0.1:9092 -o start:end
+```
+
 ## Verify in Postgres
 
 ```powershell

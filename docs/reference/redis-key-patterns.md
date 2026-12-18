@@ -34,7 +34,10 @@ Scoped per **device** so two devices can reuse the same idempotency key safely.
 
 | Key | Type | TTL | Value |
 | --- | ---- | --- | ----- |
-| `fr:visit:{visit_id}` | string | `VISIT_REDIS_TTL_SECONDS` (refreshed per frame) | JSON visit aggregate (identities, frame_count, finalized, …) |
+| `fr:visit:["{device_id}", "{visit_id}"]` | string | 7 days while open, `VISIT_REDIS_TTL_SECONDS` once finalized | JSON visit aggregate (identities, frame_count, finalized, …) |
+| `fr:visits:open` | sorted set | none | Keys of open visits, scored by the time of their last frame |
+
+Visits are scoped per **device**. The worker closes an open visit after `VISIT_IDLE_TIMEOUT_SECONDS` without frames; expiry never closes one.
 
 Used when `visit_id` is present on ingest. Per-frame temporal voting keys are **not** written for visit frames.
 
