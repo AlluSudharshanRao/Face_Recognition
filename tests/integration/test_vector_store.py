@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import os
-
 import pytest
 from sqlalchemy import create_engine, text
 
@@ -12,9 +10,6 @@ from fr_worker.db import session_scope
 
 @pytest.mark.integration
 def test_search_best_match_enroll_and_query() -> None:
-    if not os.environ.get("DATABASE_URL"):
-        pytest.skip("DATABASE_URL not set")
-
     settings = AppSettings()
     embedder = get_embedder(settings)
     ref = b"\xff\xd8" + b"\xaa" * 32 + b"\xff\xd9"

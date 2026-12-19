@@ -6,9 +6,11 @@ import asyncio
 import time
 from typing import Any
 
-from fr_worker.db import already_succeeded, session_scope, successful_audit_detail
+from fr_core.db.models import AuditStatus
+from fr_worker.db import latest_audit_detail, session_scope
 
 STAGE_MATCH = "stage5.match"
+STAGE_FAILED = "worker.failed"
 
 
 def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
@@ -35,16 +37,27 @@ def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
         "no_face": no_face,
         "model_name": detail.get("model_name"),
         "face_count": int(face_count),
+        "unknown_count": detail.get("unknown_count"),
+        "unclear_count": detail.get("unclear_count"),
         "faces": faces,
     }
 
 
-def fetch_match_outcome(request_id: str) -> dict[str, Any] | None:
-    """Return match fields when stage5.match has succeeded; else None (still pending)."""
+def fetch_match_outcome(request_id: str, *, device_id: str | None = None) -> dict[str, Any] | None:
+    """Return match fields once the worker is done with the frame; else None (still pending).
+
+    With ``device_id``, a frame of any other device looks the same as one that does not exist.
+    """
     with session_scope() as session:
-        if not already_succeeded(session, request_id=request_id, stage=STAGE_MATCH):
-            return None
-        detail = successful_audit_detail(session, request_id=request_id, stage=STAGE_MATCH)
+        stage, status = STAGE_MATCH, AuditStatus.SUCCEEDED
+        detail = latest_audit_detail(session, request_id=request_id, stage=stage, status=status)
+        if detail is None:
+            stage, status = STAGE_FAILED, AuditStatus.FAILED
+            detail = latest_audit_detail(session, request_id=request_id, stage=stage, status=status)
+    if detail is None or (device_id is not None and detail.get("device_id") != device_id):
+        return None
+    if stage == STAGE_FAILED:
+        return {"match_status": "failed", "matched": False}
     return format_match_outcome(detail)
 
 

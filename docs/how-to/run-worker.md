@@ -51,6 +51,8 @@ $env:WORKER_IDLE_TIMEOUT_S = "30"
 .\.venv\Scripts\python -m fr_worker
 ```
 
+Stop it with Ctrl+C, or with SIGTERM as `docker stop` and service managers do. It finishes the frame in progress and hands its cameras over, so a new worker continues within seconds. If it crashes or is killed, Kafka notices after 10 seconds. Nothing is lost either way. After the computer slept, the worker reconnects and goes on by itself.
+
 ## Worker environment variables
 
 | Variable | Purpose |
@@ -61,6 +63,15 @@ $env:WORKER_IDLE_TIMEOUT_S = "30"
 | `WORKER_AUTO_OFFSET_RESET` | `earliest` or `latest` |
 
 Voting, matching, and notification settings come from [Configuration](../configuration.md) (`VOTE_*`, `MATCH_*`, `NOTIFICATION_*`).
+
+## When a frame fails
+
+- **Postgres, Redis or object storage is down:** the worker retries the same frame for `WORKER_RETRY_SECONDS`, then exits without committing it. It is read again on restart, so nothing is lost.
+- **The frame itself is bad:** it is copied to `frames.failed`, recorded as `worker.failed` in `audit_log`, and skipped. List them with:
+
+```powershell
+docker compose -f infra/docker-compose.yml exec redpanda rpk topic consume frames.failed --brokers 127.0.0.1:9092 -o start:end
+```
 
 ## Verify in Postgres
 

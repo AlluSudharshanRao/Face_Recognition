@@ -46,3 +46,7 @@ postman/
 
 # Local scratch samples (video/JPEG test downloads)
 tmp/
+
+# Load test output and its separate environment
+loadtest/results/
+.venv-load/

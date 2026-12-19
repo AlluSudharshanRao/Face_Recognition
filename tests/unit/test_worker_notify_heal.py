@@ -10,8 +10,9 @@ import pytest
 from fr_core.embeddings.embedder import FaceEmbedding
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
-from fr_core.voting.engine import TemporalVoter, VoteDecision, VoteResult
+from fr_core.voting.engine import TemporalVoter
 from fr_core.voting.store import InMemoryVotingStore
+from fr_core.voting.types import VoteDecision, VoteResult
 from fr_worker import db
 from fr_worker.worker import STAGE_NOTIFY, STAGE_VOTING, process_incoming
 
@@ -65,16 +66,12 @@ def test_notify_runs_even_when_event_already_existed(monkeypatch: pytest.MonkeyP
         "fr_worker.worker._dispatch_notification",
         lambda incoming, *, settings, session, event_id, dispatcher=None: notify_calls.append(event_id),
     )
-    monkeypatch.setattr("fr_worker.worker.search_best_match", lambda *_a, **_k: None)
+    monkeypatch.setattr("fr_worker.worker.search_matches", lambda *_a, **_k: [])
 
     voter = MagicMock(spec=TemporalVoter)
-    voter.record.return_value = VoteDecision(
-        result=VoteResult.COMMIT_UNKNOWN,
-        identity_id=None,
-        request_id=incoming.request_id,
-        vote_count=3,
-        source=incoming,
-    )
+    voter.record.return_value = [
+        VoteDecision(result=VoteResult.COMMIT_UNKNOWN, vote_count=3, source=incoming),
+    ]
     voter.finalize = MagicMock()
 
     embedder = MagicMock()

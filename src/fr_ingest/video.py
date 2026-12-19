@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 
@@ -11,23 +12,30 @@ class VideoSampleError(Exception):
     """Raised when a video cannot be decoded or yields no frames."""
 
 
-def sample_video_jpegs(
+@dataclass(frozen=True)
+class VideoSample:
+    frames: list[tuple[int, bytes]]  # (milliseconds into the clip, JPEG)
+    duration_ms: int
+    interval_ms: int
+    complete: bool  # False when the file ends or breaks before its stated length
+
+
+def sample_video(
     video_bytes: bytes,
     *,
     target_fps: float = 2.0,
-    max_frames: int = 30,
+    max_frames: int = 240,
     jpeg_quality: int = 85,
     suffix: str = ".mp4",
-) -> list[bytes]:
-    """Decode ``video_bytes`` and return up to ``max_frames`` JPEG payloads.
+) -> VideoSample:
+    """Take JPEGs from the whole clip, at ``target_fps`` or less often if it is long.
 
-    Frames are taken at roughly ``target_fps`` based on the container FPS.
     Requires the ``[ml]`` extra (``opencv-python-headless``).
     """
     if not video_bytes:
         raise VideoSampleError("empty video upload")
-    if max_frames < 1:
-        return []
+    if target_fps <= 0 or max_frames < 1:
+        raise ValueError("target_fps and max_frames must be positive")
 
     try:
         import cv2
@@ -36,13 +44,7 @@ def sample_video_jpegs(
             'video sampling requires opencv: pip install -e ".[ml]"'
         ) from exc
 
-    jpeg_quality = max(1, min(100, int(jpeg_quality)))
-    if not suffix.startswith("."):
-        suffix = f".{suffix}"
-    if not suffix:
-        suffix = ".mp4"
-
-    fd, path = tempfile.mkstemp(suffix=suffix)
+    fd, path = tempfile.mkstemp(suffix=suffix if suffix.startswith(".") else f".{suffix}")
     os.close(fd)
     cap = None
     try:
@@ -51,29 +53,43 @@ def sample_video_jpegs(
         if not cap.isOpened():
             raise VideoSampleError("could not open video (unsupported or corrupt)")
 
-        native_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0) or 30.0
-        step = 1
-        if target_fps > 0:
-            step = max(1, int(round(native_fps / float(target_fps))))
+        stated_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        stated_ms = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0) / stated_fps * 1000 if stated_fps > 0 else 0.0
+        # Browser recordings often claim 1000 fps, so use the rate only to fill in missing times.
+        frame_ms = 1000 / stated_fps if 1 <= stated_fps <= 240 else 1000 / 30
 
-        frames: list[bytes] = []
-        index = 0
-        while len(frames) < max_frames:
-            ok, frame = cap.read()
+        interval = 1000 / target_fps
+        frames: list[tuple[int, bytes]] = []
+        position = -frame_ms
+        due = 0.0
+        while cap.grab():
+            reported = float(cap.get(cv2.CAP_PROP_POS_MSEC) or 0.0)
+            position = reported if reported > position else max(0.0, position + frame_ms)
+            if position < due - 1:  # times are not exact to the millisecond
+                continue
+            ok, frame = cap.retrieve()
             if not ok:
-                break
-            if index % step == 0:
-                ok_enc, buf = cv2.imencode(
-                    ".jpg",
-                    frame,
-                    [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality],
-                )
-                if ok_enc:
-                    frames.append(buf.tobytes())
-            index += 1
+                continue
+            ok, encoded = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), jpeg_quality])
+            if not ok:
+                continue
+            frames.append((int(position), encoded.tobytes()))
+            if len(frames) > max_frames:
+                # Too long for this rate: keep every other frame so the rest still fits.
+                frames = frames[::2]
+                interval *= 2
+            # The next point on a fixed grid, so that small delays do not add up.
+            due = ((position + 1) // interval + 1) * interval
         if not frames:
             raise VideoSampleError("no frames decoded from video")
-        return frames
+
+        duration = position + frame_ms
+        return VideoSample(
+            frames=frames,
+            duration_ms=int(duration),
+            interval_ms=int(interval),
+            complete=stated_ms - duration <= max(1000.0, stated_ms * 0.1),
+        )
     finally:
         if cap is not None:
             cap.release()

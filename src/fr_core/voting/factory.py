@@ -19,4 +19,5 @@ def build_voter(settings: AppSettings, store: VotingStore | None = None) -> Temp
         window_seconds=settings.vote_window_seconds,
         min_matches=settings.vote_min_matches,
         cooldown_seconds=settings.event_cooldown_seconds,
+        same_person_similarity=settings.match_min_similarity,
     )

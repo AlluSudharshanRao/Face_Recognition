@@ -31,7 +31,7 @@ docker compose -f infra/docker-compose.yml down -v
 | Redis     | 6379      | no password |
 | MinIO API | 9000      | `minioadmin` / `minioadmin` |
 | MinIO UI  | 9001      | same |
-| Kafka API | 19092     | broker list for apps on host: `localhost:19092` |
+| Kafka API | 19092     | broker list for apps on host: `127.0.0.1:19092` (not `localhost`, which can mean IPv6) |
 | MLflow    | 5000      | tracking UI; artifacts on MinIO bucket `mlflow` |
 | Prometheus | 9090     | scrapes app metrics on host |
 | Grafana   | 3000      | `admin` / `admin`; dashboard *Face recognition pipeline* |

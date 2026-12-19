@@ -96,9 +96,9 @@ def test_process_incoming_writes_started_and_succeeded(
 
     def _search(*_a, **kwargs):
         captured.update(kwargs)
-        return None
+        return []
 
-    monkeypatch.setattr("fr_worker.worker.search_best_match", _search)
+    monkeypatch.setattr("fr_worker.worker.search_matches", _search)
 
     process_incoming(
         incoming,

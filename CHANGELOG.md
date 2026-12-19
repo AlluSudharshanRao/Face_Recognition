@@ -7,11 +7,53 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Registration:** `POST /identities/register` and `/tools/register` no longer return 500 after saving the person
+- **Worker:** one unprocessable frame no longer stops the worker for good; it is copied to `frames.failed` and skipped. Outages are retried (`WORKER_RETRY_SECONDS`)
+- **Ingest:** over-long `device_id`, `camera_name`, `location` and `visit_id` are rejected with 422, and JPEGs above 100 megapixels with 415
+- **Worker:** stopping or restarting it no longer holds up recognition for about 45 seconds: on SIGTERM it finishes the frame and hands its cameras over. After a crash, another worker takes over after about 10 seconds
+- **Worker:** it no longer stops after the computer slept or the queue was briefly unreachable, but reconnects and goes on
+- **Visits:** a visit without `visit_end` is finalized after `VISIT_IDLE_TIMEOUT_SECONDS` instead of vanishing; a failed database commit no longer loses the event; visits are scoped per device, and a reused `visit_id` gets its own event (`request_id` is now `visit:{first frame request_id}`)
+
+- **Voting:** every face in a frame counts, not only the largest, and each person gets their own event; a second stranger is reported while the first is on cooldown. A name that matched too rarely is passed on as `possible_identities` of an unknown event
+- **Visits:** one matching frame no longer names a whole visit (`VISIT_MIN_MATCHES`); weak matches are listed in `possible_identities`. A visit that reaches `VISIT_MAX_FRAMES` continues in a new visit
+- **Video:** the whole clip is sampled instead of the first 15 seconds, with correct frame times; damaged files give a `warning`
+- **Infra:** Redpanda advertises `127.0.0.1` instead of `localhost`, which can mean IPv6 and delayed first messages by up to 20 seconds. Set `KAFKA_BROKERS=127.0.0.1:19092` in `.env` and recreate the container
+- **Registration:** registering an existing name with another face is refused (`409`) instead of replacing that person's face
+- **Security:** requests sent by other websites are refused, and pages without sign-in only work under local names, IP addresses and `TRUSTED_HOSTS`
+- **Security:** a JWT with a `device_id` claim only sees results of that device
+- **Ingest:** a slow upload, object store or queue no longer holds up other requests; oversized bodies are refused while they arrive (`413`); a frame reported as failed is not delivered later
+- **Health:** `/healthz` checks database, Redis, queue and storage, and returns `503` when one is down
+- **Logs:** all structured fields are written, so notification logs say who and where
+- **Metrics:** paths are recorded as routes instead of once per id; at most 100 device labels; crashes are counted
+- **Auth:** a non-English character in the admin token no longer causes a 500
+- **Config:** settings that can never work are refused at startup
+- **Tests:** failure drills check that the worker recovers; a test without a `unit` or `integration` marker is an error
+
+### Changed
+
+- **Privacy:** camera photos are deleted after `FRAME_RETENTION_DAYS` (default **30**; `0` keeps them). `DELETE /identities/{id}` now deletes the person's face data, and `?erase=true` also their photos and their name in the history
+- **MLflow:** enrollment runs no longer contain the person's name and photo
+- **Database:** migration `20261218_0004` allows several reference photos per person. Run `alembic upgrade head` before starting the new version. Migration `20261218_0005` **permanently deletes** the face data of people who were deactivated earlier
+- **API:** `/identities/register` and `/identities/{id}/enroll` add photos, and return `409` with a `code` on conflicts; new form fields `separate_person`, `replace`, `allow_mismatch`; unsuitable reference photos get `422`
+- **API:** top-level `matched` / `identity_id` of a frame result describe the largest *recognised* face
+- **Events:** one frame can lead to several events; `request_id` of an event from a frame with several faces ends in `:{identity_id}` or `:unknown`
+- **Defaults:** `EMBED_MAX_FACES_PER_FRAME` 5 → 20, `VISIT_MAX_FRAMES` 60 → 300, `VIDEO_MAX_FRAMES` 30 → 240, `VISIT_TRACK_EMB_THRESHOLD` 0.55 → 0.40
+
+### Security
+
+- **Infra:** Compose publishes all ports on `127.0.0.1` only
+
 ### Added
 
+- **Face quality:** faces too small, blurred or uncertain to recognise are marked `clear: false` and no longer counted as separate strangers
+- **Reference photos:** up to `IDENTITY_MAX_PHOTOS` per person
 - **Registration API:** `POST /identities/register`, list/enroll/deactivate under `/identities` with `ADMIN_API_TOKEN`
 - **Ingest match result:** optional `wait_seconds` on `POST /ingest/frame` and `GET /ingest/result/{request_id}`
 - **Embeddings:** Optional InsightFace backend (`EMBEDDING_BACKEND=insightface`, `pip install -e ".[ml]"`); pgvector dim widened to 512; deterministic stub remains CI default
+- **Load test:** Locust cameras against a throw-away copy of the app, with checks for lost, repeated and misnamed photos ([loadtest](loadtest/README.md), [results](loadtest/REPORT.md))
+- **Docs:** all problems of the December 2026 review with cause, fix and test ([problems and solutions](docs/problems-and-solutions.md#review-of-december-2026--missed-visitors-face-data-and-reliability))
 - **Docs:** Registration expose guide (LAN + Cloudflare Tunnel), HTTP API identities section, getting-started/config/stages aligned; [register identities](docs/how-to/register-identities.md)
 - **Multi-face stills (Phase 1):** `embed_all()` on embedders; worker matches up to `EMBED_MAX_FACES_PER_FRAME` faces per JPEG; ingest result includes `faces` / `face_count` (primary fields unchanged for voting)
 - **Visit sessions (Phase 2):** optional `visit_id` / `visit_end` on `POST /ingest/frame`; Redis visit aggregate; one `visit:{id}` event + notify; `GET /ingest/visit/{visit_id}`

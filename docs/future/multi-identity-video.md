@@ -17,10 +17,10 @@ The doorbell camera **wakes** and **streams video**. The system must detect and 
 | Piece | Behavior |
 | ----- | -------- |
 | Ingest | `POST /ingest/frame` (optional `visit_id` / `visit_end`); `POST /ingest/video`; `GET /ingest/visit/{visit_id}` |
-| InsightFace probe | Worker uses **`embed_all`** (up to `EMBED_MAX_FACES_PER_FRAME`). Enrollment / register still uses **`embed()`** (largest face) |
-| Without `visit_id` | Multi-face match on the JPEG; temporal voting + notify use the **primary** (largest) face; result includes `faces[]` |
-| With `visit_id` | Skip per-frame voting; aggregate faces/tracks in Redis; finalize on `visit_end` or `VISIT_MAX_FRAMES` |
-| Visit event / notify | One `events` row with `request_id=visit:{visit_id}`; payload includes `summary`, `identities`, `tracks` |
+| InsightFace probe | Worker uses **`embed_all`** (up to `EMBED_MAX_FACES_PER_FRAME`). Enrollment / register accepts only a photo of one person |
+| Without `visit_id` | Multi-face match on the JPEG; every face votes, and each person is reported separately; result includes `faces[]` |
+| With `visit_id` | Skip per-frame voting; aggregate faces/tracks in Redis; finalize on `visit_end`, `VISIT_MAX_FRAMES` or `VISIT_IDLE_TIMEOUT_SECONDS` |
+| Visit event / notify | One `events` row with `request_id=visit:{first frame request_id}`; payload includes `summary`, `identities`, `possible_identities`, `tracks` |
 
 ---
 
@@ -55,7 +55,8 @@ flowchart LR
 
 ## Remaining work
 
-- Per-track temporal voting (today visit aggregation is set-union of identities/tracks, not SORT-quality re-ID)
+- SORT-quality tracking (today faces are linked by position and likeness; a person is named on evidence per track)
+- [Liveness detection](liveness-detection.md) (a photo of a registered person is recognised as that person)
 - Face crops in MinIO on the visit event
 - Production push/SMS channels (notify is still a log stub by default)
 - GPU worker / higher FPS sampling

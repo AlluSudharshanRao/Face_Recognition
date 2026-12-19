@@ -3,23 +3,32 @@
 from __future__ import annotations
 
 import json
-import math
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 import redis
 
+from fr_core.embeddings.similarity import best_cosine
 from fr_core.settings import AppSettings
 
 
-def visit_event_request_id(visit_id: str) -> str:
-    """Stable unique Event.request_id for a visit (avoids clashing with frame ids)."""
-    return f"visit:{visit_id.strip()}"
+# An open visit is closed by the worker, never by Redis expiry. This only limits how long
+# its state survives if no worker ever comes back.
+OPEN_VISIT_TTL_SECONDS = 7 * 24 * 3600
+
+_OPEN_VISITS_KEY = "fr:visits:open"
 
 
-def _visit_key(visit_id: str) -> str:
-    return f"fr:visit:{visit_id.strip()}"
+def visit_event_request_id(key: str) -> str:
+    """Event.request_id for a visit (the prefix avoids clashing with frame ids)."""
+    return f"visit:{key.strip()}"
+
+
+def _visit_key(device_id: str, visit_id: str) -> str:
+    # JSON keeps ("a:b", "c") and ("a", "b:c") apart.
+    return f"fr:visit:{json.dumps([device_id, visit_id.strip()])}"
 
 
 def _iou(a: list[float], b: list[float]) -> float:
@@ -39,15 +48,15 @@ def _iou(a: list[float], b: list[float]) -> float:
     return inter / denom if denom > 0 else 0.0
 
 
-def _cosine(a: list[float] | None, b: list[float] | None) -> float:
-    if not a or not b or len(a) != len(b):
-        return 0.0
-    dot = sum(float(x) * float(y) for x, y in zip(a, b, strict=True))
-    na = math.sqrt(sum(float(x) * float(x) for x in a))
-    nb = math.sqrt(sum(float(y) * float(y) for y in b))
-    if na <= 0 or nb <= 0:
-        return 0.0
-    return dot / (na * nb)
+# A track needs this share of its clear looks to match somebody before it carries their name,
+# so that a couple of lucky matches cannot name a person who mostly did not match.
+MIN_NAMED_SHARE = 0.3
+
+# Faces of different people score below this. Between it and the tracking threshold a face is
+# linked only if it is also in the same place.
+_MAYBE_SAME_PERSON = 0.25
+_SAME_PLACE_MAX_GAP_MS = 5_000
+_EMBEDDINGS_PER_TRACK = 3
 
 
 @dataclass
@@ -65,7 +74,16 @@ class VisitAggregate:
     next_track_seq: int = 1
     unknown_face_sightings: int = 0
     max_unknowns_in_one_frame: int = 0
+    unclear_face_sightings: int = 0
+    face_frames: int = 0  # frames with at least one readable face
+    min_matches: int = 1
     finalized: bool = False
+    partition: int | None = None
+
+    @property
+    def event_request_id(self) -> str:
+        """Unique per visit: a device that reuses a visit_id later still gets a new event."""
+        return visit_event_request_id(self.request_ids[0] if self.request_ids else self.visit_id)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,7 +100,11 @@ class VisitAggregate:
             "next_track_seq": self.next_track_seq,
             "unknown_face_sightings": self.unknown_face_sightings,
             "max_unknowns_in_one_frame": self.max_unknowns_in_one_frame,
+            "unclear_face_sightings": self.unclear_face_sightings,
+            "face_frames": self.face_frames,
+            "min_matches": self.min_matches,
             "finalized": self.finalized,
+            "partition": self.partition,
         }
 
     @classmethod
@@ -97,19 +119,40 @@ class VisitAggregate:
             s3_keys=list(data.get("s3_keys") or []),
             last_ts_ms=int(data.get("last_ts_ms") or 0),
             identities=dict(data.get("identities") or {}),
-            tracks=dict(data.get("tracks") or {}),
+            tracks={tid: _current_track(data, track) for tid, track in (data.get("tracks") or {}).items()},
             next_track_seq=int(data.get("next_track_seq") or 1),
             unknown_face_sightings=int(data.get("unknown_face_sightings") or 0),
             max_unknowns_in_one_frame=int(data.get("max_unknowns_in_one_frame") or 0),
+            unclear_face_sightings=int(data.get("unclear_face_sightings") or 0),
+            face_frames=int(data.get("face_frames", data.get("frame_count")) or 0),
+            min_matches=int(data.get("min_matches") or 1),
             finalized=bool(data.get("finalized")),
+            partition=data.get("partition"),
         )
 
 
+def _current_track(visit: dict[str, Any], track: dict[str, Any]) -> dict[str, Any]:
+    """Complete a track of a visit that was open when the worker was upgraded."""
+    if "matches" in track:
+        return track
+    track = {**track, "clear_hits": track.get("hits", 0), "last_ts_ms": visit.get("last_ts_ms") or 0, "matches": {}}
+    if embedding := track.pop("embedding", None):
+        track["embeddings"] = [embedding]
+    if identity_id := track.get("identity_id"):
+        entry = (visit.get("identities") or {}).get(identity_id) or {}
+        track["matches"][identity_id] = min(int(entry.get("hits") or 1), int(track.get("hits") or 1))
+    return track
+
+
 class VisitStore(Protocol):
-    def load(self, visit_id: str) -> VisitAggregate | None:
+    def load(self, device_id: str, visit_id: str) -> VisitAggregate | None:
         ...
 
     def save(self, aggregate: VisitAggregate, *, ttl_seconds: int) -> None:
+        ...
+
+    def list_idle(self, saved_before: float) -> list[VisitAggregate]:
+        """Open visits last saved at or before this Unix time, oldest first."""
         ...
 
 
@@ -117,18 +160,50 @@ class RedisVisitStore:
     def __init__(self, client) -> None:
         self._client = client
 
-    def load(self, visit_id: str) -> VisitAggregate | None:
-        raw = self._client.get(_visit_key(visit_id))
+    def load(self, device_id: str, visit_id: str) -> VisitAggregate | None:
+        return self._load_key(_visit_key(device_id, visit_id))
+
+    def _load_key(self, key: str) -> VisitAggregate | None:
+        raw = self._client.get(key)
         if not raw:
             return None
         return VisitAggregate.from_dict(json.loads(raw))
 
     def save(self, aggregate: VisitAggregate, *, ttl_seconds: int) -> None:
-        self._client.set(
-            _visit_key(aggregate.visit_id),
-            json.dumps(aggregate.to_dict()),
-            ex=ttl_seconds,
-        )
+        key = _visit_key(aggregate.device_id, aggregate.visit_id)
+        pipe = self._client.pipeline()
+        pipe.set(key, json.dumps(aggregate.to_dict()), ex=ttl_seconds)
+        if aggregate.finalized:
+            pipe.zrem(_OPEN_VISITS_KEY, key)
+        else:
+            pipe.zadd(_OPEN_VISITS_KEY, {key: time.time()})
+        pipe.execute()
+
+    def list_idle(self, saved_before: float) -> list[VisitAggregate]:
+        idle: list[VisitAggregate] = []
+        for key in self._client.zrangebyscore(_OPEN_VISITS_KEY, "-inf", saved_before):
+            aggregate = self._load_key(key)
+            if aggregate is None or aggregate.finalized:
+                self._client.zrem(_OPEN_VISITS_KEY, key)
+            else:
+                idle.append(aggregate)
+        return idle
+
+    def find_person(self, identity_id: str) -> list[VisitAggregate]:
+        """Visits in Redis, open or just closed, in which this person was recognised."""
+        return [
+            VisitAggregate.from_dict(json.loads(raw))
+            for key in self._client.scan_iter("fr:visit:*", count=500)
+            if identity_id in (raw := self._client.get(key) or "")
+        ]
+
+    def forget_person(self, identity_id: str) -> None:
+        """Remove somebody from these visits. The caller keeps workers from saving meanwhile."""
+        for visit in self.find_person(identity_id):
+            _remove_person(visit, identity_id)
+            key = _visit_key(visit.device_id, visit.visit_id)
+            # Not save(): that would restart the time after which the visit counts as over.
+            self._client.set(key, json.dumps(visit.to_dict()), keepttl=True, xx=True)
 
 
 class InMemoryVisitStore:
@@ -136,17 +211,29 @@ class InMemoryVisitStore:
 
     def __init__(self) -> None:
         self._data: dict[str, VisitAggregate] = {}
+        self._saved_at: dict[str, float] = {}
         self._lock = threading.Lock()
 
-    def load(self, visit_id: str) -> VisitAggregate | None:
+    def load(self, device_id: str, visit_id: str) -> VisitAggregate | None:
         with self._lock:
-            agg = self._data.get(visit_id.strip())
+            agg = self._data.get(_visit_key(device_id, visit_id))
             return VisitAggregate.from_dict(agg.to_dict()) if agg else None
 
     def save(self, aggregate: VisitAggregate, *, ttl_seconds: int) -> None:
         _ = ttl_seconds
         with self._lock:
-            self._data[aggregate.visit_id.strip()] = VisitAggregate.from_dict(aggregate.to_dict())
+            key = _visit_key(aggregate.device_id, aggregate.visit_id)
+            self._data[key] = VisitAggregate.from_dict(aggregate.to_dict())
+            self._saved_at[key] = time.time()
+
+    def list_idle(self, saved_before: float) -> list[VisitAggregate]:
+        with self._lock:
+            keys = sorted(self._data, key=self._saved_at.__getitem__)
+            return [
+                VisitAggregate.from_dict(self._data[key].to_dict())
+                for key in keys
+                if self._saved_at[key] <= saved_before and not self._data[key].finalized
+            ]
 
 
 def build_visit_store(settings: AppSettings, store: VisitStore | None = None) -> VisitStore:
@@ -162,71 +249,90 @@ def _new_track_id(agg: VisitAggregate) -> str:
     return tid
 
 
-def _assign_track(
-    agg: VisitAggregate,
-    face: dict[str, Any],
-    *,
-    iou_threshold: float,
-    emb_threshold: float,
-) -> str:
-    """Return track_id for this face (create or match existing)."""
-    identity_id = str(face["identity_id"]) if face.get("matched") and face.get("identity_id") else None
-    bbox = list(face.get("bbox") or [])
-    embedding = face.get("embedding")
-    embedding_list = [float(x) for x in embedding] if isinstance(embedding, list) else None
+def _link_score(
+    track: dict[str, Any], face: dict[str, Any], *, timestamp_ms: int, iou_threshold: float, emb_threshold: float,
+) -> float | None:
+    """How strongly a face belongs to a track, or None if it does not."""
+    identity_id, owner = face.get("identity_id"), track.get("identity_id")
+    if identity_id and owner and identity_id != owner:
+        return None
 
-    # Prefer an existing track already bound to this known identity.
-    if identity_id:
+    embedding, known = face.get("embedding"), track.get("embeddings")
+    similarity = best_cosine(embedding, known) if embedding and known else None
+    same_name = bool(identity_id) and identity_id == owner
+    if similarity is None and same_name:
+        return 3.0
+    if similarity is not None and similarity >= emb_threshold:
+        # The same name alone is no proof: one of the two matches can be a mistake.
+        return 1.0 + similarity + same_name
+
+    # Otherwise rely on position, unless a clear look says it is somebody else.
+    if similarity is not None and face.get("clear", True) and similarity < _MAYBE_SAME_PERSON:
+        return None
+    if abs(timestamp_ms - int(track.get("last_ts_ms") or 0)) > _SAME_PLACE_MAX_GAP_MS:
+        return None
+    overlap = _iou(list(face.get("bbox") or []), list(track.get("last_bbox") or []))
+    return overlap if overlap > 0 and overlap >= iou_threshold else None
+
+
+def _assign_tracks(agg: VisitAggregate, faces: list[dict[str, Any]], **limits: Any) -> list[str | None]:
+    """Pick a track per face, best link first: two faces in one frame are two people.
+
+    Unreadable faces join a track they overlap, or stay without one (None).
+    """
+    links = []
+    for i, face in enumerate(faces):
         for tid, track in agg.tracks.items():
-            if track.get("identity_id") == identity_id:
-                return tid
-
-    best_tid: str | None = None
-    best_score = 0.0
-    for tid, track in agg.tracks.items():
-        track_iid = track.get("identity_id")
-        # Do not merge a known identity onto a track owned by a different identity.
-        if identity_id and track_iid and track_iid != identity_id:
-            continue
-        # Unknown faces should not attach to a known-identity track via weak IoU alone.
-        if identity_id is None and track_iid and embedding_list is None:
-            continue
-        score = _iou(bbox, list(track.get("last_bbox") or []))
-        emb_score = _cosine(embedding_list, track.get("embedding"))
-        score = max(score, emb_score)
-        if score > best_score:
-            best_score = score
-            best_tid = tid
-
-    threshold = emb_threshold if embedding_list else iou_threshold
-    if best_tid is not None and best_score >= threshold:
-        return best_tid
-    return _new_track_id(agg)
+            score = _link_score(track, face, **limits)
+            if score is not None:
+                links.append((score, i, tid))
+    chosen: dict[int, str | None] = {}
+    for _, i, tid in sorted(links, key=lambda link: link[0], reverse=True):
+        if i not in chosen and tid not in chosen.values():
+            chosen[i] = tid
+    for i, face in enumerate(faces):
+        if i not in chosen:
+            chosen[i] = _new_track_id(agg) if _is_readable(face) else None
+    return [chosen[i] for i in range(len(faces))]
 
 
-def _update_track(agg: VisitAggregate, track_id: str, face: dict[str, Any]) -> None:
-    track = agg.tracks.get(track_id) or {
-        "track_id": track_id,
-        "identity_id": None,
-        "display_name": None,
-        "max_similarity": 0.0,
-        "hits": 0,
-        "last_bbox": [],
-        "embedding": None,
-    }
-    track["hits"] = int(track.get("hits") or 0) + 1
+def _is_readable(face: dict[str, Any]) -> bool:
+    return bool(face.get("identity_id")) or bool(face.get("clear", True))
+
+
+def _update_track(agg: VisitAggregate, track_id: str, face: dict[str, Any], *, timestamp_ms: int) -> None:
+    track = agg.tracks.setdefault(
+        track_id,
+        {
+            "track_id": track_id,
+            "identity_id": None,
+            "display_name": None,
+            "max_similarity": 0.0,
+            "hits": 0,
+            "clear_hits": 0,
+            "matches": {},  # identity_id -> frames
+            "last_bbox": [],
+        },
+    )
+    track["hits"] += 1
+    track["last_ts_ms"] = timestamp_ms
     if face.get("bbox"):
         track["last_bbox"] = list(face["bbox"])
-    emb = face.get("embedding")
-    if isinstance(emb, list) and emb:
-        track["embedding"] = [float(x) for x in emb]
-    if face.get("matched") and face.get("identity_id"):
-        track["identity_id"] = str(face["identity_id"])
-        if face.get("display_name"):
-            track["display_name"] = str(face["display_name"])
-        sim = float(face.get("similarity") or 0.0)
-        track["max_similarity"] = max(float(track.get("max_similarity") or 0.0), sim)
-    agg.tracks[track_id] = track
+    if not _is_readable(face):
+        return
+
+    track["clear_hits"] = int(track.get("clear_hits") or 0) + 1
+    if face.get("embedding"):
+        # Keep the first look and the most recent ones, to follow a turning head.
+        known = [*track.get("embeddings", []), [round(float(x), 4) for x in face["embedding"]]]
+        track["embeddings"] = known if len(known) <= _EMBEDDINGS_PER_TRACK else [known[0], *known[2:]]
+    if face.get("identity_id"):
+        identity_id = str(face["identity_id"])
+        # Linking keeps different names on different tracks, so there is only ever one here.
+        track["matches"][identity_id] = track["matches"].get(identity_id, 0) + 1
+        track["identity_id"] = identity_id
+        track["display_name"] = face.get("display_name") or track["display_name"]
+        track["max_similarity"] = max(track["max_similarity"], float(face.get("similarity") or 0.0))
 
 
 def record_frame_faces(
@@ -242,11 +348,21 @@ def record_frame_faces(
     faces: list[dict[str, Any]],
     ttl_seconds: int,
     iou_threshold: float = 0.25,
-    emb_threshold: float = 0.55,
+    emb_threshold: float = 0.40,
+    idle_seconds: int = 60,
+    max_frames: int | None = None,
+    min_matches: int = 1,
+    partition: int | None = None,
 ) -> VisitAggregate:
     """Merge one frame's face match rows into the visit aggregate (with tracking)."""
     visit_id = visit_id.strip()
-    agg = store.load(visit_id)
+    agg = store.load(device_id, visit_id)
+    if agg is not None and agg.finalized and request_id not in agg.request_ids:
+        # A visit closed for being full goes on in a new one, whatever the device's clock says.
+        # After any other ending, a much later frame means the device reused its visit_id.
+        was_full = max_frames is not None and agg.frame_count >= max_frames
+        if was_full or timestamp_ms > agg.last_ts_ms + idle_seconds * 1000:
+            agg = None
     if agg is None:
         agg = VisitAggregate(
             visit_id=visit_id,
@@ -254,112 +370,153 @@ def record_frame_faces(
             camera_name=camera_name,
             location=location,
         )
-    if agg.finalized:
-        return agg
+    if agg.finalized or request_id in agg.request_ids:
+        return agg  # late frame, or a retry of a frame that is already counted
 
-    if request_id not in agg.request_ids:
-        agg.frame_count += 1
-        agg.request_ids.append(request_id)
-        if s3_key:
-            agg.s3_keys.append(s3_key)
+    agg.frame_count += 1
+    agg.request_ids.append(request_id)
+    if s3_key:
+        agg.s3_keys.append(s3_key)
 
-    agg.device_id = device_id
+    agg.partition = partition
+    agg.min_matches = min_matches
     agg.camera_name = camera_name
     if location is not None:
         agg.location = location
     agg.last_ts_ms = max(agg.last_ts_ms, timestamp_ms)
 
     unknown_in_frame = 0
-    for face in faces:
-        track_id = _assign_track(
-            agg, face, iou_threshold=iou_threshold, emb_threshold=emb_threshold,
-        )
-        _update_track(agg, track_id, face)
-
-        if face.get("matched") and face.get("identity_id"):
+    track_ids = _assign_tracks(
+        agg, faces, timestamp_ms=timestamp_ms, iou_threshold=iou_threshold, emb_threshold=emb_threshold,
+    )
+    for face, track_id in zip(faces, track_ids, strict=True):
+        if track_id is not None:
+            _update_track(agg, track_id, face, timestamp_ms=timestamp_ms)
+        if not _is_readable(face):
+            agg.unclear_face_sightings += 1
+        elif face.get("identity_id"):
             iid = str(face["identity_id"])
-            sim = float(face.get("similarity") or 0.0)
-            entry = agg.identities.get(iid) or {
-                "identity_id": iid,
-                "display_name": str(face.get("display_name") or ""),
-                "max_similarity": sim,
-                "hits": 0,
-                "track_id": track_id,
-            }
-            entry["hits"] = int(entry.get("hits") or 0) + 1
-            entry["max_similarity"] = max(float(entry.get("max_similarity") or 0.0), sim)
+            entry = agg.identities.setdefault(
+                iid, {"identity_id": iid, "display_name": "", "max_similarity": 0.0, "hits": 0},
+            )
+            entry["hits"] += 1
+            entry["max_similarity"] = max(entry["max_similarity"], float(face.get("similarity") or 0.0))
             entry["track_id"] = track_id
-            if face.get("display_name"):
-                entry["display_name"] = str(face["display_name"])
-            agg.identities[iid] = entry
+            entry["display_name"] = str(face.get("display_name") or entry["display_name"])
         else:
             unknown_in_frame += 1
 
+    agg.face_frames += any(_is_readable(face) for face in faces)
     agg.unknown_face_sightings += unknown_in_frame
     agg.max_unknowns_in_one_frame = max(agg.max_unknowns_in_one_frame, unknown_in_frame)
-    store.save(agg, ttl_seconds=ttl_seconds)
+    store.save(agg, ttl_seconds=max(ttl_seconds, OPEN_VISIT_TTL_SECONDS))
     return agg
 
 
 def mark_finalized(store: VisitStore, aggregate: VisitAggregate, *, ttl_seconds: int) -> VisitAggregate:
     aggregate.finalized = True
-    # Drop embeddings from Redis once the visit is closed (event metadata never stores them).
-    for track in aggregate.tracks.values():
-        track.pop("embedding", None)
+    # Only needed until the event is saved, and no names or faces should be kept without need.
+    aggregate.tracks, aggregate.identities = {}, {}
     store.save(aggregate, ttl_seconds=ttl_seconds)
     return aggregate
 
 
+def _named_by(track: dict[str, Any]) -> tuple[str | None, int]:
+    """Who this track is, if enough of it matched, and in how many frames."""
+    identity_id = track.get("identity_id")
+    hits, looks = int(track["matches"].get(identity_id, 0)), int(track.get("clear_hits") or 0)
+    if identity_id and (2 * hits > looks or (hits >= 2 and hits >= MIN_NAMED_SHARE * looks)):
+        return identity_id, hits
+    return None, 0
+
+
+def _remove_person(visit: VisitAggregate, identity_id: str) -> None:
+    visit.identities.pop(identity_id, None)
+    for track_id, track in list(visit.tracks.items()):
+        if _named_by(track)[0] == identity_id:
+            del visit.tracks[track_id]
+            continue
+        # Somebody else, who was mistaken for this person in a few frames.
+        track["matches"].pop(identity_id, None)
+        if track.get("identity_id") == identity_id:
+            track.update(identity_id=None, display_name=None, max_similarity=0.0)
+
+
+def confirmed_identities(aggregate: VisitAggregate) -> list[dict[str, Any]]:
+    """People recognised often enough to put their name on the visit, most seen first."""
+    # A visit with a single readable frame can only ever offer one match.
+    needed = min(aggregate.min_matches, max(1, aggregate.face_frames))
+    evidence: dict[str | None, int] = {}
+    for track in aggregate.tracks.values():
+        identity_id, hits = _named_by(track)
+        evidence[identity_id] = evidence.get(identity_id, 0) + hits
+    confirmed = [e for e in aggregate.identities.values() if evidence.get(e["identity_id"], 0) >= needed]
+    return sorted(confirmed, key=lambda e: (e["hits"], e["max_similarity"]), reverse=True)
+
+
+def possible_identities(aggregate: VisitAggregate) -> list[dict[str, Any]]:
+    """People who matched, but not often enough to be sure."""
+    confirmed = {e["identity_id"] for e in confirmed_identities(aggregate)}
+    return [e for e in aggregate.identities.values() if e["identity_id"] not in confirmed]
+
+
 def primary_identity(aggregate: VisitAggregate) -> tuple[str | None, float | None, str | None]:
-    """Return (identity_id, max_similarity, display_name) for the strongest known face."""
-    if not aggregate.identities:
+    """Return (identity_id, max_similarity, display_name) for the confirmed person seen most."""
+    confirmed = confirmed_identities(aggregate)
+    if not confirmed:
         return None, None, None
-    best = max(aggregate.identities.values(), key=lambda e: float(e.get("max_similarity") or 0.0))
-    return (
-        str(best.get("identity_id")) if best.get("identity_id") else None,
-        float(best.get("max_similarity") or 0.0),
-        str(best.get("display_name") or "") or None,
-    )
+    best = confirmed[0]
+    return best["identity_id"], best["max_similarity"], best["display_name"] or None
 
 
 def tracks_for_event(aggregate: VisitAggregate) -> list[dict[str, Any]]:
     """Public track rows for event/notify metadata (no embeddings)."""
-    rows: list[dict[str, Any]] = []
-    for track in sorted(aggregate.tracks.values(), key=lambda t: str(t.get("track_id") or "")):
-        rows.append(
-            {
-                "track_id": track.get("track_id"),
-                "identity_id": track.get("identity_id"),
-                "display_name": track.get("display_name"),
-                "max_similarity": track.get("max_similarity"),
-                "hits": track.get("hits"),
-                "last_bbox": track.get("last_bbox") or [],
-            }
-        )
-    return rows
+    confirmed = {e["identity_id"] for e in confirmed_identities(aggregate)}
+    return [
+        {
+            "track_id": track.get("track_id"),
+            "identity_id": track.get("identity_id"),
+            "display_name": track.get("display_name"),
+            "confirmed": _named_by(track)[0] in confirmed,
+            "max_similarity": track.get("max_similarity"),
+            "hits": track.get("hits"),
+            "last_bbox": track.get("last_bbox") or [],
+        }
+        for track in sorted(aggregate.tracks.values(), key=lambda t: int(str(t["track_id"])[1:]))
+    ]
 
 
 def unknown_track_count(aggregate: VisitAggregate) -> int:
-    return sum(1 for t in aggregate.tracks.values() if not t.get("identity_id"))
+    """Distinct people without a confirmed name."""
+    return sum(1 for row in tracks_for_event(aggregate) if not row["confirmed"])
 
 
 def visit_summary(aggregate: VisitAggregate) -> str:
-    names = [
-        str(e.get("display_name") or e.get("identity_id") or "known")
-        for e in sorted(
-            aggregate.identities.values(),
-            key=lambda x: float(x.get("max_similarity") or 0.0),
-            reverse=True,
-        )
-    ]
-    unknown = unknown_track_count(aggregate)
-    if unknown == 0:
-        unknown = aggregate.max_unknowns_in_one_frame
+    return summary_text(
+        aggregate.camera_name,
+        {
+            "identities": confirmed_identities(aggregate),
+            "possible_identities": possible_identities(aggregate),
+            "unknown_track_count": unknown_track_count(aggregate),
+            "unclear_face_sightings": aggregate.unclear_face_sightings,
+        },
+    )
+
+
+def summary_text(camera_name: str | None, visit: dict[str, Any]) -> str:
+    """One line about a visit, from the fields that its event stores."""
+    def name(entry: dict[str, Any]) -> str:
+        return str(entry.get("display_name") or entry["identity_id"])
+
+    names = [name(e) for e in visit.get("identities") or []]
+    unknown = visit.get("unknown_track_count") or 0
     parts: list[str] = []
     if names:
         parts.append(" and ".join(names) if len(names) <= 3 else f"{', '.join(names[:3])} +{len(names) - 3} more")
     if unknown:
-        parts.append(f"{unknown} unknown" if unknown == 1 else f"{unknown} unknowns")
+        possible = ", ".join(name(e) for e in visit.get("possible_identities") or [])
+        parts.append(f"{unknown} unknown{'' if unknown == 1 else 's'}" + (f" (possibly {possible})" if possible else ""))
     if not parts:
-        return f"Visit at {aggregate.camera_name} (no faces)"
-    return f"{' and '.join(parts)} at {aggregate.camera_name}"
+        what = "somebody, face not clear enough" if visit.get("unclear_face_sightings") else "no faces"
+        return f"Visit at {camera_name} ({what})"
+    return f"{' and '.join(parts)} at {camera_name}"

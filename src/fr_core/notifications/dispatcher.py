@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import uuid
 from dataclasses import dataclass
@@ -35,7 +34,7 @@ class LogNotificationDispatcher:
             extra={
                 "destination": destination,
                 "provider_message_id": message_id,
-                "payload": json.dumps(payload, default=str),
+                "payload": payload,
             },
         )
         return DispatchResult(provider_message_id=message_id, channel=NotificationChannel.LOG)
