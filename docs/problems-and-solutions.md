@@ -1,6 +1,6 @@
 # Problems faced and solutions (by stage)
 
-This document records **real issues** encountered while building Stages 0–8 locally: symptoms, root causes, fixes, and how to avoid recurrence. It complements [Troubleshooting](troubleshooting.md) (quick lookup) with **implementation history**.
+This document records **real issues** encountered while building Stages 0–8 locally, and in the reviews after that: symptoms, root causes, fixes, and how to avoid recurrence. It complements [Troubleshooting](troubleshooting.md) (quick lookup) with **implementation history**.
 
 For gates and design intent per stage, see [Stage reference](stages/README.md).
 
@@ -376,13 +376,203 @@ Cross-cutting review of ingest, worker, embeddings, voting, and registration (20
 | No HNSW/IVFFlat on embeddings | Exact cosine search; OK for small galleries |
 | Kafka sync commit per message | Intentional at-least-once |
 | Real FCM/SMS/webhook notify | Deferred (log stub only) |
-| CSRF on tools register | Mitigated by tools gate + private URL expectation |
+| CSRF on tools register | Fixed later: [number 10](#10-other-websites-could-register-faces) of the next review |
 
 ### CI: Stage 4 test hardcoded Postgres `:5432`
 
 **Symptom:** Integration failed with connection refused after Compose mapped host **5433**.
 
 **Fix:** Test uses `get_settings().database_url`.
+
+---
+
+## Review of December 2026 — missed visitors, face data and reliability
+
+A file-by-file review of the finished pipeline found 19 problems. Most made visitors go missing or get the wrong name **without any error**. The numbers are those of the review. All are fixed, except that number 9 is only fixed in part. Tests are named where they guard the fix.
+
+### Visitors missed or misreported
+
+#### 1. One bad upload stopped all recognition
+
+**Symptom:** After a frame with a 120-character `visit_id`, or a tiny JPEG claiming to be 65000×65000 pixels, the worker exited. After a restart it read the same message and exited again.
+
+**Root cause:** Any processing error ended the worker before the Kafka offset was committed. There was no difference between an outage, which passes, and a frame that can never be processed.
+
+**Fix:** The API refuses over-long fields (`422`) and JPEGs above 100 megapixels (`415`). The worker retries outages for `WORKER_RETRY_SECONDS`, and copies a frame that can never work to `frames.failed` and moves on (`src/fr_worker/errors.py`, `worker.py`).
+
+**Tests:** `test_bad_frame_is_set_aside_and_next_frame_processed`, `test_worker_skips_a_bad_frame_and_processes_the_next`.
+
+#### 3. Visits disappeared or got somebody else's result
+
+**Symptom:** A visit without `visit_end` never led to an event. A visit whose database commit failed was skipped on retry. A reused `visit_id`, even from another camera, returned the old result: a stranger was reported as "Alice".
+
+**Root cause:** An open visit only lived in Redis and expired there. It was marked as finished *before* the commit. Its Redis key was the `visit_id` alone.
+
+**Fix:** Quiet visits are closed after `VISIT_IDLE_TIMEOUT_SECONDS`. A visit is marked as finished only after the commit. Visits are kept per device, and their event is named after their first frame (`src/fr_core/visit/aggregate.py`).
+
+**Tests:** `test_quiet_visit_is_closed_once`, `test_failed_commit_does_not_lose_the_visit`, `test_same_visit_id_on_two_devices_stays_separate`.
+
+#### 4. Only the largest face counted
+
+**Symptom:** A registered person standing behind a stranger led to an "unknown" event.
+
+**Root cause:** All faces were matched, but only the largest one took part in voting.
+
+**Fix:** Every face votes, and each person gets an event of their own (`src/fr_core/voting/engine.py`).
+
+**Tests:** `test_person_behind_a_stranger_is_recognised`, `test_group_photo_reports_each_person_once`.
+
+#### 5. All strangers counted as one person
+
+**Symptom:** A second stranger within 60 seconds was not reported.
+
+**Root cause:** Votes and cooldown used one shared key for everybody unknown.
+
+**Fix:** Strangers are told apart by their faces. Faces too unclear to compare are counted apart from them.
+
+**Tests:** `test_unclear_faces_are_counted_apart_from_strangers`, `test_everyone_in_a_group_is_found_and_told_apart`.
+
+#### 6. One matching frame named a whole visit
+
+**Symptom:** Nine frames of a stranger and one that happened to match Alice were recorded as a visit by Alice.
+
+**Root cause:** The best match of any frame became the name of the visit.
+
+**Fix:** A name needs `VISIT_MIN_MATCHES` frames. Weaker matches are listed in `possible_identities`.
+
+**Tests:** `test_one_match_does_not_name_a_visit`, `test_visit_is_not_named_after_one_frame`.
+
+#### 7. Only the first 15 seconds of a video were checked
+
+**Symptom:** Somebody who appeared later in a clip was missed, without a warning.
+
+**Root cause:** Sampling ran at 2 frames a second and stopped at 30 frames.
+
+**Fix:** The samples are spread over the whole clip. Damaged clips get a `warning` (`src/fr_ingest/video.py`).
+
+**Tests:** `test_long_clip_is_covered_to_the_end`, `test_video_that_stops_early_is_reported`.
+
+### Registration
+
+#### Registration answered 500 after saving the person
+
+**Symptom:** The person was stored, but the page showed an error.
+
+**Root cause:** The success log passed a field called `created`, a name that Python's logging reserves.
+
+**Fix:** The field has another name.
+
+**Test:** `test_register_succeeds_with_info_logging`.
+
+#### 8. Registering an existing name replaced that person's face
+
+**Symptom:** Two people called Alex could not both be registered; the second took over the first one's entry.
+
+**Root cause:** Registration looked people up by name and overwrote their one photo.
+
+**Fix:** The face has to fit the name. Otherwise the answer is `409` with a `code`, and `separate_person` registers somebody new (`src/fr_core/embeddings/registration.py`).
+
+**Tests:** `test_same_name_never_replaces_another_persons_face`, `test_two_registrations_at_once_do_not_both_take_the_name`.
+
+#### 9. Photos can fool it, and one reference photo per person (fixed in part)
+
+**Symptom:** A poor reference photo made somebody hard to recognise. A printed photo of a registered person is recognised as that person.
+
+**Root cause:** The quality score was stored but never used to judge a photo, there was room for one photo per person, and there is no liveness check.
+
+**Fix:** Up to `IDENTITY_MAX_PHOTOS` photos per person (migration `20261218_0004`), and unsuitable ones are refused with the reason (`src/fr_core/embeddings/quality.py`).
+
+**Still open:** There is no liveness check, so **a match must not unlock anything**. See [Liveness detection](future/liveness-detection.md).
+
+**Tests:** `test_poor_reference_photos_are_refused`, `test_photos_survive_downgrade_and_upgrade`.
+
+### Security and privacy
+
+#### 2. Database, photos and queue were open to the network
+
+**Symptom:** Other computers on the same network could have reached them.
+
+**Root cause:** Compose published all ports on every network interface, with default passwords and none for Redis.
+
+**Fix:** All ports are published on `127.0.0.1` (`infra/docker-compose.yml`). This is checked by `tests/unit/test_compose_ports.py`.
+
+#### 10. Other websites could register faces
+
+**Symptom:** A page open in a browser on the same computer could send a registration to the app.
+
+**Root cause:** Without sign-in, nothing checked where a request came from.
+
+**Fix:** Requests from other websites get `403`, and pages without sign-in only work under local names and `TRUSTED_HOSTS` (`src/fr_ingest/guard.py`). Cameras and `curl` are not affected.
+
+**Tests:** `test_other_websites_cannot_send_anything`, `test_a_foreign_domain_pointed_at_this_machine_gets_nothing`.
+
+#### 11. Face data was never deleted
+
+**Symptom:** Photos were kept forever, and a removed person's face data stayed in the database.
+
+**Root cause:** The bucket had no expiry, and removing somebody only changed their status.
+
+**Fix:** Photos expire after `FRAME_RETENTION_DAYS`. `DELETE /identities/{id}` deletes the face data, and `?erase=true` also the photos and the name in the history (`src/fr_core/retention.py`, `src/fr_core/embeddings/erasure.py`). Migration `20261218_0005` deletes the face data of people removed earlier; this cannot be undone.
+
+**Not covered:** log files, backups, old MLflow runs, and photos in which the person was not recognised (those expire).
+
+**Tests:** `test_erasing_a_person_removes_every_trace`, `test_photo_expiry_is_set_in_the_object_store`.
+
+#### 12. Any signed-in device could read another device's results
+
+**Root cause:** The `device_id` in a token was only checked for uploads.
+
+**Fix:** Such a token only sees its own device; other results look pending. A token *without* `device_id` still sees everything.
+
+**Test:** `test_signed_in_devices_cannot_read_each_others_results`.
+
+### Reliability and monitoring
+
+| # | Symptom | Root cause | Fix | Guarded by |
+| - | ------- | ---------- | --- | ---------- |
+| 13 | Notification logs did not say who or where | The log formatter only wrote five known fields | All extra fields are written | `test_notification_log_says_who_and_where` |
+| 14 | A slow upload froze the whole API | Storing, queueing and video decoding ran in the event loop | They run in threads of their own | `test_a_stuck_upload_does_not_stop_the_api` |
+| 15 | A huge video filled the memory before it was refused | The size was checked after reading the file | Refused with `413` from the announced size, or while it arrives | `test_large_bodies_are_refused_before_they_are_read` |
+| 16 | Metrics grew with every result ID | The full path was used as a label | The route is used, and at most 100 devices | `test_metrics_do_not_grow_with_ids` |
+| 17 | `/healthz` always said "ok" | It checked nothing | It checks database, Redis, queue and storage; `503` names what is down | `test_health_names_what_is_down` |
+| 18 | No event ever, with settings such as more votes than the window holds | Settings were not checked against each other | Refused at startup with the reason | `test_settings_that_cannot_work_are_refused` |
+| 19 | `500` for a non-English character in the admin token | The token was compared as text, which only works for ASCII | Compared as bytes | `test_admin_token_with_any_characters` |
+
+### Problems in the fixes themselves
+
+Independent reviews and repeated testing found these before they were released:
+
+| Problem | Root cause | Fix |
+| ------- | ---------- | --- |
+| The first photo after a pause took up to 20 seconds | Redpanda advertised `localhost`, which can mean IPv6, where nothing listened after ports were limited to `127.0.0.1` | It advertises `127.0.0.1`; `.env` needs `KAFKA_BROKERS=127.0.0.1:19092` |
+| An erased name came back | The worker, or a second erasure, saved a result it had read before | Postgres locks make them wait for each other (`src/fr_core/db/locks.py`) |
+| A photo added during a deletion survived it | Adding and deleting did not wait for each other | Both take the registration lock |
+| Erasing one person could erase somebody else's whole visit | A weak, merely *possible* match counted as that person's visit | Only that person's own faces are removed from such a visit |
+| People removed before the update kept their face data | Only new deletions were covered | Migration `20261218_0005` |
+| Our own page was refused behind a proxy | The proxy changed the `Host` header | `TRUSTED_HOSTS` is also compared with the `Origin` |
+| Many health checks could hold up uploads | They all waited for one check that hung | Callers get the previous result meanwhile |
+
+### Tests that passed for the wrong reason
+
+#### Unit tests passed locally and failed in CI
+
+**Symptom:** Five unit tests failed on GitHub with missing settings.
+
+**Root cause:** Locally they read the developer's `.env`. CI has none.
+
+**Fix:** Unit tests ignore `.env` and the settings of the shell (`tests/unit/conftest.py`).
+
+**Prevention:** Try CI problems in a copy made with `git archive`, which has no `.env`.
+
+#### Some tests never ran in CI, or proved nothing
+
+- Three database tests were skipped in CI, because they looked for `DATABASE_URL` in the shell, and CI only has it in `.env`. They now use the settings.
+- Two monitoring tests had no `unit` or `integration` marker, so CI never selected them. A test without a marker is now an error (`tests/conftest.py`).
+- The failure drills passed when the worker crashed, and never checked that it recovered. Now they do (`src/fr_e2e/drills.py`).
+
+### Found by the load test
+
+Stopping a worker held up recognition for about 45 seconds. The problem, its cause, the fix and the measurements are in the [load test report](../loadtest/REPORT.md#problem-found-and-fixed-recognition-stopped-for-45-seconds-when-a-worker-stopped).
 
 ---
 
@@ -419,6 +609,21 @@ Cross-cutting review of ingest, worker, embeddings, voting, and registration (20
 | 7 | Event insert race | SAVEPOINT + reselect |
 | * | Stale docs | Stage + reference doc pass |
 | * | Cached settings in tests | `get_settings.cache_clear()` |
+| 1 | Services open to the network | Ports on `127.0.0.1` only |
+| 3 | 500 after registering | No reserved name in the log fields |
+| 3 | Name took over another person's face | Face must fit the name, else `409` |
+| 3 | Only 15 s of a video checked | Samples spread over the whole clip |
+| 3 | Other websites could register faces | `guard.py`, `TRUSTED_HOSTS` |
+| 3 | Result readable by other devices | `device_id` claim checked on reading |
+| 3 | Upload froze the API | Upload threads |
+| 3 | Health check always ok | Checks all four services |
+| 4 | Bad frame stopped the worker | `frames.failed`, retry of outages only |
+| 4 | 45 s without results after a worker stopped | Leaves the group on SIGTERM; session 10 s |
+| 5 | Face data never deleted | Expiry, `DELETE`, `?erase=true` |
+| 6 | Only the largest face voted | Every face votes |
+| 6 | Strangers counted as one | Told apart by their faces |
+| 6 | Visits lost, mixed up or misnamed | Idle timeout, per device, `VISIT_MIN_MATCHES` |
+| * | Unit tests read the local `.env` | `tests/unit/conftest.py` |
 
 ---
 

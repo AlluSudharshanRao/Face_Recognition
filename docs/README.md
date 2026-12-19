@@ -37,6 +37,7 @@ Reference PDFs and Word sources live under [references/](references/README.md).
 | [Technical reference](reference/README.md) | Reference | HTTP API, Kafka, Redis, audit, S3 |
 | [Troubleshooting](troubleshooting.md) | How-to | Common local dev issues |
 | [Problems and solutions](problems-and-solutions.md) | Explanation | Issues faced per stage and how they were fixed |
+| [Load test report](../loadtest/REPORT.md) | Reference | How many cameras it handles, and what the load test found |
 | [Feedback and retraining (planned)](future/feedback-and-retraining.md) | Plan | Future feedback API, re-embedding, and retrain pipeline |
 | [Liveness detection (planned)](future/liveness-detection.md) | Plan | Telling a live face from a photo; why a match must not unlock anything yet |
 | [Multi-identity video](future/multi-identity-video.md) | Explanation | Design + status for multi-person visit / clip ingest |

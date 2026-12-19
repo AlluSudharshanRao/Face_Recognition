@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Registration:** `POST /identities/register` and `/tools/register` no longer return 500 after saving the person
 - **Worker:** one unprocessable frame no longer stops the worker for good; it is copied to `frames.failed` and skipped. Outages are retried (`WORKER_RETRY_SECONDS`)
 - **Ingest:** over-long `device_id`, `camera_name`, `location` and `visit_id` are rejected with 422, and JPEGs above 100 megapixels with 415
+- **Worker:** stopping or restarting it no longer holds up recognition for about 45 seconds: on SIGTERM it finishes the frame and hands its cameras over. After a crash, another worker takes over after about 10 seconds
 - **Visits:** a visit without `visit_end` is finalized after `VISIT_IDLE_TIMEOUT_SECONDS` instead of vanishing; a failed database commit no longer loses the event; visits are scoped per device, and a reused `visit_id` gets its own event (`request_id` is now `visit:{first frame request_id}`)
 
 - **Voting:** every face in a frame counts, not only the largest, and each person gets their own event; a second stranger is reported while the first is on cooldown. A name that matched too rarely is passed on as `possible_identities` of an unknown event
@@ -50,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Registration API:** `POST /identities/register`, list/enroll/deactivate under `/identities` with `ADMIN_API_TOKEN`
 - **Ingest match result:** optional `wait_seconds` on `POST /ingest/frame` and `GET /ingest/result/{request_id}`
 - **Embeddings:** Optional InsightFace backend (`EMBEDDING_BACKEND=insightface`, `pip install -e ".[ml]"`); pgvector dim widened to 512; deterministic stub remains CI default
+- **Load test:** Locust cameras against a throw-away copy of the app, with checks for lost, repeated and misnamed photos ([loadtest](loadtest/README.md), [results](loadtest/REPORT.md))
+- **Docs:** all problems of the December 2026 review with cause, fix and test ([problems and solutions](docs/problems-and-solutions.md#review-of-december-2026--missed-visitors-face-data-and-reliability))
 - **Docs:** Registration expose guide (LAN + Cloudflare Tunnel), HTTP API identities section, getting-started/config/stages aligned; [register identities](docs/how-to/register-identities.md)
 - **Multi-face stills (Phase 1):** `embed_all()` on embedders; worker matches up to `EMBED_MAX_FACES_PER_FRAME` faces per JPEG; ingest result includes `faces` / `face_count` (primary fields unchanged for voting)
 - **Visit sessions (Phase 2):** optional `visit_id` / `visit_end` on `POST /ingest/frame`; Redis visit aggregate; one `visit:{id}` event + notify; `GET /ingest/visit/{visit_id}`
