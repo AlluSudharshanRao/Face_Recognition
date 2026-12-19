@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Worker:** one unprocessable frame no longer stops the worker for good; it is copied to `frames.failed` and skipped. Outages are retried (`WORKER_RETRY_SECONDS`)
 - **Ingest:** over-long `device_id`, `camera_name`, `location` and `visit_id` are rejected with 422, and JPEGs above 100 megapixels with 415
 - **Worker:** stopping or restarting it no longer holds up recognition for about 45 seconds: on SIGTERM it finishes the frame and hands its cameras over. After a crash, another worker takes over after about 10 seconds
+- **Worker:** it no longer stops after the computer slept or the queue was briefly unreachable, but reconnects and goes on
 - **Visits:** a visit without `visit_end` is finalized after `VISIT_IDLE_TIMEOUT_SECONDS` instead of vanishing; a failed database commit no longer loses the event; visits are scoped per device, and a reused `visit_id` gets its own event (`request_id` is now `visit:{first frame request_id}`)
 
 - **Voting:** every face in a frame counts, not only the largest, and each person gets their own event; a second stranger is reported while the first is on cooldown. A name that matched too rarely is passed on as `possible_identities` of an unknown event

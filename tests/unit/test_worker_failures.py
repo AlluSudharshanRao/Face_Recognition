@@ -13,6 +13,7 @@ import pytest
 import redis.exceptions as redis_exc
 import sqlalchemy.exc as sa_exc
 from botocore.exceptions import NoCredentialsError, ClientError, EndpointConnectionError
+from confluent_kafka import KafkaError, KafkaException
 
 from fr_core.schemas import FrameIncomingMessage
 from fr_worker import __main__ as worker_main
@@ -71,6 +72,14 @@ class _Message:
         return 0
 
 
+class _QueueProblem:
+    def __init__(self, code: int) -> None:
+        self.code = code
+
+    def error(self) -> KafkaError:
+        return KafkaError(self.code)
+
+
 class _Producer:
     def __init__(self, error: Any = None) -> None:
         self.error = error
@@ -93,14 +102,24 @@ class _Stop(threading.Event):
 
 def _run(
     monkeypatch: pytest.MonkeyPatch, process: Any, producer: _Producer, *, retry_seconds: int = 60,
-    stop: threading.Event | None = None, max_messages: int | None = 1,
+    stop: threading.Event | None = None, max_messages: int | None = 1, problem: int | None = None,
+    commit_errors: tuple[int, ...] = (),
 ) -> tuple[list[str], Any]:
     """Run the worker over frames "first" and "second"; return (committed ids, error raised)."""
-    messages = [_Message("first"), _Message("second")]
+    messages: list[Any] = [_Message("first"), _Message("second")]
+    if problem is not None:
+        messages.insert(0, _QueueProblem(problem))
+    refusals = list(commit_errors)
     committed: list[str] = []
+
+    def commit(message: _Message, asynchronous: bool) -> None:
+        if refusals:
+            raise KafkaException(KafkaError(refusals.pop()))
+        committed.append(message.frame.request_id)
+
     consumer = MagicMock()
     consumer.poll.side_effect = lambda _t: messages.pop(0) if messages else None
-    consumer.commit.side_effect = lambda message, asynchronous: committed.append(message.frame.request_id)
+    consumer.commit.side_effect = commit
     settings = SimpleNamespace(
         log_level="INFO",
         metrics_enabled=False,
@@ -232,3 +251,28 @@ def test_stop_signal_is_passed_on_and_a_second_one_is_final(monkeypatch: pytest.
     monkeypatch.setattr(worker_main, "run", run)
     worker_main.main()
     assert len(handlers) == 2
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("code", [KafkaError._MAX_POLL_EXCEEDED, KafkaError._TRANSPORT])
+def test_worker_goes_on_after_the_computer_slept(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
+    committed, error = _run(monkeypatch, lambda *_a, **_k: None, _Producer(), problem=code)
+    assert (error, committed) == (None, ["first"])
+
+
+@pytest.mark.unit
+def test_worker_goes_on_when_a_finished_frame_is_no_longer_its_own(monkeypatch: pytest.MonkeyPatch) -> None:
+    committed, error = _run(
+        monkeypatch, lambda *_a, **_k: None, _Producer(), max_messages=2,
+        commit_errors=(KafkaError.UNKNOWN_MEMBER_ID,),
+    )
+    assert (error, committed) == (None, ["second"])
+
+
+@pytest.mark.unit
+def test_lasting_queue_problems_stop_the_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    for problem in ({"problem": KafkaError.UNKNOWN_TOPIC_OR_PART},
+                    {"commit_errors": (KafkaError.GROUP_AUTHORIZATION_FAILED,)}):
+        committed, error = _run(monkeypatch, lambda *_a, **_k: None, _Producer(), **problem)
+        assert isinstance(error, KafkaException)
+        assert committed == []

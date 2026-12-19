@@ -36,7 +36,7 @@ from fr_core.voting.factory import build_voter
 from fr_core.voting.types import SeenFace, VoteDecision, VoteResult
 from fr_worker import db
 from fr_worker.deps import build_consumer, build_producer, get_app_settings, get_s3_client
-from fr_worker.errors import describe_error, is_retryable
+from fr_worker.errors import describe_error, is_retryable, is_temporary_queue_error
 from fr_worker.events import persist_committed_event, persist_visit_event
 from fr_ingest.logging_setup import configure_logging
 from fr_core.observability.metrics import (
@@ -686,6 +686,16 @@ def _caught_up_partitions(consumer: Consumer) -> set[int]:
     return caught_up
 
 
+def _commit(consumer: Consumer, msg: Message) -> None:
+    """Mark a message as done. If that fails, it may be read again, which repeats nothing."""
+    try:
+        consumer.commit(message=msg, asynchronous=False)
+    except KafkaException as exc:
+        if not is_temporary_queue_error(exc.args[0]):
+            raise
+        logger.warning("could not mark a frame as done (%s); it may be read again", exc.args[0])
+
+
 def _sweep_idle_visits(
     consumer: Consumer, *, settings: AppSettings, visit_store: VisitStore, dispatcher: NotificationDispatcher,
 ) -> None:
@@ -767,7 +777,10 @@ def run(
                 continue
 
             if msg.error():
-                raise KafkaException(msg.error())
+                if not is_temporary_queue_error(msg.error()):
+                    raise KafkaException(msg.error())
+                logger.warning("queue problem (%s); reconnecting", msg.error())
+                continue
 
             try:
                 payload = json.loads(msg.value())
@@ -775,12 +788,12 @@ def run(
             except (ValueError, TypeError):
                 logger.warning("skipping malformed kafka message")
                 record_worker_skipped(settings)
-                consumer.commit(message=msg, asynchronous=False)
+                _commit(consumer, msg)
                 continue
 
             if request_id_filter and incoming.request_id != request_id_filter:
                 record_worker_skipped(settings)
-                consumer.commit(message=msg, asynchronous=False)
+                _commit(consumer, msg)
                 continue
 
             try:
@@ -806,9 +819,9 @@ def run(
                 )
                 _set_aside(msg, incoming, exc, settings=settings, producer=producer)
                 record_worker_skipped(settings)
-                consumer.commit(message=msg, asynchronous=False)
+                _commit(consumer, msg)
                 continue
-            consumer.commit(message=msg, asynchronous=False)
+            _commit(consumer, msg)
             record_worker_processed(incoming.device_id, settings)
             processed += 1
             logger.info(

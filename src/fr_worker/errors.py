@@ -5,6 +5,7 @@ from __future__ import annotations
 import redis.exceptions as redis_exc
 import sqlalchemy.exc as sa_exc
 from botocore.exceptions import BotoCoreError, ClientError
+from confluent_kafka import KafkaError
 
 # Failures that would hit every message, so skipping the current one would lose good frames:
 # dependencies that are down, or a deployment problem such as a missing table.
@@ -20,6 +21,29 @@ _OUTAGE_ERRORS = (
     BotoCoreError,
 )
 _MISSING_OBJECT_CODES = {"NoSuchKey", "404"}
+
+# The Kafka client reconnects and rejoins its group by itself after these. They are usual after the
+# computer slept or the broker restarted. Others, such as a missing topic, need somebody to act.
+_TEMPORARY_QUEUE_ERRORS = {
+    KafkaError._MAX_POLL_EXCEEDED,
+    KafkaError._ASSIGNMENT_LOST,
+    KafkaError._TRANSPORT,
+    KafkaError._ALL_BROKERS_DOWN,
+    KafkaError._TIMED_OUT,
+    KafkaError._WAIT_COORD,
+    KafkaError.ILLEGAL_GENERATION,
+    KafkaError.UNKNOWN_MEMBER_ID,
+    KafkaError.REBALANCE_IN_PROGRESS,
+    KafkaError.NOT_COORDINATOR,
+    KafkaError.COORDINATOR_NOT_AVAILABLE,
+    KafkaError.COORDINATOR_LOAD_IN_PROGRESS,
+    KafkaError.REQUEST_TIMED_OUT,
+}
+
+
+def is_temporary_queue_error(error: KafkaError) -> bool:
+    """True when the worker can simply go on reading."""
+    return error.code() in _TEMPORARY_QUEUE_ERRORS
 
 
 def is_retryable(exc: BaseException) -> bool:

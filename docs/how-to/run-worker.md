@@ -51,7 +51,7 @@ $env:WORKER_IDLE_TIMEOUT_S = "30"
 .\.venv\Scripts\python -m fr_worker
 ```
 
-Stop it with Ctrl+C, or with SIGTERM as `docker stop` and service managers do. It finishes the frame in progress and hands its cameras over, so a new worker continues within seconds. If it crashes or is killed, Kafka notices after 10 seconds. Nothing is lost either way.
+Stop it with Ctrl+C, or with SIGTERM as `docker stop` and service managers do. It finishes the frame in progress and hands its cameras over, so a new worker continues within seconds. If it crashes or is killed, Kafka notices after 10 seconds. Nothing is lost either way. After the computer slept, the worker reconnects and goes on by itself.
 
 ## Worker environment variables
 

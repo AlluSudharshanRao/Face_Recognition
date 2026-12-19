@@ -102,30 +102,89 @@ def test_visits_without_end_and_with_reused_ids_each_get_an_event(stack) -> None
     assert tuple(counts) == (3, 3)
 
 
+def _start_worker(group: str, setup: str = "") -> subprocess.Popen:
+    """Like python -m fr_worker, but without touching the expiry of real photos."""
+    program = (
+        "import fr_worker.worker as w; w.apply_frame_retention = lambda *_: None\n"
+        f"{setup}\nfrom fr_worker.__main__ import main; main()"
+    )
+    return subprocess.Popen([sys.executable, "-c", program], env={**os.environ, "WORKER_GROUP_ID": group})
+
+
+def _wait_for_result(client: TestClient, request_id: str, worker: subprocess.Popen) -> str:
+    deadline = time.monotonic() + 40
+    while (status := client.get(f"/ingest/result/{request_id}").json()["match_status"]) == "pending":
+        assert time.monotonic() < deadline and worker.poll() is None
+        time.sleep(0.1)
+    return status
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize(("how", "limit"), [(signal.SIGTERM, 12), (signal.SIGKILL, 22)])
-def test_another_worker_soon_takes_over(stack, how: signal.Signals, limit: float) -> None:
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows ends programs without a signal")
+@pytest.mark.parametrize(("how", "limit"), [("SIGTERM", 12), ("SIGKILL", 22)])
+def test_another_worker_soon_takes_over(stack, how: str, limit: float) -> None:
     """Kafka's default is to wait 45 seconds for a worker that left without a word."""
     suffix, _settings = stack
     group, device = f"pytest-{suffix}", f"dev-{suffix}"
     client = TestClient(create_app())
-    program = (  # like python -m fr_worker, but without touching the expiry of real photos
-        "import fr_worker.worker as w; w.apply_frame_retention = lambda *_: None\n"
-        "from fr_worker.__main__ import main; main()"
-    )
-    first = subprocess.Popen([sys.executable, "-c", program], env={**os.environ, "WORKER_GROUP_ID": group})
+    first = _start_worker(group)
     try:
-        before = _send(client, device, "before")
-        deadline = time.monotonic() + 40
-        while client.get(f"/ingest/result/{before}").json()["match_status"] == "pending":
-            assert time.monotonic() < deadline and first.poll() is None
-            time.sleep(0.1)
+        _wait_for_result(client, _send(client, device, "before"), first)
         stopped = time.monotonic()
-        first.send_signal(how)
-        assert first.wait(10) == (0 if how == signal.SIGTERM else -how)
+        number = getattr(signal, how)  # by name, because Windows has no SIGKILL
+        first.send_signal(number)
+        assert first.wait(10) == (0 if how == "SIGTERM" else -number)
     finally:
         first.kill()
     after = _send(client, device, "after")
     assert run_worker(max_messages=1, group_id=group, idle_timeout_s=40) == 1
     assert client.get(f"/ingest/result/{after}").json()["match_status"] == "unknown"
     assert time.monotonic() - stopped < limit
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot freeze a program with a signal")
+@pytest.mark.parametrize("during", ["process_incoming", "_sweep_idle_visits"])
+def test_worker_goes_on_after_being_frozen(stack, tmp_path, during: str) -> None:
+    """As when a laptop sleeps: the worker missed its deadlines, and lost its cameras meanwhile."""
+    suffix, settings = stack
+    device, started = f"dev-{suffix}", tmp_path / "started"
+    client = TestClient(create_app())
+    setup = f"""
+import pathlib, time
+from confluent_kafka import Consumer
+real, started = w.{during}, pathlib.Path({str(started)!r})
+def slow(*args, **kwargs):
+    if not started.exists():
+        started.touch()
+        time.sleep(2)
+    return real(*args, **kwargs)
+w.{during} = slow
+w.build_consumer = lambda settings, **_: Consumer({{  # limits short enough for a test
+    "bootstrap.servers": settings.kafka_brokers, "group.id": "pytest-{suffix}",
+    "auto.offset.reset": "earliest", "enable.auto.commit": False,
+    "session.timeout.ms": 6000, "max.poll.interval.ms": 6000,
+}})
+"""
+    worker = _start_worker(f"pytest-{suffix}", setup)
+    try:
+        before = _send(client, device, "before")
+        deadline = time.monotonic() + 40
+        while not started.exists():
+            assert time.monotonic() < deadline and worker.poll() is None
+            time.sleep(0.05)
+        worker.send_signal(signal.SIGSTOP)
+        time.sleep(10)
+        worker.send_signal(signal.SIGCONT)
+        for request_id in (before, _send(client, device, "after")):
+            assert _wait_for_result(client, request_id, worker) == "unknown"
+        worker.send_signal(signal.SIGTERM)
+        assert worker.wait(15) == 0
+    finally:
+        worker.kill()
+    with create_engine(settings.database_url).connect() as conn:
+        times_matched = conn.execute(
+            text("SELECT count(*) FROM audit_log WHERE request_id = :id "
+                 "AND stage = 'stage5.match' AND status = 'succeeded'"), {"id": before},
+        ).scalar_one()
+    assert times_matched == 1

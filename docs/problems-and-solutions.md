@@ -564,11 +564,33 @@ Independent reviews and repeated testing found these before they were released:
 
 **Prevention:** Try CI problems in a copy made with `git archive`, which has no `.env`.
 
+#### A new worker test stopped all unit tests on Windows
+
+**Symptom:** The unit job on GitHub failed before it ran a single test: `module 'signal' has no attribute 'SIGKILL'`. The integration job was skipped because of that.
+
+**Root cause:** The unit job runs on Windows, which has no `SIGKILL`. pytest loads every test file before it selects the unit tests, so one integration test was enough.
+
+**Fix:** The test looks the signal up by name when it runs, and is skipped on Windows (`tests/integration/test_failure_recovery.py`).
+
+**Prevention:** No code at the top level of a test file, including `parametrize`, may need a certain operating system.
+
 #### Some tests never ran in CI, or proved nothing
 
 - Three database tests were skipped in CI, because they looked for `DATABASE_URL` in the shell, and CI only has it in `.env`. They now use the settings.
 - Two monitoring tests had no `unit` or `integration` marker, so CI never selected them. A test without a marker is now an error (`tests/conftest.py`).
 - The failure drills passed when the worker crashed, and never checked that it recovered. Now they do (`src/fr_e2e/drills.py`).
+
+### Found while the app was running
+
+#### The worker stopped after the computer slept
+
+**Symptom:** A laptop slept for 15 minutes with its lid closed. The worker then ended with `_MAX_POLL_EXCEEDED`, and nobody was recognised until it was started again. No photo was lost.
+
+**Root cause:** While asleep, the worker misses its deadlines, and Kafka gives its cameras away. The Kafka client reports this once and rejoins by itself, but the worker treated every report as fatal. The same would have happened after finishing a frame that was no longer its own, with `UNKNOWN_MEMBER_ID`.
+
+**Fix:** After temporary queue problems the worker logs a warning and goes on (`is_temporary_queue_error` in `src/fr_worker/errors.py`). A frame that is read twice for this reason is counted once. Lasting problems, such as a missing topic, still end the worker.
+
+**Tests:** `test_worker_goes_on_after_being_frozen` freezes a real worker at both moments. `test_lasting_queue_problems_stop_the_worker` covers the rest.
 
 ### Found by the load test
 
@@ -619,11 +641,13 @@ Stopping a worker held up recognition for about 45 seconds. The problem, its cau
 | 3 | Health check always ok | Checks all four services |
 | 4 | Bad frame stopped the worker | `frames.failed`, retry of outages only |
 | 4 | 45 s without results after a worker stopped | Leaves the group on SIGTERM; session 10 s |
+| 4 | Worker stopped after the computer slept | Goes on after temporary queue problems |
 | 5 | Face data never deleted | Expiry, `DELETE`, `?erase=true` |
 | 6 | Only the largest face voted | Every face votes |
 | 6 | Strangers counted as one | Told apart by their faces |
 | 6 | Visits lost, mixed up or misnamed | Idle timeout, per device, `VISIT_MIN_MATCHES` |
 | * | Unit tests read the local `.env` | `tests/unit/conftest.py` |
+| * | `SIGKILL` in a test broke CI on Windows | Looked up by name, skipped there |
 
 ---
 
