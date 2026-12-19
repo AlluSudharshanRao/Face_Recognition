@@ -38,6 +38,9 @@ def build_consumer(settings: AppSettings, *, group_id: str, auto_offset_reset: s
             "group.id": group_id,
             "auto.offset.reset": auto_offset_reset,
             "enable.auto.commit": False,
+            # How long the cameras of a crashed worker wait for another one. Heartbeats come from a
+            # thread of their own, so a slow frame does not count as a crash.
+            "session.timeout.ms": 10_000,
         }
     )
 

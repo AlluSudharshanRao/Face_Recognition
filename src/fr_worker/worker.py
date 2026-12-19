@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 import uuid
 from typing import Any
@@ -612,7 +613,9 @@ def _seen_face(row: dict[str, Any], face: FaceEmbedding) -> SeenFace:
     )
 
 
-def _process_with_retry(incoming: FrameIncomingMessage, *, settings: AppSettings, **deps: Any) -> None:
+def _process_with_retry(
+    incoming: FrameIncomingMessage, *, settings: AppSettings, stop: threading.Event, **deps: Any,
+) -> None:
     """Process one frame, waiting out short outages instead of failing the frame."""
     give_up_at = time.monotonic() + settings.worker_retry_seconds
     delay = 1.0
@@ -628,7 +631,8 @@ def _process_with_retry(incoming: FrameIncomingMessage, *, settings: AppSettings
                 "dependency unavailable (%s); retrying in %.0fs", describe_error(exc), delay,
                 extra={"request_id": incoming.request_id, "device_id": incoming.device_id},
             )
-            time.sleep(delay)
+            if stop.wait(delay):
+                raise
             delay = min(delay * 2, 15.0)
 
 
@@ -704,7 +708,14 @@ def run(
     auto_offset_reset: str | None = None,
     idle_timeout_s: float | None = None,
     request_id_filter: str | None = None,
+    stop: threading.Event | None = None,
 ) -> int:
+    """Process frames until ``stop`` is set (or a limit is reached); returns how many.
+
+    The frame in progress is finished first. Closing the consumer then tells Kafka that this
+    worker is gone, so that another one gets its cameras at once.
+    """
+    stop = stop or threading.Event()
     settings = get_app_settings()
     configure_logging(settings.log_level)
     start_worker_metrics_server(settings)
@@ -720,8 +731,6 @@ def run(
         idle_timeout_s = 30.0 if max_messages is not None else None
 
     auto_offset_reset = auto_offset_reset or os.getenv("WORKER_AUTO_OFFSET_RESET") or "earliest"
-    consumer = build_consumer(settings, group_id=group_id, auto_offset_reset=auto_offset_reset)
-    consumer.subscribe([settings.kafka_topic_frames_incoming])
     s3 = get_s3_client(settings)
     try:
         apply_frame_retention(s3, settings)
@@ -737,8 +746,11 @@ def run(
     next_sweep = time.monotonic() + VISIT_SWEEP_INTERVAL_S
     deadline = time.time() + idle_timeout_s if idle_timeout_s is not None else None
 
+    # Last, because loading the model takes seconds and cameras assigned to this worker wait for it.
+    consumer = build_consumer(settings, group_id=group_id, auto_offset_reset=auto_offset_reset)
     try:
-        while True:
+        consumer.subscribe([settings.kafka_topic_frames_incoming])
+        while not stop.is_set():
             # A filtered run looks for one frame only; it must not act on other devices' visits.
             if request_id_filter is None and time.monotonic() >= next_sweep:
                 _sweep_idle_visits(
@@ -775,6 +787,7 @@ def run(
                 _process_with_retry(
                     incoming,
                     settings=settings,
+                    stop=stop,
                     s3=s3,
                     embedder=embedder,
                     voter=voter,
@@ -783,6 +796,8 @@ def run(
                     partition=msg.partition(),
                 )
             except Exception as exc:
+                if is_retryable(exc) and stop.is_set():
+                    break  # as below, the frame is read again
                 if is_retryable(exc):
                     raise  # the offset is not committed, so the frame is read again on restart
                 logger.exception(
@@ -802,5 +817,7 @@ def run(
             )
             if max_messages is not None and processed >= max_messages:
                 return processed
+        logger.info("worker stopped")
+        return processed
     finally:
         consumer.close()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import signal
+import threading
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +15,7 @@ import sqlalchemy.exc as sa_exc
 from botocore.exceptions import NoCredentialsError, ClientError, EndpointConnectionError
 
 from fr_core.schemas import FrameIncomingMessage
+from fr_worker import __main__ as worker_main
 from fr_worker import worker
 from fr_worker.errors import describe_error, is_retryable
 
@@ -81,8 +84,16 @@ class _Producer:
         return 0
 
 
+class _Stop(threading.Event):
+    """Does not really wait between retries."""
+
+    def wait(self, _timeout: float | None = None) -> bool:
+        return self.is_set()
+
+
 def _run(
     monkeypatch: pytest.MonkeyPatch, process: Any, producer: _Producer, *, retry_seconds: int = 60,
+    stop: threading.Event | None = None, max_messages: int | None = 1,
 ) -> tuple[list[str], Any]:
     """Run the worker over frames "first" and "second"; return (committed ids, error raised)."""
     messages = [_Message("first"), _Message("second")]
@@ -113,13 +124,13 @@ def _run(
         monkeypatch.setattr(worker, name, lambda _s: MagicMock())
     monkeypatch.setattr(worker.db, "session_scope", _scope)
     monkeypatch.setattr(worker, "process_incoming", process)
-    monkeypatch.setattr(worker.time, "sleep", lambda _s: None)
     try:
-        worker.run(max_messages=1, idle_timeout_s=5)
+        worker.run(max_messages=max_messages, idle_timeout_s=5, stop=stop or _Stop())
     except Exception as exc:
         return committed, exc
     finally:
         retention.assert_called_once()
+        consumer.close.assert_called_once()  # tells Kafka to give the cameras to another worker
     return committed, None
 
 
@@ -178,3 +189,46 @@ def test_long_outage_exits_without_losing_the_frame(monkeypatch: pytest.MonkeyPa
     assert error is OUTAGE
     assert committed == []
     assert producer.sent == []
+
+
+@pytest.mark.unit
+def test_stopping_finishes_the_frame_in_progress(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop, done = _Stop(), []
+
+    def process(incoming: FrameIncomingMessage, **_kwargs: Any) -> None:
+        stop.set()
+        done.append(incoming.request_id)
+
+    committed, error = _run(monkeypatch, process, _Producer(), stop=stop, max_messages=None)
+    assert (error, done, committed) == (None, ["first"], ["first"])
+
+
+@pytest.mark.unit
+def test_stopping_during_an_outage_does_not_wait_for_its_end(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop, attempts = _Stop(), []
+
+    def process(incoming: FrameIncomingMessage, **_kwargs: Any) -> None:
+        attempts.append(incoming.request_id)
+        stop.set()
+        raise OUTAGE
+
+    producer = _Producer()
+    committed, error = _run(monkeypatch, process, producer, stop=stop, max_messages=None)
+    assert (error, attempts, committed, producer.sent) == (None, ["first"], [], [])  # read again on restart
+
+
+@pytest.mark.unit
+def test_stop_signal_is_passed_on_and_a_second_one_is_final(monkeypatch: pytest.MonkeyPatch) -> None:
+    handlers: dict[int, Any] = {}
+    monkeypatch.setattr(worker_main.signal, "signal", handlers.__setitem__)
+
+    def run(*, stop: threading.Event) -> None:
+        for number in (signal.SIGTERM, signal.SIGINT):
+            stop.clear()
+            handlers[number](number, None)
+            assert stop.is_set()
+            assert handlers[number] is signal.SIG_DFL
+
+    monkeypatch.setattr(worker_main, "run", run)
+    worker_main.main()
+    assert len(handlers) == 2

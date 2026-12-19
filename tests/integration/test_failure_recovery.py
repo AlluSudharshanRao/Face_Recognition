@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import io
+import os
+import signal
+import subprocess
+import sys
 import time
 
 import pytest
@@ -96,3 +100,32 @@ def test_visits_without_end_and_with_reused_ids_each_get_an_event(stack) -> None
             {"a": cam_a, "b": cam_b},
         ).one()
     assert tuple(counts) == (3, 3)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(("how", "limit"), [(signal.SIGTERM, 12), (signal.SIGKILL, 22)])
+def test_another_worker_soon_takes_over(stack, how: signal.Signals, limit: float) -> None:
+    """Kafka's default is to wait 45 seconds for a worker that left without a word."""
+    suffix, _settings = stack
+    group, device = f"pytest-{suffix}", f"dev-{suffix}"
+    client = TestClient(create_app())
+    program = (  # like python -m fr_worker, but without touching the expiry of real photos
+        "import fr_worker.worker as w; w.apply_frame_retention = lambda *_: None\n"
+        "from fr_worker.__main__ import main; main()"
+    )
+    first = subprocess.Popen([sys.executable, "-c", program], env={**os.environ, "WORKER_GROUP_ID": group})
+    try:
+        before = _send(client, device, "before")
+        deadline = time.monotonic() + 40
+        while client.get(f"/ingest/result/{before}").json()["match_status"] == "pending":
+            assert time.monotonic() < deadline and first.poll() is None
+            time.sleep(0.1)
+        stopped = time.monotonic()
+        first.send_signal(how)
+        assert first.wait(10) == (0 if how == signal.SIGTERM else -how)
+    finally:
+        first.kill()
+    after = _send(client, device, "after")
+    assert run_worker(max_messages=1, group_id=group, idle_timeout_s=40) == 1
+    assert client.get(f"/ingest/result/{after}").json()["match_status"] == "unknown"
+    assert time.monotonic() - stopped < limit

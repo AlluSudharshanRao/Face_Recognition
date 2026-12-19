@@ -35,6 +35,7 @@ For **why** these issues appeared during implementation and permanent fixes in c
 
 | Symptom | Check | Fix |
 | ------- | ----- | --- |
+| Photos accepted, but results stay `pending` | Is the worker running? | Start it; waiting photos are then processed. After a crash, another worker takes over within about 10 seconds |
 | Worker idle, no messages | Topic has data? | Ingest a frame first; check `WORKER_AUTO_OFFSET_RESET=earliest` |
 | `invalid input value for enum` | Old code / ORM | Ensure `_pg_enum()` in `models.py`; restart worker |
 | Match wrong identity | Stale enrollments in DB | Use unique test JPEGs; clean test rows |
