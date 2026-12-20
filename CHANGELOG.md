@@ -25,10 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Security:** a JWT with a `device_id` claim only sees results of that device
 - **Ingest:** a slow upload, object store or queue no longer holds up other requests; oversized bodies are refused while they arrive (`413`); a frame reported as failed is not delivered later
 - **Health:** `/healthz` checks database, Redis, queue and storage, and returns `503` when one is down
+- **Health:** `/healthz` also looks at the worker and says `degraded` when nobody recognises the photos
+- **Worker:** one that hangs for 5 minutes ends itself, so that it can be restarted
 - **Logs:** all structured fields are written, so notification logs say who and where
 - **Metrics:** paths are recorded as routes instead of once per id; at most 100 device labels; crashes are counted
 - **Auth:** a non-English character in the admin token no longer causes a 500
 - **Config:** settings that can never work are refused at startup
+- **Security:** a refused start no longer prints passwords or the admin token
 - **Tests:** failure drills check that the worker recovers; a test without a `unit` or `integration` marker is an error
 
 ### Changed
@@ -43,10 +46,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Queue:** sign-in and encryption (`KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_TLS`). `APP_ENV=prod` now refuses to start without a queue password
+- **API:** HTTPS without a proxy (`INGEST_TLS_CERT_FILE`, `INGEST_TLS_KEY_FILE`)
 - **Infra:** Compose publishes all ports on `127.0.0.1` only
+- **Config:** `APP_ENV=prod` refuses to start with sign-in off, published or missing passwords, a short admin token, the open registration page or the stand-in face model. Otherwise the API warns when other devices can reach it with such settings
+- **Ingest:** request limits per address, per device and for wrong admin tokens, answered with `429` and `Retry-After` (`RATE_LIMIT_*`)
+- **CI:** known security problems in packages and code are looked for on every push and every week; actions are pinned by commit
 
 ### Added
 
+- **Production:** an installation for real use with its own passwords, HTTPS, a sign-in for every part, restart after crashes, tokens for cameras, and alerts by Telegram, email or ntfy ([run in production](docs/how-to/run-in-production.md))
+- **Backups:** encrypted, every day, each one proven by restoring it. Restoring does not bring back people who were removed later (`python -m fr_ops`)
+- **Tests:** `pytest -m production` starts that installation and breaks it on purpose
+- **CI:** all tests run on GitHub, including video and the real face model; a skipped test counts as failed
+- **Install:** `constraints.txt` fixes the versions of all packages
 - **Face quality:** faces too small, blurred or uncertain to recognise are marked `clear: false` and no longer counted as separate strangers
 - **Reference photos:** up to `IDENTITY_MAX_PHOTOS` per person
 - **Registration API:** `POST /identities/register`, list/enroll/deactivate under `/identities` with `ADMIN_API_TOKEN`

@@ -1,0 +1,78 @@
+# When to tell somebody. Tested by alerts.test.yml (promtool test rules).
+groups:
+  - name: recognition
+    rules:
+      - alert: WorkerDown
+        expr: up{job="worker"} == 0 or time() - fr_worker_alive_timestamp_seconds > 120
+        for: 1m
+        annotations:
+          summary: Nobody is being recognised
+          description: The worker is not running or is stuck. Photos wait in the queue and are not lost. Look at "docker compose logs worker".
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        annotations:
+          summary: Cameras cannot send photos
+          description: The API does not answer. Look at "docker compose logs api".
+      - alert: PartDown
+        expr: fr_part_works{part!="worker"} == 0
+        for: 2m
+        annotations:
+          summary: The {{ $labels.part }} does not work
+          description: Photos may be refused or wait. "docker compose ps" shows which part is down.
+      - alert: PhotosWaiting
+        expr: sum(fr_worker_photos_waiting) > 200
+        for: 5m
+        annotations:
+          summary: Recognition is falling behind
+          description: '{{ $value }} photos are waiting. Too many cameras, or the computer is busy. One worker handles about 6 photos a second.'
+      - alert: PhotosSetAside
+        expr: increase(fr_worker_photos_set_aside_total[30m]) > 0
+        annotations:
+          summary: Some photos could not be processed
+          description: They are kept in the topic frames.failed. The reason is in "docker compose logs worker".
+      - alert: ApiErrors
+        expr: sum(increase(fr_ingest_http_requests_total{status=~"5..",path!="/healthz"}[10m])) > 5
+        for: 2m
+        annotations:
+          summary: The API answers with errors
+          description: More than 5 requests failed within 10 minutes. Look at "docker compose logs api".
+      - alert: KeepsRestarting
+        expr: changes(process_start_time_seconds[30m]) > 3
+        annotations:
+          summary: The {{ $labels.job }} keeps restarting
+          description: It crashed more than 3 times within 30 minutes. Look at "docker compose logs {{ $labels.job }}".
+
+  - name: safety
+    rules:
+      - alert: BackupMissing
+        expr: time() - fr_backup_last_success_timestamp_seconds > 30 * 3600
+        for: 15m
+        annotations:
+          summary: There is no recent backup
+          description: The last good backup is {{ $value | humanizeDuration }} old. Look at "docker compose logs backup".
+      - alert: BackupServiceDown
+        expr: up{job="backup"} == 0
+        for: 15m
+        annotations:
+          summary: Backups are not running
+          description: The backup service does not answer. Look at "docker compose logs backup".
+      - alert: DiskAlmostFull
+        expr: fr_disk_free_ratio < 0.1
+        for: 10m
+        annotations:
+          summary: The disk for {{ $labels.disk }} is almost full
+          description: Only {{ $value | humanizePercentage }} is free. When it is full, everything stops.
+      - alert: CertificateExpires
+        expr: fr_certificate_expires_timestamp_seconds - time() < 21 * 86400
+        annotations:
+          summary: The HTTPS certificate expires soon
+          description: Cameras stop working in {{ $value | humanizeDuration }}. Renew it as described in docs/how-to/run-in-production.md.
+
+  - name: watching
+    rules:
+      # Always on. Sent to an outside service, its absence shows that this whole computer is off.
+      - alert: StillWatching
+        expr: vector(1)
+        annotations:
+          summary: The monitoring works

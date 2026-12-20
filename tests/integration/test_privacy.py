@@ -17,12 +17,13 @@ from sqlalchemy import create_engine, delete, text
 
 from fr_core.db.models import Identity
 from fr_core.embeddings.erasure import ERASED_NAME
+from fr_core.embeddings.ledger import read_removals
 from fr_core.embeddings.registration import RegistrationConflict, add_photo
 from fr_core.retention import apply_frame_retention
 from fr_core.settings import get_settings
 from fr_core.visit.aggregate import build_visit_store
 from fr_ingest.app import create_app
-from fr_ingest.deps import get_s3_client_cached, reset_cached_clients_for_tests
+from fr_ingest.deps import get_app_settings, get_s3_client_cached, reset_cached_clients_for_tests
 from fr_worker import worker
 from fr_worker.db import session_scope
 from test_group_pipeline import GroupEmbedder, door  # noqa: F401  (door is a fixture)
@@ -88,7 +89,7 @@ def test_erasing_a_person_removes_every_trace(door, monkeypatch: pytest.MonkeyPa
 
     path = f"/identities/{alice}?erase=true"
     with monkeypatch.context() as broken:
-        broken.setattr("fr_ingest.identities.delete_photos", fail)
+        broken.setattr("fr_core.embeddings.erasure.delete_photos", fail)
         assert door.client.delete(path).status_code == 502
     assert _face_count(alice) == 0 and _rows_with(name) > 0
     response = door.client.delete(path)
@@ -110,6 +111,23 @@ def test_erasing_a_person_removes_every_trace(door, monkeypatch: pytest.MonkeyPa
     event = door.visit("open", request_id=still_open)
     assert (event["status"], event["summary"]) == ("finalized", "1 unknown at front")
     assert _rows_with(name) == 0
+    with session_scope() as session:
+        session.execute(delete(Identity).where(Identity.id == uuid.UUID(alice)))
+
+
+@pytest.mark.integration
+def test_a_removal_counts_only_when_it_is_remembered_for_backups(door, tmp_path) -> None:  # noqa: F811
+    alice = door.register("alice")
+    ledger = tmp_path / "missing" / "people.jsonl"
+    settings = get_settings().model_copy(update={"erasure_ledger_file": str(ledger)})
+    door.client.app.dependency_overrides[get_app_settings] = lambda: settings
+    assert door.client.delete(f"/identities/{uuid.uuid4()}").status_code == 404
+    refused = door.client.delete(f"/identities/{alice}?erase=true")
+    assert refused.status_code == 502 and "backup would bring them back" in refused.json()["detail"]
+    assert _face_count(alice) == 0  # no longer recognised all the same
+    ledger.parent.mkdir()
+    assert door.client.delete(f"/identities/{alice}?erase=true").json()["display_name"] == ERASED_NAME
+    assert read_removals(ledger) == {uuid.UUID(alice): True}
     with session_scope() as session:
         session.execute(delete(Identity).where(Identity.id == uuid.UUID(alice)))
 
@@ -303,6 +321,6 @@ def test_signed_in_devices_cannot_read_each_others_results(door, monkeypatch: py
     assert get(f"/ingest/result/{request_id}", sub="operator")["match_status"] == "unknown"
     assert client.get(f"/ingest/result/{request_id}").status_code == 401
     assert client.get("/healthz").json() == {
-        "status": "ok", "checks": dict.fromkeys(("database", "redis", "queue", "storage"), "ok"),
+        "status": "ok", "checks": dict.fromkeys(("database", "redis", "queue", "storage", "worker"), "ok"),
     }
     assert json.dumps(get("/ingest/visit/v", device_id="other")) == '{"visit_id": "v", "status": "pending"}'

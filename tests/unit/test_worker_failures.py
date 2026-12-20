@@ -139,6 +139,8 @@ def _run(
     monkeypatch.setattr(worker, "apply_frame_retention", retention)
     monkeypatch.setattr(worker, "build_consumer", lambda *_a, **_k: consumer)
     monkeypatch.setattr(worker, "build_producer", lambda _s: producer)
+    heartbeat = MagicMock()
+    monkeypatch.setattr(worker, "Heartbeat", lambda _s: heartbeat)
     for name in ("get_s3_client", "get_embedder", "build_voter", "build_visit_store", "build_dispatcher"):
         monkeypatch.setattr(worker, name, lambda _s: MagicMock())
     monkeypatch.setattr(worker.db, "session_scope", _scope)
@@ -150,6 +152,8 @@ def _run(
     finally:
         retention.assert_called_once()
         consumer.close.assert_called_once()  # tells Kafka to give the cameras to another worker
+        heartbeat.start.assert_called_once()
+        heartbeat.stop.assert_called_once()
     return committed, None
 
 

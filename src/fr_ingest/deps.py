@@ -9,6 +9,7 @@ from confluent_kafka import Producer
 from fastapi import Depends
 from starlette.requests import Request
 
+from fr_core.queue import queue_connection
 from fr_core.settings import AppSettings, get_settings
 from fr_core.visit.aggregate import VisitStore, build_visit_store
 from fr_ingest.idempotency import IdempotencyStore, build_idempotency_store
@@ -60,16 +61,14 @@ def get_s3_client(settings: AppSettings = Depends(get_app_settings)):
 
 
 @lru_cache
-def get_kafka_producer_cached(brokers: str) -> Producer:
+def get_kafka_producer_cached(connection: frozenset[tuple[str, str]]) -> Producer:
     # Give up on a message when its request does; otherwise it is delivered after the device was
     # told it failed and sent it again.
-    return Producer(
-        {"bootstrap.servers": brokers, "message.timeout.ms": KAFKA_DELIVERY_TIMEOUT_S * 1000 - 500}
-    )
+    return Producer({**dict(connection), "message.timeout.ms": KAFKA_DELIVERY_TIMEOUT_S * 1000 - 500})
 
 
 def get_kafka_producer(settings: AppSettings = Depends(get_app_settings)) -> Producer:
-    return get_kafka_producer_cached(settings.kafka_brokers)
+    return get_kafka_producer_cached(frozenset(queue_connection(settings).items()))
 
 
 _store: IdempotencyStore | None = None

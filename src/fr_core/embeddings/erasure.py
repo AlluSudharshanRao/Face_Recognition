@@ -9,11 +9,27 @@ from typing import Any
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.orm import Session
 
+from fr_core.db.locks import lock_history_for_erasing
 from fr_core.db.models import AuditLog, Event, Identity, Notification
-from fr_core.visit.aggregate import VisitAggregate, confirmed_identities, summary_text
+from fr_core.visit.aggregate import RedisVisitStore, VisitAggregate, confirmed_identities, summary_text
+from fr_core.voting.store import RedisVotingStore
 
 ERASED_NAME = "erased person"
 _BATCH = 1000
+
+
+def erase_person(session: Session, identity_id: uuid.UUID, *, s3: Any, bucket: str, redis_client: Any) -> Identity:
+    """Delete their photos and take their name out of the history. They must be deactivated already."""
+    lock_history_for_erasing(session)
+    open_visits = RedisVisitStore(redis_client)
+    photos = photos_of(session, identity_id, visits=open_visits.find_person(str(identity_id)))
+    delete_photos(s3, bucket, photos)
+    # After the photos: if deleting them fails, the next try still has to find them.
+    open_visits.forget_person(str(identity_id))
+    RedisVotingStore(redis_client).forget_person(str(identity_id))
+    identity = session.get_one(Identity, identity_id)
+    anonymise(session, identity)
+    return identity
 
 
 def photos_of(session: Session, identity_id: uuid.UUID, *, visits: list[VisitAggregate]) -> set[str]:

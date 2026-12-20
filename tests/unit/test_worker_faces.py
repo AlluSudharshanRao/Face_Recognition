@@ -256,7 +256,7 @@ def test_sweep_survives_outages_and_reports_bugs(monkeypatch: pytest.MonkeyPatch
         def fail(_consumer: Any):
             raise problem
 
-        monkeypatch.setattr(worker, "_caught_up_partitions", fail)
+        monkeypatch.setattr(worker, "_unread", fail)
         worker._sweep_idle_visits(None, settings=None, visit_store=None, dispatcher=None)
 
     sweep(worker.KafkaException("broker down"))

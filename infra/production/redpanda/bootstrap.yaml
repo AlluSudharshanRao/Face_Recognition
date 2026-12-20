@@ -1,0 +1,7 @@
+# Only read at the very first start.
+enable_sasl: true
+superusers: [app]
+admin_api_require_auth: true
+auto_create_topics_enabled: false
+# "true" would confirm photos before they are on the disk, and lose them in a power cut.
+write_caching_default: "false"

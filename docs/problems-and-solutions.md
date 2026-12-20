@@ -577,6 +577,7 @@ Independent reviews and repeated testing found these before they were released:
 #### Some tests never ran in CI, or proved nothing
 
 - Three database tests were skipped in CI, because they looked for `DATABASE_URL` in the shell, and CI only has it in `.env`. They now use the settings.
+- 27 tests, among them all with the real face model and nearly all for video, were skipped in CI, because it did not install the packages they need. It does now, and with `FAIL_ON_SKIP=1` a skipped test counts as failed.
 - Two monitoring tests had no `unit` or `integration` marker, so CI never selected them. A test without a marker is now an error (`tests/conftest.py`).
 - The failure drills passed when the worker crashed, and never checked that it recovered. Now they do (`src/fr_e2e/drills.py`).
 
@@ -591,6 +592,108 @@ Independent reviews and repeated testing found these before they were released:
 **Fix:** After temporary queue problems the worker logs a warning and goes on (`is_temporary_queue_error` in `src/fr_worker/errors.py`). A frame that is read twice for this reason is counted once. Lasting problems, such as a missing topic, still end the worker.
 
 **Tests:** `test_worker_goes_on_after_being_frozen` freezes a real worker at both moments. `test_lasting_queue_problems_stop_the_worker` covers the rest.
+
+### Found by comparing with industry standards
+
+#### Production mode started with unsafe settings
+
+**Symptom:** With `APP_ENV=prod` the app started with sign-in switched off, with the admin token and passwords that are published in this repository, or with the stand-in face model that recognises nobody. The tunnel guide used the published token as well.
+
+**Root cause:** `APP_ENV` was read but never used.
+
+**Fix:** With `APP_ENV=prod` such a start is refused, with a list of everything to change ([settings for production](configuration.md#settings-for-production), `production_problems` in `src/fr_core/settings.py`). Everywhere else the API warns when other devices can reach it with such settings.
+
+**Tests:** `test_unsafe_settings_are_refused_in_production_only`, `test_the_example_settings_are_refused_in_production`.
+
+#### A refused start wrote passwords to the log
+
+**Symptom:** When a setting was wrong, the error message could end with the admin token or a password.
+
+**Root cause:** pydantic adds the first and last of the values it was given to its errors.
+
+**Fix:** `hide_input_in_errors` in `src/fr_core/settings.py`. If such an error was ever shared or stored, change the password it shows.
+
+**Test:** `test_a_refused_start_does_not_print_secrets`.
+
+#### Nothing stopped a flood, or guessing the admin token
+
+**Symptom:** One sender could keep the API and the worker busy for everybody, and try any number of admin tokens.
+
+**Root cause:** There were no limits on how often somebody may ask.
+
+**Fix:** Limits per address, per device and for wrong admin tokens ([request limits](configuration.md#request-limits), `src/fr_ingest/limits.py`). Three details matter:
+
+- A device's limit includes the address. Otherwise anybody could block a camera by sending photos under its name.
+- After too many wrong tokens the right one is refused as well. Otherwise guessing could simply go on.
+- The limits do not use Redis, so they also work while it is down.
+
+**Tests:** `test_a_camera_keeps_working_during_a_flood` floods a real API; `tests/unit/test_limits.py` covers the rest.
+
+#### An update elsewhere could break the app
+
+**Symptom:** None yet. Every install took the newest version of every package, so the same code could work today and fail tomorrow.
+
+**Fix:** `constraints.txt` names the exact versions the tests ran with. CI installs those, and checks them for known security problems every week.
+
+### Found while preparing real operation
+
+All of this is solved by the [installation for production](how-to/run-in-production.md) and tested by `tests/production/test_production.py`, which breaks a real copy of it.
+
+#### A broken disk would have lost everybody
+
+**Symptom:** There was one copy of the registered people and the history.
+
+**Fix:** An encrypted backup every day (`src/fr_ops/backup.py`). It only counts after it was restored into a separate database with the same number of rows in every table.
+
+**Test:** `test_backup_and_restore_after_losing_everything` deletes the database and the photos, then brings everybody back.
+
+#### Restoring a backup would have brought back erased people
+
+**Symptom:** None yet. Somebody who was erased on Tuesday is still in Monday's backup.
+
+**Fix:** Every removal is also written to a list outside the database, with a number instead of the name (`src/fr_core/embeddings/ledger.py`). Restoring repeats those removals before the restored database is used, and refuses to run without the list.
+
+#### A backup of nothing replaced the good one
+
+**Symptom:** Found by testing. After the database was lost, the new and empty one was backed up as well. `restore latest` would then have restored an empty database.
+
+**Fix:** An empty database is not backed up while older backups exist. The message says to restore one first.
+
+#### The copies for an emergency were not enough
+
+**Symptom:** Found by going through the recovery steps. The guide asks people to keep `.env`, `secrets` and `backups`, but the certificate that cameras trust was only in `tls`. On a new computer, every camera would have needed a new one.
+
+**Fix:** It is in `secrets` too, and `certificate` creates everything else that is missing.
+
+**Test:** `test_the_copies_people_keep_are_enough_for_a_new_computer`.
+
+#### Nothing started again, and nobody was told
+
+**Symptom:** After a crash or a restart of the computer, everything stayed off. `/healthz` said `ok` while no worker was running.
+
+**Root cause:** No restart rules. The worker was left out of the health check on purpose, and nothing looked at the measurements it offered instead.
+
+**Fix:** Docker restarts every part. The worker shows a sign of life every 10 seconds from the loop that does the work (`src/fr_core/heartbeat.py`): without it `/healthz` says `degraded` and an alert goes out, and a worker stuck for 5 minutes ends itself. Alertmanager waits 5 minutes by default before it reports that a problem is solved; here it is 1 minute.
+
+#### The queue could be used without a password
+
+**Symptom:** Anybody who reached the queue could read and add photos. Switching on its sign-in was not enough: two web services in the same program (ports 8081 and 8082) still answered without a password.
+
+**Fix:** Sign-in with `KAFKA_USERNAME` and `KAFKA_PASSWORD`, and a settings file for Redpanda that leaves both services out (`infra/production/redpanda/redpanda.yaml`).
+
+**Test:** `test_the_parts_ask_each_other_for_a_password`.
+
+#### A power cut could lose photos that were confirmed
+
+**Symptom:** None yet. Redpanda's mode for development confirms a message before it is on the disk.
+
+**Fix:** The installation for production runs without that mode and with `write_caching_default: "false"`. The local one still uses it, because it is faster.
+
+#### The setup script would not run after a checkout on Windows
+
+**Symptom:** None yet. Git on Windows would have given `setup.sh` Windows line endings, which the shell in WSL does not understand.
+
+**Fix:** `.gitattributes` keeps Unix line endings for `*.sh` and `Dockerfile`.
 
 ### Found by the load test
 
@@ -647,6 +750,16 @@ Stopping a worker held up recognition for about 45 seconds. The problem, its cau
 | 6 | Strangers counted as one | Told apart by their faces |
 | 6 | Visits lost, mixed up or misnamed | Idle timeout, per device, `VISIT_MIN_MATCHES` |
 | * | Unit tests read the local `.env` | `tests/unit/conftest.py` |
+| 0 | Unsafe settings accepted in production | `APP_ENV=prod` refuses them |
+| 0 | Passwords in the error of a refused start | `hide_input_in_errors` |
+| 3 | Floods and guessed admin tokens | `limits.py`, `429` |
+| * | 27 tests skipped in CI | Packages and model installed, `FAIL_ON_SKIP` |
+| * | Package versions not fixed | `constraints.txt` |
+| * | No backups | Daily, encrypted, proven by restoring (`fr_ops`) |
+| * | Erased people would return with a backup | List of removals, repeated when restoring |
+| * | Nothing restarted, nobody was told | Restart rules, sign of life, alerts |
+| 1 | Queue without a password | SCRAM sign-in, side entrances left out |
+| 1 | Confirmed photos lost in a power cut | No development mode in production |
 | * | `SIGKILL` in a test broke CI on Windows | Looked up by name, skipped there |
 
 ---

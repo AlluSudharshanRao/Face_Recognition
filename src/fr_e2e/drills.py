@@ -9,6 +9,7 @@ import boto3
 from confluent_kafka import Producer
 from fastapi.testclient import TestClient
 
+from fr_core.queue import queue_connection
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings, get_settings
 from fr_e2e.jpeg import minimal_jpeg
@@ -48,7 +49,7 @@ def _s3_client_for(settings: AppSettings):
 
 
 def _kafka_producer_for(settings: AppSettings) -> Producer:
-    return Producer({"bootstrap.servers": settings.kafka_brokers})
+    return Producer(queue_connection(settings))
 
 
 def _bind_ingest_deps(app, cfg: AppSettings) -> None:

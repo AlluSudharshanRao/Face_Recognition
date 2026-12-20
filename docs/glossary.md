@@ -10,7 +10,7 @@ Domain and infrastructure terms used across this repository.
 | **MinIO** | S3-compatible object storage used locally; maps to S3 in cloud deployments. |
 | **pgvector** | PostgreSQL extension for storing and querying vector embeddings (similarity search). |
 | **Redpanda / Kafka** | Log-based message broker; workers consume frame jobs asynchronously. |
-| **Redis** | In-memory store for ephemeral state: voting windows, cooldowns, rate limits. |
+| **Redis** | In-memory store for ephemeral state: voting windows, cooldowns, open visits, repeated uploads. |
 | **Stage gate** | A checklist that must pass before starting the next implementation stage. |
 | **Temporal voting** | Aggregating recognition results over several consecutive frames before committing an identity/event. |
 | **Cooldown** | Redis-backed window after an event commit; suppresses duplicate events for the same identity/camera. |

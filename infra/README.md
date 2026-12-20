@@ -1,5 +1,7 @@
 # Local infrastructure (Stage 1+)
 
+For local use. The installation for real use is in [production/](production/docker-compose.yml): [run in production](../docs/how-to/run-in-production.md).
+
 Docker Compose stack: **PostgreSQL 16 + pgvector**, **Redis 7**, **MinIO**, **Redpanda**, **MLflow**, **Prometheus**, **Grafana**.
 
 ## Commands (from repository root)

@@ -40,10 +40,11 @@ from fr_ingest.deps import (
     get_visit_store,
 )
 from fr_ingest.guard import RequestGuardMiddleware
-from fr_ingest.health import Checks, HealthReporter, get_health_checks
+from fr_ingest.health import Checks, HealthReporter, get_health_checks, overall
 from fr_ingest.identities import register_person, router as identities_router
 from fr_ingest.idempotency import IdempotencyStore, IdempotentResult
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg, validate_jpeg_bytes
+from fr_ingest.limits import Allowances, client_address, too_many
 from fr_ingest.logging_setup import configure_logging
 from fr_ingest.middleware import RequestContextMiddleware
 from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
@@ -85,6 +86,17 @@ def _assert_device_claim(claims: dict[str, Any] | None, device_id: str) -> None:
         raise HTTPException(status_code=403, detail="token device_id does not match form device_id")
 
 
+def _photo_sender(request: Request, device_id: str) -> tuple[str, str, str]:
+    """With the address, so that nobody can use up a camera's allowance by sending under its name."""
+    return ("device", client_address(request), device_id)
+
+
+def _take_photo_allowance(request: Request, settings: AppSettings, device_id: str) -> None:
+    wait = request.app.state.allowances.take(_photo_sender(request, device_id), settings.rate_limit_photos)
+    if wait:
+        raise too_many(wait)
+
+
 def _require_tools_register(settings: AppSettings) -> None:
     if not settings.is_tools_register_enabled():
         raise HTTPException(
@@ -103,6 +115,7 @@ async def lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(title="fr-ingest", version="0.1.0", lifespan=lifespan)
+    app.state.allowances = Allowances()
     app.add_middleware(RequestGuardMiddleware)
     app.add_middleware(RequestContextMiddleware)  # added last, so it also logs refused requests
     health = HealthReporter()
@@ -110,12 +123,11 @@ def create_app() -> FastAPI:
 
     @app.get("/healthz")
     def healthz(checks: Checks = Depends(get_health_checks)) -> JSONResponse:
-        """200 when everything needed to accept frames is reachable, else 503."""
+        """503 when frames cannot be accepted; "degraded" when they are, but nobody recognises them."""
         results = health.report(checks)
-        healthy = all(result == "ok" for result in results.values())
+        status = overall(results)
         return JSONResponse(
-            {"status": "ok" if healthy else "unavailable", "checks": results},
-            status_code=200 if healthy else 503,
+            {"status": status, "checks": results}, status_code=503 if status == "unavailable" else 200,
         )
 
     @app.get("/tools/register")
@@ -219,6 +231,7 @@ def create_app() -> FastAPI:
         if not device_id or not camera_name:
             raise HTTPException(status_code=422, detail="device_id and camera_name are required")
         _assert_device_claim(claims, device_id)
+        _take_photo_allowance(request, settings, device_id)
 
         # The size is known before the file is read into memory.
         if video.size is None or video.size > settings.video_max_upload_bytes:
@@ -247,6 +260,10 @@ def create_app() -> FastAPI:
             return sample
 
         sample = await _in_upload_thread(sample_and_check)
+        # A clip is as much work for the worker as its photos sent one by one.
+        request.app.state.allowances.charge(
+            _photo_sender(request, device_id), settings.rate_limit_photos, amount=len(sample.frames) - 1,
+        )
         vid = (visit_id or "").strip() or uuid.uuid4().hex
 
         request_ids = [uuid.uuid4().hex for _ in sample.frames]
@@ -341,6 +358,7 @@ def create_app() -> FastAPI:
             idempotency_key = idempotency_key.strip()
             if not idempotency_key:
                 raise HTTPException(status_code=422, detail="Idempotency-Key must not be blank")
+        _take_photo_allowance(request, settings, device_id)
 
         def accept() -> tuple[str, str]:
             try:

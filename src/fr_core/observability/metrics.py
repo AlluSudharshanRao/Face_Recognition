@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from fr_core.settings import AppSettings
@@ -26,6 +26,7 @@ def _device_label(device_id: str) -> str:
 _COUNTERS: dict | None = None
 _HISTOGRAM: object | None = None
 _WORKER_COUNTERS: dict | None = None
+_HEALTH: Any = None
 
 
 def _ingest_metrics():
@@ -52,7 +53,7 @@ def _worker_metrics():
     global _WORKER_COUNTERS
     if _WORKER_COUNTERS is not None:
         return _WORKER_COUNTERS
-    from prometheus_client import Counter
+    from prometheus_client import Counter, Gauge
 
     _WORKER_COUNTERS = {
         "processed": Counter(
@@ -72,6 +73,18 @@ def _worker_metrics():
         "errors": Counter(
             "fr_worker_processing_errors_total",
             "Processing failures in fr_worker",
+        ),
+        "set_aside": Counter(
+            "fr_worker_photos_set_aside_total",
+            "Photos that can never be processed, copied to the failed topic",
+        ),
+        "alive": Gauge(
+            "fr_worker_alive_timestamp_seconds",
+            "When the worker last showed that it is working",
+        ),
+        "waiting": Gauge(
+            "fr_worker_photos_waiting",
+            "Photos in the queue that this worker still has to look at",
         ),
     }
     return _WORKER_COUNTERS
@@ -133,6 +146,56 @@ def record_worker_error(settings: AppSettings) -> None:
         _worker_metrics()["errors"].inc()
     except Exception:
         logger.debug("failed to record worker error metric", exc_info=True)
+
+
+def record_worker_set_aside(settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["set_aside"].inc()
+    except Exception:
+        logger.debug("failed to record a photo set aside", exc_info=True)
+
+
+def record_worker_alive(settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["alive"].set_to_current_time()
+    except Exception:
+        logger.debug("failed to record that the worker is alive", exc_info=True)
+
+
+def record_photos_waiting(count: int, settings: AppSettings) -> None:
+    if not metrics_enabled(settings):
+        return
+    try:
+        _worker_metrics()["waiting"].set(count)
+    except Exception:
+        logger.debug("failed to record waiting photos", exc_info=True)
+
+
+def record_health(results: dict[str, str]) -> None:
+    """What the last health check found: 1 for every part that works, 0 for one that does not."""
+    try:
+        global _HEALTH
+        if _HEALTH is None:
+            from prometheus_client import Gauge
+
+            _HEALTH = Gauge("fr_part_works", "Whether this part of the system works", ["part"])
+        for part, result in results.items():
+            _HEALTH.labels(part=part).set(result == "ok")
+    except Exception:
+        logger.debug("failed to record health", exc_info=True)
+
+
+def record_certificate_expiry(timestamp: float) -> None:
+    try:
+        from prometheus_client import Gauge
+
+        Gauge("fr_certificate_expires_timestamp_seconds", "When the HTTPS certificate expires").set(timestamp)
+    except Exception:
+        logger.debug("failed to record the certificate", exc_info=True)
 
 
 def start_worker_metrics_server(settings: AppSettings) -> None:

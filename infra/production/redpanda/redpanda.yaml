@@ -1,0 +1,13 @@
+# Without "pandaproxy" and "schema_registry": those web services are not needed here, and they
+# would let anybody who reaches them use the queue without a password.
+redpanda:
+  data_directory: /var/lib/redpanda/data
+  node_id: 0
+  empty_seed_starts_cluster: true
+  seed_servers: []
+  rpc_server: {address: 127.0.0.1, port: 33145}
+  kafka_api: [{address: 0.0.0.0, port: 9092}]
+  advertised_kafka_api: [{address: redpanda, port: 9092}]
+  admin: [{address: 127.0.0.1, port: 9644}]
+rpk:
+  overprovisioned: true

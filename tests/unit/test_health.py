@@ -33,6 +33,17 @@ def test_health_names_what_is_down(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.unit
+def test_a_missing_worker_is_shown_but_photos_are_still_accepted() -> None:
+    app = create_app()
+    app.dependency_overrides[health.get_health_checks] = lambda: {"queue": lambda: None, "worker": lambda: 1 / 0}
+    response = TestClient(app).get("/healthz")
+    assert (response.status_code, response.json()["status"]) == (200, "degraded")
+    assert health.overall({"queue": "failed", "worker": "failed"}) == "unavailable"
+    metrics = TestClient(app).get("/metrics").text
+    assert 'fr_part_works{part="queue"} 1.0' in metrics and 'fr_part_works{part="worker"} 0.0' in metrics
+
+
+@pytest.mark.unit
 def test_callers_do_not_queue_behind_a_check_that_hangs() -> None:
     reporter, release, running = health.HealthReporter(), threading.Event(), threading.Event()
     assert reporter.report({"queue": lambda: None}) == {"queue": "ok"}
@@ -73,5 +84,5 @@ def test_nothing_listening_is_reported_for_every_dependency(monkeypatch: pytest.
     response = TestClient(app).get("/healthz")
     assert response.status_code == 503
     assert set(response.json()["checks"].values()) == {"failed"}
-    assert set(response.json()["checks"]) == {"database", "redis", "queue", "storage"}
+    assert set(response.json()["checks"]) == {"database", "redis", "queue", "storage", "worker"}
     assert "secret" not in response.text

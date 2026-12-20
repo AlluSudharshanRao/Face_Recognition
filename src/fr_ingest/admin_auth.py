@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import hmac
 
-from fastapi import Header, HTTPException
+from fastapi import Depends, Header, HTTPException
+from starlette.requests import Request
 
 from fr_core.settings import AppSettings
 from fr_ingest.deps import get_app_settings
-from fastapi import Depends
+from fr_ingest.limits import client_address, too_many
 
 
 def _header_bytes(value: str) -> bytes:
@@ -17,6 +18,7 @@ def _header_bytes(value: str) -> bytes:
 
 
 def require_admin(
+    request: Request,
     settings: AppSettings = Depends(get_app_settings),
     authorization: str | None = Header(default=None),
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
@@ -40,6 +42,14 @@ def require_admin(
     elif authorization and authorization.lower().startswith("bearer "):
         provided = _header_bytes(authorization[7:])
 
+    if not provided:
+        raise HTTPException(status_code=401, detail="invalid or missing admin token")
+
+    allowances, sender = request.app.state.allowances, ("admin token", client_address(request))
+    # Asked first, even for the right token: otherwise guessing could simply go on.
+    if wait := allowances.take(sender, settings.rate_limit_admin_failures, amount=0):
+        raise too_many(wait)
     # As bytes, because compare_digest raises on text that is not plain ASCII.
-    if not provided or not hmac.compare_digest(provided, expected.encode("utf-8")):
+    if not hmac.compare_digest(provided, expected.encode("utf-8")):
+        allowances.charge(sender, settings.rate_limit_admin_failures, amount=1)
         raise HTTPException(status_code=401, detail="invalid or missing admin token")

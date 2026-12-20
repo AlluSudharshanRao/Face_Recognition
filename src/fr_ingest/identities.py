@@ -14,9 +14,9 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Upload
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
-from fr_core.db.locks import lock_history_for_erasing
 from fr_core.embeddings import FaceNotFoundError, get_embedder
-from fr_core.embeddings.erasure import anonymise, delete_photos, photos_of
+from fr_core.embeddings.erasure import erase_person
+from fr_core.embeddings.ledger import record_removal
 from fr_core.embeddings.quality import PhotoNotUsableError, embed_reference_photo
 from fr_core.embeddings.registration import RegistrationConflict, add_photo, register_face
 from fr_core.embeddings.store import (
@@ -27,8 +27,6 @@ from fr_core.embeddings.store import (
 )
 from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings
-from fr_core.visit.aggregate import RedisVisitStore
-from fr_core.voting.store import RedisVotingStore
 from fr_ingest.admin_auth import require_admin
 from fr_ingest.deps import get_app_settings, get_s3_client
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
@@ -136,21 +134,23 @@ def delete_person(
         if identity is None:
             raise HTTPException(status_code=404, detail="identity not found")
         removed = _to_out(identity)
+    try:
+        record_removal(settings.erasure_ledger_file, identity_id, erase=erase)
+    except OSError as exc:
+        logger.exception("recording a removal failed", extra={"identity_id": str(identity_id)})
+        raise HTTPException(
+            status_code=502,
+            detail="the person is no longer recognised, but a restored backup would bring them back; try again",
+        ) from exc
     if not erase:
         return removed
 
     try:
         with session_scope() as session, _redis(settings) as client:
-            lock_history_for_erasing(session)
-            open_visits = RedisVisitStore(client)
-            photos = photos_of(session, identity_id, visits=open_visits.find_person(str(identity_id)))
-            delete_photos(s3, settings.s3_bucket_raw, photos)
-            # After the photos: if deleting them fails, the next try still has to find them.
-            open_visits.forget_person(str(identity_id))
-            RedisVotingStore(client).forget_person(str(identity_id))
-            identity = get_identity(session, identity_id)
-            anonymise(session, identity)
-            return _to_out(identity)
+            erased = erase_person(
+                session, identity_id, s3=s3, bucket=settings.s3_bucket_raw, redis_client=client,
+            )
+            return _to_out(erased)
     except (BotoCoreError, ClientError, RedisError, RuntimeError) as exc:
         logger.exception("erasing a person failed", extra={"identity_id": str(identity_id)})
         raise HTTPException(

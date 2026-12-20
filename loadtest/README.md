@@ -20,6 +20,8 @@ Everything takes about 35 minutes. Name tests to run only those, for example `sm
 
 Results go to `loadtest/results/` (not in git): `results.json`, and per test a `report.html` by Locust. Locust's times are for the *upload* only, because the app answers before the face is recognised. The time until the result is `delay_p50` / `delay_p95` in `results.json`.
 
+The copy runs without [request limits](../docs/configuration.md#request-limits), because all pretend cameras share one address. `tests/integration/test_flood.py` tests the limits.
+
 ## What it uses
 
 - `photos.py` makes the photos and clips from the group photo of six people in the insightface package. Four get registered, two stay strangers. The model names every photo correctly when idle, so a wrong name under load is a fault of the app.

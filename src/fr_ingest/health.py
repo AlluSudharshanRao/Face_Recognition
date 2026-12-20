@@ -1,4 +1,4 @@
-"""Health of everything the API needs to accept a frame."""
+"""Health of everything the API needs to accept a frame, and of the worker that recognises it."""
 
 from __future__ import annotations
 
@@ -14,6 +14,8 @@ from fastapi import Depends
 from sqlalchemy import create_engine, text
 from sqlalchemy.pool import NullPool
 
+from fr_core.heartbeat import worker_is_alive
+from fr_core.observability.metrics import record_health
 from fr_core.settings import AppSettings
 from fr_ingest.deps import get_app_settings, get_kafka_producer, get_s3_client
 
@@ -22,6 +24,8 @@ logger = logging.getLogger("fr_ingest.health")
 CHECK_TIMEOUT_S = 3
 # Anybody can call /healthz, so it must not be a way to keep the dependencies busy.
 CACHE_SECONDS = 5.0
+# Without it photos are still accepted, and wait in the queue.
+WORKER = "worker"
 
 Checks = dict[str, Callable[[], Any]]
 
@@ -42,6 +46,14 @@ def _check_redis(url: str) -> None:
         client.ping()
 
 
+def _check_worker(url: str) -> None:
+    with redis.Redis.from_url(
+        url, socket_connect_timeout=CHECK_TIMEOUT_S, socket_timeout=CHECK_TIMEOUT_S,
+    ) as client:
+        if not worker_is_alive(client):
+            raise RuntimeError("no worker has shown a sign of life")
+
+
 def get_health_checks(
     settings: AppSettings = Depends(get_app_settings),
     s3: Any = Depends(get_s3_client),
@@ -52,6 +64,7 @@ def get_health_checks(
         "redis": lambda: _check_redis(settings.redis_url),
         "queue": lambda: producer.list_topics(timeout=CHECK_TIMEOUT_S),
         "storage": lambda: s3.head_bucket(Bucket=settings.s3_bucket_raw),
+        WORKER: lambda: _check_worker(settings.redis_url),
     }
 
 
@@ -69,7 +82,15 @@ def run_checks(checks: Checks) -> dict[str, str]:
             # Details go to the log only: error texts can contain addresses and user names.
             logger.warning("health check failed: %s (%s)", name, type(exc).__name__, exc_info=exc)
             results[name] = "failed"
+    record_health(results)
     return results
+
+
+def overall(results: dict[str, str]) -> str:
+    broken = {name for name, result in results.items() if result != "ok"}
+    if not broken:
+        return "ok"
+    return "degraded" if broken == {WORKER} else "unavailable"
 
 
 class HealthReporter:

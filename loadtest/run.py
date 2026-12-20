@@ -48,6 +48,8 @@ ENV = {
     "EMBEDDING_BACKEND": "insightface", "EMBEDDING_MODEL_NAME": "insightface-buffalo_l",
     "MATCH_MIN_SIMILARITY": "0.40", "METRICS_ENABLED": "true", "MLFLOW_ENABLED": "false",
     "INGEST_HOST": "127.0.0.1", "INGEST_PORT": "8030",
+    # All pretend cameras share one address, and these tests look for the app's own limits.
+    "RATE_LIMIT_REQUESTS": "0", "RATE_LIMIT_PHOTOS": "0", "RATE_LIMIT_ADMIN_FAILURES": "0",
 }
 
 

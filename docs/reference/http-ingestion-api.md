@@ -10,6 +10,7 @@ Also reachable over LAN (`http://<host-lan-ip>:8000`) or a Cloudflare quick tunn
 | ------ | ---- |
 | `403` | The request was sent by another website in somebody's browser, or a browser uses a host name that is not in `TRUSTED_HOSTS` while no sign-in is needed |
 | `413` | The body is larger than `INGEST_MAX_UPLOAD_BYTES` (videos: `VIDEO_MAX_UPLOAD_BYTES`) plus 1 MiB for the form. It is refused while it arrives |
+| `429` | Too many requests from one address, photos from one device, or wrong admin tokens. `Retry-After` says how many seconds to wait; send the photo again then ([request limits](../configuration.md#request-limits)) |
 
 ## Endpoints
 
@@ -74,6 +75,7 @@ Registering never replaces a photo. If the name and the face both belong to a kn
 | Status | When |
 | ------ | ---- |
 | `401` | Missing/wrong admin token |
+| `429` | Too many wrong admin tokens from this address; the right one is refused too until `Retry-After` has passed |
 | `415` | Invalid JPEG |
 | `422` | Empty name, no face detected, or a photo that is unsuitable as a reference: several people, face too small, blurry, or turned away (InsightFace) |
 | `404` | Unknown `identity_id` on get/enroll/delete |
@@ -94,18 +96,24 @@ Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED
 
 ### `GET /healthz`
 
-Whether everything needed to accept frames can be reached. Needs no sign-in, and repeats its last answer for 5 seconds.
+Whether everything needed to accept and recognise frames works. Needs no sign-in, and repeats its last answer for 5 seconds.
 
-**Response `200`**, or `503` with `"status": "unavailable"`:
+**Response:**
 
 ```json
 {
   "status": "ok",
-  "checks": { "database": "ok", "redis": "ok", "queue": "ok", "storage": "ok" }
+  "checks": { "database": "ok", "redis": "ok", "queue": "ok", "storage": "ok", "worker": "ok" }
 }
 ```
 
-A check is `ok` or `failed`; the reason is in the service's log. The worker is not checked: it has its own metrics.
+| `status` | HTTP | Meaning |
+| -------- | ---- | ------- |
+| `ok` | `200` | Everything works |
+| `degraded` | `200` | Photos are accepted and wait in the queue, but no worker recognises them |
+| `unavailable` | `503` | Photos cannot be accepted |
+
+A check is `ok` or `failed`; the reason is in the service's log. The worker counts as failed when it has shown no sign of life for 60 seconds. A monitoring service that only looks at the HTTP code does not notice that; let it look for `"status":"ok"`.
 
 ### `GET /ingest/result/{request_id}`
 

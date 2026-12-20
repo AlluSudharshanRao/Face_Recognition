@@ -67,6 +67,7 @@ Voting, matching, and notification settings come from [Configuration](../configu
 ## When a frame fails
 
 - **Postgres, Redis or object storage is down:** the worker retries the same frame for `WORKER_RETRY_SECONDS`, then exits without committing it. It is read again on restart, so nothing is lost.
+- **The worker hangs:** after 5 minutes without progress it ends itself with code 70, so that whatever started it can start it again. The frame is read again.
 - **The frame itself is bad:** it is copied to `frames.failed`, recorded as `worker.failed` in `audit_log`, and skipped. List them with:
 
 ```powershell

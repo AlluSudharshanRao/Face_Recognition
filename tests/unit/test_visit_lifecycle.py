@@ -133,4 +133,4 @@ def test_worker_behind_on_a_partition_does_not_sweep_it() -> None:
     consumer.position.return_value = [tp(0, 10), tp(1, 4), tp(2, -1001), tp(3, -1001)]
     consumer.get_watermark_offsets.side_effect = lambda p, timeout: (0, 10)
     consumer.committed.side_effect = lambda ps, timeout: [tp(ps[0].partition, 10 if ps[0].partition == 2 else -1001)]
-    assert worker._caught_up_partitions(consumer) == {0, 2}
+    assert worker._unread(consumer) == {0: 0, 1: 6, 2: 0, 3: 10}

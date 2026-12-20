@@ -17,6 +17,7 @@ from fr_core.embeddings import get_embedder, search_matches
 from fr_core.embeddings.embedder import Embedder, FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.match import MatchResult
 from fr_core.embeddings.quality import is_clear
+from fr_core.heartbeat import Heartbeat
 from fr_core.retention import apply_frame_retention
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.settings import AppSettings
@@ -40,9 +41,11 @@ from fr_worker.errors import describe_error, is_retryable, is_temporary_queue_er
 from fr_worker.events import persist_committed_event, persist_visit_event
 from fr_ingest.logging_setup import configure_logging
 from fr_core.observability.metrics import (
+    record_photos_waiting,
     record_worker_error,
     record_worker_event_committed,
     record_worker_processed,
+    record_worker_set_aside,
     record_worker_skipped,
     start_worker_metrics_server,
 )
@@ -614,12 +617,14 @@ def _seen_face(row: dict[str, Any], face: FaceEmbedding) -> SeenFace:
 
 
 def _process_with_retry(
-    incoming: FrameIncomingMessage, *, settings: AppSettings, stop: threading.Event, **deps: Any,
+    incoming: FrameIncomingMessage, *, settings: AppSettings, stop: threading.Event, heartbeat: Heartbeat,
+    **deps: Any,
 ) -> None:
     """Process one frame, waiting out short outages instead of failing the frame."""
     give_up_at = time.monotonic() + settings.worker_retry_seconds
     delay = 1.0
     while True:
+        heartbeat.beat()
         try:
             process_incoming(incoming, settings=settings, **deps)
             return
@@ -673,17 +678,16 @@ def _set_aside(
         logger.warning("could not record the failed frame in audit_log", exc_info=True)
 
 
-def _caught_up_partitions(consumer: Consumer) -> set[int]:
-    """Assigned partitions with no unread messages."""
-    caught_up: set[int] = set()
+def _unread(consumer: Consumer) -> dict[int, int]:
+    """How many messages wait in each assigned partition."""
+    unread: dict[int, int] = {}
     for tp in consumer.position(consumer.assignment()):
         low, high = consumer.get_watermark_offsets(tp, timeout=5)
         offset = tp.offset
         if offset < 0:  # nothing read since assignment: resume point is the committed offset
             offset = consumer.committed([tp], timeout=5)[0].offset
-        if (offset if offset >= 0 else low) >= high:
-            caught_up.add(tp.partition)
-    return caught_up
+        unread[tp.partition] = max(0, high - (offset if offset >= 0 else low))
+    return unread
 
 
 def _commit(consumer: Consumer, msg: Message) -> None:
@@ -700,7 +704,9 @@ def _sweep_idle_visits(
     consumer: Consumer, *, settings: AppSettings, visit_store: VisitStore, dispatcher: NotificationDispatcher,
 ) -> None:
     try:
-        partitions = _caught_up_partitions(consumer)
+        unread = _unread(consumer)
+        record_photos_waiting(sum(unread.values()), settings)
+        partitions = {partition for partition, count in unread.items() if count == 0}
         if partitions:
             finalize_idle_visits(
                 settings=settings, visit_store=visit_store, dispatcher=dispatcher, partitions=partitions,
@@ -758,9 +764,12 @@ def run(
 
     # Last, because loading the model takes seconds and cameras assigned to this worker wait for it.
     consumer = build_consumer(settings, group_id=group_id, auto_offset_reset=auto_offset_reset)
+    heartbeat = Heartbeat(settings)
     try:
         consumer.subscribe([settings.kafka_topic_frames_incoming])
+        heartbeat.start()
         while not stop.is_set():
+            heartbeat.beat()
             # A filtered run looks for one frame only; it must not act on other devices' visits.
             if request_id_filter is None and time.monotonic() >= next_sweep:
                 _sweep_idle_visits(
@@ -801,6 +810,7 @@ def run(
                     incoming,
                     settings=settings,
                     stop=stop,
+                    heartbeat=heartbeat,
                     s3=s3,
                     embedder=embedder,
                     voter=voter,
@@ -818,6 +828,7 @@ def run(
                     extra={"request_id": incoming.request_id, "device_id": incoming.device_id},
                 )
                 _set_aside(msg, incoming, exc, settings=settings, producer=producer)
+                record_worker_set_aside(settings)
                 record_worker_skipped(settings)
                 _commit(consumer, msg)
                 continue
@@ -833,4 +844,5 @@ def run(
         logger.info("worker stopped")
         return processed
     finally:
+        heartbeat.stop()
         consumer.close()

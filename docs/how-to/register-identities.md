@@ -12,6 +12,8 @@ Person registration stores a **reference face** so later doorbell frames can mat
 ADMIN_API_TOKEN=dev-admin-token
 ```
 
+That token is public, because it is in these docs. Before other devices can reach the API, make your own with `openssl rand -hex 32`.
+
 Restart `fr_ingest` after changing `.env`.
 
 If `ADMIN_API_TOKEN` is empty and `AUTH_MODE=disabled`, registration is open (local-only; do not expose a tunnel in that mode).
@@ -142,17 +144,18 @@ From any other device:
 
 ```bash
 BASE="https://YOUR-SUBDOMAIN.trycloudflare.com"
+TOKEN="your own ADMIN_API_TOKEN"
 
-curl -s -H "X-Admin-Token: dev-admin-token" "$BASE/healthz"
-curl -s -H "X-Admin-Token: dev-admin-token" "$BASE/identities"
+curl -s -H "X-Admin-Token: $TOKEN" "$BASE/healthz"
+curl -s -H "X-Admin-Token: $TOKEN" "$BASE/identities"
 
 curl -X POST "$BASE/identities/register" \
-  -H "X-Admin-Token: dev-admin-token" \
+  -H "X-Admin-Token: $TOKEN" \
   -F "display_name=Alice" \
   -F "frame=@/path/to/alice.jpg;type=image/jpeg"
 ```
 
-Always set a non-empty `ADMIN_API_TOKEN` before exposing a tunnel.
+Never expose a tunnel without an `ADMIN_API_TOKEN` of your own: everybody knows the one in the examples.
 
 ## Delete a person
 

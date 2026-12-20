@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
@@ -17,7 +18,12 @@ COMMON_SETTINGS_CONFIG = SettingsConfigDict(
     env_file=(".env", ".env.local"),
     env_file_encoding="utf-8",
     extra="ignore",
+    hide_input_in_errors=True,  # otherwise a refused start writes passwords to the log
 )
+
+# Passwords everybody knows: those of infra/docker-compose.yml and common examples.
+_KNOWN_PASSWORDS = frozenset({"", "app", "minioadmin", "admin", "postgres", "password", "changeme", "secret"})
+_MIN_ADMIN_TOKEN_CHARS = 32
 
 
 class DatabaseSettings(BaseSettings):
@@ -43,6 +49,11 @@ class AppSettings(DatabaseSettings):
 
     redis_url: str = Field(validation_alias="REDIS_URL")
     kafka_brokers: str = Field(validation_alias="KAFKA_BROKERS")
+    kafka_username: str | None = Field(default=None, validation_alias="KAFKA_USERNAME")
+    kafka_password: str | None = Field(default=None, validation_alias="KAFKA_PASSWORD")
+    kafka_tls: bool = Field(
+        default=False, validation_alias="KAFKA_TLS", description="Encrypt the connection to the queue.",
+    )
     kafka_topic_frames_incoming: str = Field(
         default="frames.incoming",
         validation_alias="KAFKA_TOPIC_FRAMES_INCOMING",
@@ -93,6 +104,25 @@ class AppSettings(DatabaseSettings):
         "and APIs that need no sign-in. Local names and IP addresses always may.",
     )
 
+    rate_limit_requests: int = Field(
+        default=1200,
+        ge=0,
+        validation_alias="RATE_LIMIT_REQUESTS",
+        description="Requests per minute from one network address (0 = no limit).",
+    )
+    rate_limit_photos: int = Field(
+        default=300,
+        ge=0,
+        validation_alias="RATE_LIMIT_PHOTOS",
+        description="Photos per minute from one device; a video counts as its sampled photos (0 = no limit).",
+    )
+    rate_limit_admin_failures: int = Field(
+        default=10,
+        ge=0,
+        validation_alias="RATE_LIMIT_ADMIN_FAILURES",
+        description="Wrong admin tokens per minute from one network address (0 = no limit).",
+    )
+
     log_level: Literal["NOTSET", "DEBUG", "INFO", "WARN", "WARNING", "ERROR", "FATAL", "CRITICAL"] = Field(
         default="INFO", validation_alias="LOG_LEVEL",
     )
@@ -103,6 +133,15 @@ class AppSettings(DatabaseSettings):
         validation_alias="FRAME_RETENTION_DAYS",
         description="Camera photos are deleted after this many days (0 = never).",
     )
+
+    erasure_ledger_file: str | None = Field(
+        default=None,
+        validation_alias="ERASURE_LEDGER_FILE",
+        description="Removals are also written here, so that restoring a backup can repeat them.",
+    )
+
+    ingest_tls_cert_file: str | None = Field(default=None, validation_alias="INGEST_TLS_CERT_FILE")
+    ingest_tls_key_file: str | None = Field(default=None, validation_alias="INGEST_TLS_KEY_FILE")
 
     ingest_max_upload_bytes: int = Field(
         default=5_242_880,
@@ -318,9 +357,37 @@ class AppSettings(DatabaseSettings):
             raise ValueError(f"EMBEDDING_DIM={DEFAULT_EMBEDDING_DIM} is the only size the database can store")
         if self.kafka_topic_frames_failed == self.kafka_topic_frames_incoming:
             raise ValueError("KAFKA_TOPIC_FRAMES_FAILED must differ from KAFKA_TOPIC_FRAMES_INCOMING")
+        if bool(self.kafka_username) != bool(self.kafka_password):
+            raise ValueError("KAFKA_USERNAME and KAFKA_PASSWORD are only useful together")
+        if bool(self.ingest_tls_cert_file) != bool(self.ingest_tls_key_file):
+            raise ValueError("INGEST_TLS_CERT_FILE and INGEST_TLS_KEY_FILE are only useful together")
         if self.notification_channel != NotificationChannel.LOG:
             raise ValueError(f"NOTIFICATION_CHANNEL={self.notification_channel.value} is not available yet; use log")
         return self
+
+    @model_validator(mode="after")
+    def _safe_for_production(self) -> AppSettings:
+        if self.app_env == "prod" and (problems := self.production_problems()):
+            raise ValueError("APP_ENV=prod refuses to start with unsafe settings: " + "; ".join(problems))
+        return self
+
+    def production_problems(self) -> list[str]:
+        """What makes these settings unsafe for real use. Never contains a password itself."""
+        token = (self.admin_api_token or "").strip()
+        checks = [
+            (self.auth_mode == "disabled", "AUTH_MODE=disabled lets anybody send photos and read results"),
+            (bool(token) and len(token) < _MIN_ADMIN_TOKEN_CHARS,
+             f"ADMIN_API_TOKEN is the published example or shorter than {_MIN_ADMIN_TOKEN_CHARS} characters"),
+            (self.is_tools_register_enabled(), "TOOLS_REGISTER_ENABLED lets anybody register faces without sign-in"),
+            (_has_known_password(self.database_url), "DATABASE_URL has no password or a well-known one"),
+            (_has_known_password(self.redis_url), "REDIS_URL has no password or a well-known one"),
+            (self.s3_secret_key.strip().lower() in _KNOWN_PASSWORDS, "S3_SECRET_KEY is a well-known password"),
+            ((self.kafka_password or "").strip().lower() in _KNOWN_PASSWORDS,
+             "KAFKA_PASSWORD is missing or well-known, so anybody who reaches the queue can read and add photos"),
+            (self.embedding_backend == "deterministic",
+             "EMBEDDING_BACKEND=deterministic is a stand-in for tests that recognises nobody"),
+        ]
+        return [problem for is_unsafe, problem in checks if is_unsafe]
 
     def trusted_host_names(self) -> set[str]:
         return {name.strip().lower() for name in self.trusted_hosts.split(",") if name.strip()}
@@ -344,8 +411,15 @@ class AppSettings(DatabaseSettings):
             "auth_mode": self.auth_mode,
             "tools_register_enabled": str(self.is_tools_register_enabled()),
             "trusted_hosts": self.trusted_hosts,
+            "https": str(bool(self.ingest_tls_cert_file)),
+            "kafka_sign_in": str(bool(self.kafka_username)),
+            "kafka_tls": str(self.kafka_tls),
+            "erasure_ledger_file": self.erasure_ledger_file or "",
             "log_level": self.log_level,
             "frame_retention_days": str(self.frame_retention_days),
+            "rate_limit_requests": str(self.rate_limit_requests),
+            "rate_limit_photos": str(self.rate_limit_photos),
+            "rate_limit_admin_failures": str(self.rate_limit_admin_failures),
             "ingest_max_upload_bytes": str(self.ingest_max_upload_bytes),
             "ingest_idempotency_ttl_seconds": str(self.ingest_idempotency_ttl_seconds),
             "embedding_backend": self.embedding_backend,
@@ -366,6 +440,14 @@ class AppSettings(DatabaseSettings):
             "mlflow_enabled": str(self.mlflow_enabled),
             "mlflow_tracking_uri": self.mlflow_tracking_uri,
         }
+
+
+def _has_known_password(url: str) -> bool:
+    try:
+        password = urlsplit(url).password
+    except ValueError:
+        return False  # not readable here; connecting will say what is wrong with it
+    return unquote(password or "").strip().lower() in _KNOWN_PASSWORDS
 
 
 def _host_only(url: str) -> str:

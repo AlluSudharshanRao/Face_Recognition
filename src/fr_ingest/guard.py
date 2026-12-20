@@ -1,4 +1,4 @@
-"""Checks made before a request is read: other websites, and oversized uploads."""
+"""Checks made before a request is read: too many, from other websites, or too large."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from fr_core.settings import AppSettings
 from fr_ingest.deps import settings_for_request
+from fr_ingest.limits import client_address, too_many
 
 logger = logging.getLogger("fr_ingest.guard")
 
@@ -33,6 +34,16 @@ class RequestGuardMiddleware:
 
         request = Request(scope)
         settings = settings_for_request(request)
+        if settings is not None and request.url.path not in _HARMLESS_PATHS:
+            wait = request.app.state.allowances.take(
+                ("address", client_address(request)), settings.rate_limit_requests,
+            )
+            if wait:
+                error = too_many(wait)
+                response = JSONResponse({"detail": error.detail}, error.status_code, error.headers)
+                await response(scope, receive, send)
+                return
+
         refusal = cross_site_refusal(request, settings)
         if refusal:
             logger.warning("request refused: %s", refusal, extra={"path": request.url.path})
@@ -128,6 +139,15 @@ def _needs_sign_in(path: str, settings: AppSettings | None) -> bool:
     if path.startswith("/identities") and (settings.admin_api_token or "").strip():
         return True
     return settings.auth_mode != "disabled"
+
+
+def is_this_computer(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def is_trusted_host(host_header: str, settings: AppSettings | None) -> bool:

@@ -28,7 +28,7 @@ See [Design overview](design-overview.md) for the full system picture, [Stage re
 ```powershell
 cd "C:\Users\sudha\OneDrive\Desktop\Face recognition"
 python -m venv .venv
-.\.venv\Scripts\pip install -e ".[test]"
+.\.venv\Scripts\pip install -c constraints.txt -e ".[test]"
 copy .env.example .env
 .\.venv\Scripts\python -m fr_core.config_check
 ```
@@ -123,6 +123,8 @@ Detail: [Run worker](how-to/run-worker.md), [Temporal voting](how-to/temporal-vo
 ```
 
 Integration tests require Docker stack + `.env` (see CI in `.github/workflows/ci.yml`).
+
+GitHub runs all of them on every push, including those with the real face model; there, a skipped test counts as failed. `.github/workflows/security.yml` looks for known security problems in our packages (also once a week) and in our code.
 
 ## Next steps
 

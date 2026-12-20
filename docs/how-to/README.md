@@ -16,6 +16,7 @@ Task-oriented documentation: short procedures that answer "How do I …?" for op
 | [Temporal voting](temporal-voting.md) | 6 | Redis voting, cooldown, `events` (skipped when `visit_id` set) |
 | [Notifications](notifications.md) | 7 | Log stub; `notifications` rows |
 | [Run E2E and failure drills](run-e2e.md) | 8 | `python -m fr_e2e` happy path + dependency drills |
+| [Run in production](run-in-production.md) | — | Own passwords, HTTPS, restarts, backups and restoring, alerts |
 | [Observability (MLflow, Prometheus, Grafana)](observability.md) | — | Experiment tracking and monitoring |
 
 Stage 0 (config gate) is covered in [Getting started](../getting-started.md#1-python-environment-stage-0).

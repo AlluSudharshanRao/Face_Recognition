@@ -1,0 +1,64 @@
+# promtool test rules alerts.test.yml    (part of: python -m pytest -m production)
+rule_files: [alerts.yml]
+evaluation_interval: 1m
+tests:
+  - name: everything works, so only the sign of life is sent
+    interval: 1m
+    input_series:
+      - {series: 'up{job="api"}', values: 1x200}
+      - {series: 'up{job="worker"}', values: 1x200}
+      - {series: 'up{job="backup"}', values: 1x200}
+      - {series: 'fr_worker_alive_timestamp_seconds{job="worker"}', values: 0+60x200}
+      - {series: 'fr_part_works{part="database"}', values: 1x200}
+      - {series: fr_worker_photos_waiting, values: 5x200}
+      - {series: fr_worker_photos_set_aside_total, values: 3x200}
+      - {series: 'fr_disk_free_ratio{disk="backups"}', values: 0.4x200}
+      - {series: 'process_start_time_seconds{job="api"}', values: 5x100 900x100}
+      - {series: fr_backup_last_success_timestamp_seconds, values: 0x200}
+      - {series: fr_certificate_expires_timestamp_seconds, values: 34300800x200}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 180m
+        exp_samples: [{labels: '{alertname="StillWatching"}', value: 1}]
+  - name: everything is broken
+    interval: 1m
+    input_series:
+      - {series: 'up{job="api"}', values: 0x2000}
+      - {series: 'up{job="worker"}', values: 0x2000}
+      - {series: 'up{job="backup"}', values: 0x2000}
+      - {series: 'fr_part_works{part="database"}', values: 0x2000}
+      - {series: 'fr_part_works{part="worker"}', values: 0x2000}
+      - {series: fr_worker_photos_waiting, values: 300x2000}
+      - {series: fr_worker_photos_set_aside_total, values: 0+1x2000}
+      - {series: 'fr_ingest_http_requests_total{status="503",path="/ingest/frame"}', values: 0+2x2000}
+      - {series: 'fr_disk_free_ratio{disk="backups"}', values: 0.05x2000}
+      - {series: 'process_start_time_seconds{job="api"}', values: 0+60x2000}
+      - {series: fr_backup_last_success_timestamp_seconds, values: 0x2000}
+      - {series: fr_certificate_expires_timestamp_seconds, values: 1728000x2000}
+    promql_expr_test:
+      - expr: count by (alertname) (ALERTS{alertstate="firing"})
+        eval_time: 1900m
+        exp_samples:
+          - {labels: '{alertname="WorkerDown"}', value: 1}
+          - {labels: '{alertname="ApiDown"}', value: 1}
+          - {labels: '{alertname="PartDown"}', value: 1}
+          - {labels: '{alertname="PhotosWaiting"}', value: 1}
+          - {labels: '{alertname="PhotosSetAside"}', value: 1}
+          - {labels: '{alertname="ApiErrors"}', value: 1}
+          - {labels: '{alertname="KeepsRestarting"}', value: 1}
+          - {labels: '{alertname="BackupMissing"}', value: 1}
+          - {labels: '{alertname="BackupServiceDown"}', value: 1}
+          - {labels: '{alertname="DiskAlmostFull"}', value: 1}
+          - {labels: '{alertname="CertificateExpires"}', value: 1}
+          - {labels: '{alertname="StillWatching"}', value: 1}
+  - name: the worker runs but is stuck
+    interval: 1m
+    input_series:
+      - {series: 'up{job="worker"}', values: 1x30}
+      - {series: 'fr_worker_alive_timestamp_seconds{job="worker"}', values: 0+60x10 600x20}
+    alert_rule_test:
+      - {eval_time: 11m, alertname: WorkerDown, exp_alerts: []}
+    promql_expr_test:
+      - expr: count(ALERTS{alertname="WorkerDown",alertstate="firing"})
+        eval_time: 15m
+        exp_samples: [{labels: '{}', value: 1}]

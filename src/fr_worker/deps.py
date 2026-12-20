@@ -5,6 +5,7 @@ from functools import lru_cache
 import boto3
 from confluent_kafka import Consumer, Producer
 
+from fr_core.queue import queue_connection
 from fr_core.settings import AppSettings, get_settings
 
 
@@ -28,13 +29,13 @@ def get_s3_client(settings: AppSettings):
 
 
 def build_producer(settings: AppSettings) -> Producer:
-    return Producer({"bootstrap.servers": settings.kafka_brokers})
+    return Producer(queue_connection(settings))
 
 
 def build_consumer(settings: AppSettings, *, group_id: str, auto_offset_reset: str = "earliest") -> Consumer:
     return Consumer(
         {
-            "bootstrap.servers": settings.kafka_brokers,
+            **queue_connection(settings),
             "group.id": group_id,
             "auto.offset.reset": auto_offset_reset,
             "enable.auto.commit": False,
