@@ -64,8 +64,10 @@ def test_get_embedder_deterministic() -> None:
 
 @pytest.mark.unit
 def test_get_embedder_rejects_unknown_backend() -> None:
+    with pytest.raises(ValueError, match="EMBEDDING_BACKEND"):
+        _base_settings(EMBEDDING_BACKEND="magic")
     with pytest.raises(ValueError, match="Unknown EMBEDDING_BACKEND"):
-        get_embedder(_base_settings(EMBEDDING_BACKEND="magic"))
+        get_embedder(_base_settings().model_copy(update={"embedding_backend": "magic"}))
 
 
 @pytest.mark.unit

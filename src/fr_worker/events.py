@@ -11,17 +11,30 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from fr_core.db.models import Event, EventType, RecognitionStatus
+from fr_core.db.models import Event, EventType, Identity, RecognitionStatus
 from fr_core.schemas import FrameIncomingMessage
 from fr_core.visit.aggregate import (
     VisitAggregate,
+    confirmed_identities,
+    possible_identities,
     primary_identity,
     tracks_for_event,
     unknown_track_count,
-    visit_event_request_id,
     visit_summary,
 )
-from fr_core.voting.engine import VoteDecision, VoteResult
+from fr_core.voting.types import VoteDecision, VoteResult
+
+
+def _update_names(session: Session, entries: list[dict[str, Any]]) -> None:
+    """Use people's current names: a quiet visit is read before erasing somebody is locked out."""
+    ids = {uuid.UUID(entry["identity_id"]) for entry in entries if entry.get("identity_id")}
+    if not ids:
+        return
+    rows = session.execute(select(Identity.id, Identity.display_name).where(Identity.id.in_(ids)))
+    names = {str(identity_id): name for identity_id, name in rows}
+    for entry in entries:
+        if entry.get("identity_id") in names:
+            entry["display_name"] = names[entry["identity_id"]]
 
 
 def persist_committed_event(
@@ -35,7 +48,7 @@ def persist_committed_event(
     Returns ``(event_id, created)`` where ``created`` is False when the row already existed.
     """
     source = decision.source or incoming
-    commit_request_id = source.request_id
+    commit_request_id = decision.event_request_id or source.request_id
     existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one_or_none()
     if existing is not None:
         return existing.id, False
@@ -63,7 +76,12 @@ def persist_committed_event(
         raw_s3_key=source.s3_key,
         location=source.location,
         quality_hints=source.quality_hints,
-        metadata_json={"vote_count": decision.vote_count},
+        metadata_json={
+            "vote_count": decision.vote_count,
+            "people_count": decision.people_count,
+            "unclear": decision.unclear,
+            "possible_identities": list(decision.possible_identities),
+        },
     )
     try:
         # SAVEPOINT so a unique-race does not roll back prior audit rows in this session.
@@ -84,13 +102,14 @@ def persist_visit_event(
     *,
     aggregate: VisitAggregate,
 ) -> tuple[uuid.UUID, bool]:
-    """Insert one event for a finalized visit (idempotent on visit:{visit_id})."""
-    commit_request_id = visit_event_request_id(aggregate.visit_id)
+    """Insert one event for a finalized visit (idempotent per visit)."""
+    commit_request_id = aggregate.event_request_id
     existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one_or_none()
     if existing is not None:
         return existing.id, False
 
     observed_at = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=aggregate.last_ts_ms or incoming.timestamp_ms)
+    _update_names(session, [*aggregate.identities.values(), *aggregate.tracks.values()])
     identity_raw, similarity, _display = primary_identity(aggregate)
     identity_id = uuid.UUID(identity_raw) if identity_raw else None
     if identity_id is not None:
@@ -105,11 +124,13 @@ def persist_visit_event(
         "summary": visit_summary(aggregate),
         "frame_count": aggregate.frame_count,
         "request_ids": list(aggregate.request_ids),
-        "identities": list(aggregate.identities.values()),
+        "identities": confirmed_identities(aggregate),
+        "possible_identities": possible_identities(aggregate),
         "tracks": tracks_for_event(aggregate),
         "unknown_track_count": unknown_track_count(aggregate),
         "unknown_face_sightings": aggregate.unknown_face_sightings,
         "max_unknowns_in_one_frame": aggregate.max_unknowns_in_one_frame,
+        "unclear_face_sightings": aggregate.unclear_face_sightings,
     }
 
     event = Event(

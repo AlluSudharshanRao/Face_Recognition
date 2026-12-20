@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import pytest
+
 from fr_core.observability.metrics import metrics_enabled, observe_http_request
 from fr_core.observability.mlflow_tracking import mlflow_enabled
-from fr_core.settings import AppSettings
+from test_identities_api import _settings
+
+pytestmark = pytest.mark.unit
 
 
-def test_metrics_disabled_is_noop(monkeypatch) -> None:
-    monkeypatch.setenv("METRICS_ENABLED", "false")
-    settings = AppSettings()
+def test_metrics_disabled_is_noop() -> None:
+    settings = _settings(METRICS_ENABLED=False)
     assert not metrics_enabled(settings)
     observe_http_request(
         method="GET",
@@ -20,7 +23,5 @@ def test_metrics_disabled_is_noop(monkeypatch) -> None:
     )
 
 
-def test_mlflow_disabled_by_default(monkeypatch) -> None:
-    monkeypatch.setenv("MLFLOW_ENABLED", "false")
-    settings = AppSettings()
-    assert not mlflow_enabled(settings)
+def test_mlflow_disabled_by_default() -> None:
+    assert not mlflow_enabled(_settings())

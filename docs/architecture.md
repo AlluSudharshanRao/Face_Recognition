@@ -41,7 +41,7 @@ flowchart LR
 | ML worker | `fr_worker` | Consume → fetch → `embed_all` match → temporal vote **or** visit aggregate → event → notify |
 | Object store | MinIO (local) | Raw frames (`S3_BUCKET_RAW`) |
 | Database | Postgres 16 + pgvector | Persistent state (identities + embeddings written by register/enroll) |
-| Cache | Redis 7 | Ingest idempotency, vote windows, cooldowns, visit aggregates (`fr:visit:*`) |
+| Cache | Redis 7 | Ingest idempotency, recent faces and cooldowns per camera (`fr:camera:*`), visit aggregates (`fr:visit:*`) |
 
 ## Worker processing stages
 
@@ -51,7 +51,7 @@ Each Kafka message triggers one `process_incoming()` call:
 | ----- | ----------- | -------- |
 | 1 | `stage4.worker` | Fetch JPEG from MinIO |
 | 2 | `stage5.match` | Embed + pgvector search |
-| 3 | `stage6.voting` | Redis consensus; maybe insert `events` |
+| 3 | `stage6.voting` | Redis consensus per person; maybe insert `events` |
 | 4 | `stage7.notify` | One `notifications` row + log dispatch (new events only) |
 
 ## Shared library: `fr_core`

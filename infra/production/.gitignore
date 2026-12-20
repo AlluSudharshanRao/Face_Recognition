@@ -1,0 +1,7 @@
+# Made by setup.sh: passwords, keys, face data.
+.env
+alertmanager.yml
+secrets/
+tls/
+backups/
+model/

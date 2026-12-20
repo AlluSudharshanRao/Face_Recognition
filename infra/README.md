@@ -1,5 +1,7 @@
 # Local infrastructure (Stage 1+)
 
+For local use. The installation for real use is in [production/](production/docker-compose.yml): [run in production](../docs/how-to/run-in-production.md).
+
 Docker Compose stack: **PostgreSQL 16 + pgvector**, **Redis 7**, **MinIO**, **Redpanda**, **MLflow**, **Prometheus**, **Grafana**.
 
 ## Commands (from repository root)
@@ -31,7 +33,7 @@ docker compose -f infra/docker-compose.yml down -v
 | Redis     | 6379      | no password |
 | MinIO API | 9000      | `minioadmin` / `minioadmin` |
 | MinIO UI  | 9001      | same |
-| Kafka API | 19092     | broker list for apps on host: `localhost:19092` |
+| Kafka API | 19092     | broker list for apps on host: `127.0.0.1:19092` (not `localhost`, which can mean IPv6) |
 | MLflow    | 5000      | tracking UI; artifacts on MinIO bucket `mlflow` |
 | Prometheus | 9090     | scrapes app metrics on host |
 | Grafana   | 3000      | `admin` / `admin`; dashboard *Face recognition pipeline* |

@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Numeric, String, Text, UniqueConstraint, func
+from sqlalchemy import DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -113,11 +113,11 @@ class Identity(Base):
 
 
 class IdentityEmbedding(Base):
-    """Face embedding for vector similarity search (pgvector)."""
+    """One reference photo of a person, as an embedding for similarity search (pgvector)."""
 
     __tablename__ = "identity_embeddings"
     __table_args__ = (
-        UniqueConstraint("identity_id", "model_name", name="uq_identity_embeddings_identity_model"),
+        Index("ix_identity_embeddings_identity_id_model_name", "identity_id", "model_name"),
         Index("ix_identity_embeddings_model_name", "model_name"),
     )
 

@@ -57,7 +57,7 @@ See [Register identities](register-identities.md) for LAN / Cloudflare Tunnel ex
 .\.venv\Scripts\python -m fr_core.enroll --name "Alice" --image .\alice.jpg
 ```
 
-With InsightFace the image must contain a detectable face; otherwise the CLI exits with code `2` (HTTP returns `422`).
+With InsightFace the image must show one clear face; otherwise the CLI exits with code `2` (HTTP returns `422`). If the name or the face already belongs to another person, it exits with code `3` (HTTP `409`) and changes nothing; add `--separate-person` if it really is somebody else. See [Same name, same face](register-identities.md#same-name-same-face).
 
 ## Match
 

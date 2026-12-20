@@ -1,0 +1,316 @@
+# The system for real use. First: ./setup.sh, then: docker compose up -d
+# Explained in docs/how-to/run-in-production.md.
+#
+# - Everything starts again by itself after a crash or a restart of the computer.
+# - Only the API can be reached from outside, with HTTPS. The other parts share a network that has
+#   no way out, and each one asks for its own password.
+# - Images are named by content (sha256), because a version tag can be moved to something else.
+
+name: ${COMPOSE_PROJECT_NAME:-face-recognition}
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: "5"}
+
+x-service: &service
+  restart: unless-stopped
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+
+x-once: &once
+  restart: on-failure:10
+  logging: *logging
+  security_opt: ["no-new-privileges:true"]
+
+x-app: &app
+  image: ${APP_IMAGE:-face-recognition:local}
+  user: ${APP_UID:?run setup.sh first}:${APP_GID:?run setup.sh first}
+  init: true
+  read_only: true
+  tmpfs: ["/tmp:mode=1777"]
+  cap_drop: [ALL]
+
+x-app-settings: &app-settings
+  APP_ENV: prod
+  AUTH_MODE: required
+  TOOLS_REGISTER_ENABLED: "false"
+  JWT_PUBLIC_KEY_PEM: ${JWT_PUBLIC_KEY_PEM}
+  ADMIN_API_TOKEN: ${ADMIN_API_TOKEN}
+  DATABASE_URL: postgresql+psycopg://app:${POSTGRES_PASSWORD}@postgres:5432/app
+  REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+  KAFKA_BROKERS: redpanda:9092
+  KAFKA_USERNAME: app
+  KAFKA_PASSWORD: ${KAFKA_PASSWORD}
+  S3_ENDPOINT: http://minio:9000
+  S3_ACCESS_KEY: app
+  S3_SECRET_KEY: ${S3_PASSWORD}
+  S3_BUCKET_RAW: frames-raw
+  S3_BUCKET_CROPS: frames-crops
+  S3_BUCKET_EVENTS: frames-events
+  S3_BUCKET_MODELS: models
+  EMBEDDING_BACKEND: insightface
+  EMBEDDING_MODEL_NAME: insightface-buffalo_l
+  MATCH_MIN_SIMILARITY: ${MATCH_MIN_SIMILARITY:-0.40}
+  FRAME_RETENTION_DAYS: ${FRAME_RETENTION_DAYS:-30}
+  RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-1200}
+  RATE_LIMIT_PHOTOS: ${RATE_LIMIT_PHOTOS:-300}
+  ERASURE_LEDGER_FILE: /removed/people.jsonl
+
+services:
+  postgres:
+    <<: *service
+    image: pgvector/pgvector:pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_INITDB_ARGS: --data-checksums --auth-host=scram-sha-256
+    volumes: ["postgres_data:/var/lib/postgresql/data"]
+    networks: [backend]
+    shm_size: 256m
+    stop_grace_period: 60s
+    healthcheck:
+      # Not the database of the app: restoring a backup needs that one to be unused.
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "postgres", "-h", "127.0.0.1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+  redis:
+    <<: *service
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    user: redis
+    read_only: true
+    tmpfs: ["/tmp:mode=1777"]
+    cap_drop: [ALL]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    # In a file, because every program on the computer can read the arguments of another.
+    command:
+      - sh
+      - -c
+      - |
+        umask 077
+        printf 'appendonly yes\ndir /data\nrequirepass %s\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf
+    volumes: ["redis_data:/data"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  minio:
+    <<: *service
+    image: pgsty/minio:RELEASE.2026-06-18T00-00-00Z@sha256:dacff8306a6e0a734518533992dbdcca26bc1ca47f77cf47cb9945725f92b29b
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: admin
+      MINIO_ROOT_PASSWORD: ${S3_ADMIN_PASSWORD}
+      MINIO_BROWSER: "off"
+    volumes: ["minio_data:/data"]
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "curl", "-fs", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  # The app gets a user of its own, which can only use these buckets.
+  minio-init:
+    <<: *once
+    image: pgsty/mc@sha256:6dbd022bd3c11bad8242646240b8fcd28f6facc1121b3616f6d0a49771f05080
+    depends_on: {minio: {condition: service_healthy}}
+    environment:
+      MC_HOST_store: http://admin:${S3_ADMIN_PASSWORD}@minio:9000
+      S3_PASSWORD: ${S3_PASSWORD}
+    networks: [backend]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        for bucket in frames-raw frames-crops frames-events models; do
+          mc mb --ignore-existing "store/$$bucket"
+        done
+        cat > /tmp/policy.json <<'POLICY'
+        {"Version": "2012-10-17", "Statement": [{"Effect": "Allow", "Action": ["s3:*"], "Resource": [
+          "arn:aws:s3:::frames-raw", "arn:aws:s3:::frames-raw/*",
+          "arn:aws:s3:::frames-crops", "arn:aws:s3:::frames-crops/*",
+          "arn:aws:s3:::frames-events", "arn:aws:s3:::frames-events/*",
+          "arn:aws:s3:::models", "arn:aws:s3:::models/*"]}]}
+        POLICY
+        mc admin policy create store app-buckets /tmp/policy.json
+        mc admin user add store app "$$S3_PASSWORD"
+        mc admin policy entities store --user app | grep -q app-buckets \
+          || mc admin policy attach store app-buckets --user app
+
+  redpanda:
+    <<: *service
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.11@sha256:e51aa0f712861f8d4fc8e37ec5685ef96167434bb687e5ff6907e0b4994c2ce4
+    init: true
+    environment: &queue-sign-in
+      RP_BOOTSTRAP_USER: app:${KAFKA_PASSWORD}
+      RPK_BROKERS: redpanda:9092
+      RPK_USER: app
+      RPK_PASS: ${KAFKA_PASSWORD}
+      RPK_SASL_MECHANISM: SCRAM-SHA-256
+    # The settings file leaves out two web services that would let anybody in without a password.
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        cp /config/redpanda.yaml /etc/redpanda/redpanda.yaml &&
+        exec rpk redpanda start --smp 1 --memory 1G --reserve-memory 0M --overprovisioned
+        --check=false --default-log-level=warn
+    volumes:
+      - redpanda_data:/var/lib/redpanda/data
+      - ./redpanda/redpanda.yaml:/config/redpanda.yaml:ro
+      - ./redpanda/bootstrap.yaml:/etc/redpanda/.bootstrap.yaml:ro
+    networks: [backend]
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster info >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 45s
+
+  redpanda-init:
+    <<: *once
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.11@sha256:e51aa0f712861f8d4fc8e37ec5685ef96167434bb687e5ff6907e0b4994c2ce4
+    depends_on: {redpanda: {condition: service_healthy}}
+    environment: *queue-sign-in
+    networks: [backend]
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -e
+        topics=$$(rpk topic list)
+        echo "$$topics" | grep -q '^frames.incoming ' || rpk topic create frames.incoming -p 3 -r 1
+        echo "$$topics" | grep -q '^frames.failed ' || rpk topic create frames.failed -p 1 -r 1
+
+  migrate:
+    <<: [*app, *once]
+    command: ["python", "-m", "alembic", "upgrade", "head"]
+    depends_on: {postgres: {condition: service_healthy}}
+    environment:
+      DATABASE_URL: postgresql+psycopg://app:${POSTGRES_PASSWORD}@postgres:5432/app
+    networks: [backend]
+
+  # Downloads the face model if MODEL_DIR does not have it, and checks that it is the right one.
+  model:
+    <<: [*app, *once]
+    command: ["python", "-m", "fr_ops", "model"]
+    volumes: ["${MODEL_DIR:-${CONFIG_DIR:-.}/model}:/home/app/.insightface"]
+    networks: [outside]
+
+  api:
+    <<: [*app, *service]
+    command: ["python", "-m", "fr_ingest"]
+    environment:
+      <<: *app-settings
+      INGEST_TLS_CERT_FILE: /tls/api.crt
+      INGEST_TLS_KEY_FILE: /tls/api.key
+    ports: ["${API_ADDRESS:-127.0.0.1}:${API_PORT:-8443}:8000"]
+    volumes: &app-volumes
+      - ${CONFIG_DIR:-.}/tls:/tls:ro
+      # Must exist already: a new, empty list would let removed people come back with a backup.
+      - {type: bind, source: "${BACKUP_DIR:-${CONFIG_DIR:-.}/backups}/removed", target: /removed, bind: {create_host_path: false}}
+      - ${MODEL_DIR:-${CONFIG_DIR:-.}/model}:/home/app/.insightface:ro
+    networks: [backend, outside]
+    depends_on: &app-needs
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+      minio-init: {condition: service_completed_successfully}
+      redpanda-init: {condition: service_completed_successfully}
+      migrate: {condition: service_completed_successfully}
+      model: {condition: service_completed_successfully}
+    healthcheck:
+      # Also keeps the measurement "fr_part_works" up to date, which the alerts use.
+      test: ["CMD", "python", "-m", "fr_ops", "check", "api"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+      start_period: 30s
+
+  worker:
+    <<: [*app, *service]
+    command: ["python", "-m", "fr_worker"]
+    environment: *app-settings
+    volumes: ["${MODEL_DIR:-${CONFIG_DIR:-.}/model}:/home/app/.insightface:ro"]
+    networks: [backend]
+    depends_on: *app-needs
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "-m", "fr_ops", "check", "worker"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  backup:
+    <<: [*app, *service]
+    entrypoint: ["python", "-m", "fr_ops"]
+    command: ["backup", "--every-hours", "24"]
+    environment:
+      <<: *app-settings
+      BACKUP_PASSWORD: ${BACKUP_PASSWORD}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+      BACKUP_FOLDER: /backups
+      ERASURE_LEDGER_FILE: /backups/removed/people.jsonl
+    volumes: ["${BACKUP_DIR:-${CONFIG_DIR:-.}/backups}:/backups"]
+    networks: [backend]
+    depends_on:
+      postgres: {condition: service_healthy}
+      migrate: {condition: service_completed_successfully}
+
+  # Not a service: "docker compose run --rm ops ..." makes camera tokens and certificates.
+  ops:
+    <<: *app
+    logging: *logging
+    security_opt: ["no-new-privileges:true"]
+    profiles: [tools]
+    entrypoint: ["python", "-m", "fr_ops"]
+    command: ["--help"]
+    volumes: ["${CONFIG_DIR:-.}:/config"]
+    network_mode: none
+
+  prometheus:
+    <<: *service
+    image: prom/prometheus:v2.54.1@sha256:f6639335d34a77d9d9db382b92eeb7fc00934be8eae81dbc03b31cfe90411a94
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus", "--storage.tsdb.retention.time=30d"]
+    ports: ["127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"]
+    read_only: true
+    cap_drop: [ALL]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ${CONFIG_DIR:-.}/tls/ca.crt:/etc/prometheus/ca.crt:ro
+      - prometheus_data:/prometheus
+    networks: [backend, outside]
+
+  alertmanager:
+    <<: *service
+    image: prom/alertmanager:v0.27.0@sha256:e13b6ed5cb929eeaee733479dce55e10eb3bc2e9c4586c705a4e8da41e5eacf5
+    user: ${APP_UID}:${APP_GID} # its settings can hold a token, so only you can read them
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    ports: ["127.0.0.1:${ALERTS_PORT:-9093}:9093"]
+    read_only: true
+    cap_drop: [ALL]
+    tmpfs: ["/alertmanager:mode=1777"]
+    volumes: ["${CONFIG_DIR:-.}/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+    networks: [backend, outside]
+
+networks:
+  backend: {internal: true}
+  outside: {}
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  redpanda_data:
+  prometheus_data:

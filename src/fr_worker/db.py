@@ -52,9 +52,13 @@ def session_scope():
 
 
 def already_succeeded(session: Session, *, request_id: str, stage: str) -> bool:
+    return has_audit(session, request_id=request_id, stage=stage, status=AuditStatus.SUCCEEDED)
+
+
+def has_audit(session: Session, *, request_id: str, stage: str, status: AuditStatus) -> bool:
     q = (
         select(AuditLog.id)
-        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == AuditStatus.SUCCEEDED)
+        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == status)
         .limit(1)
     )
     return session.execute(q).first() is not None
@@ -80,11 +84,17 @@ def write_audit(
     )
 
 
-def successful_audit_detail(session: Session, *, request_id: str, stage: str) -> dict:
+def latest_audit_detail(session: Session, *, request_id: str, stage: str, status: AuditStatus) -> dict | None:
+    """Detail of the newest such row (possibly empty), or None when there is no row."""
     query = (
         select(AuditLog.detail_json)
-        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == AuditStatus.SUCCEEDED)
+        .where(AuditLog.request_id == request_id, AuditLog.stage == stage, AuditLog.status == status)
         .order_by(AuditLog.id.desc())
         .limit(1)
     )
-    return session.scalar(query) or {}
+    row = session.execute(query).first()
+    return None if row is None else (row[0] or {})
+
+
+def successful_audit_detail(session: Session, *, request_id: str, stage: str) -> dict:
+    return latest_audit_detail(session, request_id=request_id, stage=stage, status=AuditStatus.SUCCEEDED) or {}

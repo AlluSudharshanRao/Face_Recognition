@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import UUID
 
@@ -30,12 +29,10 @@ def _configure_mlflow_env(settings: AppSettings) -> None:
 def log_enroll_run(
     *,
     settings: AppSettings,
-    display_name: str,
-    image_path: Path,
     identity_id: UUID,
     image_bytes: int,
 ) -> None:
-    """Log enrollment as an MLflow run (parameters + optional artifact)."""
+    """Log enrollment as an MLflow run, without name or photo: erasing a person does not reach MLflow."""
     if not mlflow_enabled(settings):
         return
     try:
@@ -45,13 +42,11 @@ def log_enroll_run(
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
         mlflow.set_experiment(settings.mlflow_experiment_name)
 
-        with mlflow.start_run(run_name=f"enroll-{display_name}"):
-            mlflow.log_param("display_name", display_name)
+        with mlflow.start_run(run_name=f"enroll-{identity_id}"):
             mlflow.log_param("identity_id", str(identity_id))
             mlflow.log_param("embedding_model", settings.embedding_model_name)
             mlflow.log_param("embedding_dim", settings.embedding_dim)
             mlflow.log_metric("reference_image_bytes", float(image_bytes))
-            mlflow.log_artifact(str(image_path))
     except Exception:
         logger.warning("MLflow enroll logging failed", exc_info=True)
 

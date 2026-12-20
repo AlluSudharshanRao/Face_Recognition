@@ -1,0 +1,13 @@
+# Only what the image needs. Everything else, above all passwords and face data, stays out.
+*
+!src
+!alembic
+!alembic.ini
+!constraints.txt
+!pyproject.toml
+!README.md
+!LICENSE
+!infra/production/alertmanager.example.yml
+**/__pycache__
+**/*.egg-info
+**/*.pyc

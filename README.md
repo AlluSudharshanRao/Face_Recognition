@@ -15,6 +15,7 @@ Canonical docs: [`docs/README.md`](docs/README.md).
 | Hands-on tutorial | [Getting started](docs/getting-started.md) |
 | Multi-person visit / video | [Multi-identity visit and video](docs/how-to/multi-identity-video.md) |
 | Env vars and wire formats | [Configuration](docs/configuration.md) |
+| Running it for real | [Run in production](docs/how-to/run-in-production.md) |
 | Operations | [How-to index](docs/how-to/README.md) |
 
 Also: [Glossary](docs/glossary.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/implementation-roadmap.md) · [Problems & solutions](docs/problems-and-solutions.md) · [Changelog](CHANGELOG.md)
@@ -24,7 +25,7 @@ Also: [Glossary](docs/glossary.md) · [Architecture](docs/architecture.md) · [R
 ```powershell
 cd "C:\Users\sudha\OneDrive\Desktop\Face recognition"
 python -m venv .venv
-.\.venv\Scripts\pip install -e ".[test]"
+.\.venv\Scripts\pip install -c constraints.txt -e ".[test]"
 copy .env.example .env
 
 # Stage 0
@@ -59,10 +60,12 @@ See [Getting started](docs/getting-started.md) for curl examples and verificatio
 | `src/fr_ingest/` | FastAPI — frame/video ingest, visit poll, `/identities*` registration |
 | `src/fr_worker/` | Kafka worker — fetch, multi-face match, vote or visit aggregate, notify |
 | `src/fr_core/visit/` | Visit Redis aggregate + within-visit tracks |
+| `src/fr_ops/` | Setup, camera tokens, backups and restoring (`python -m fr_ops`) |
 | `alembic/` | Database migrations |
-| `infra/` | [docker-compose.yml](infra/docker-compose.yml) — Postgres+pgvector, Redis, MinIO, Redpanda |
+| `constraints.txt` | The exact package versions the project is tested with |
+| `infra/` | [docker-compose.yml](infra/docker-compose.yml) — Postgres+pgvector, Redis, MinIO, Redpanda for local use; [production/](infra/production/docker-compose.yml) for real use |
 | `src/fr_e2e/` | Stage 8 E2E CLI (`python -m fr_e2e`) |
-| `tests/` | `pytest -m unit` / `-m integration` |
+| `tests/` | `pytest -m unit` / `-m integration` / `-m production` |
 | `docs/` | Documentation and reference PDFs/DOCX |
 
 ## Implemented stages

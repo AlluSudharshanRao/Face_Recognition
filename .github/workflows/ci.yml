@@ -4,35 +4,57 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+env:
+  # A skipped test would look like a passed one.
+  FAIL_ON_SKIP: "1"
+
+# Actions are named by commit, because a version tag can be moved to other code.
 jobs:
   unit:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: constraints.txt
       - name: Install
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e .[test]
+        run: python -m pip install -c constraints.txt -e ".[test,ml]"
       - name: Unit tests
-        run: |
-          python -m pytest -m unit
+        run: python -m pytest -m unit
 
   # Compose images are Linux-only; Windows runners pull windows/amd64 manifests and fail.
   integration-localstack:
     runs-on: ubuntu-latest
     needs: unit
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: constraints.txt
       - name: Install
         run: |
-          python -m pip install --upgrade pip
-          pip install -e ".[test]"
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+          python -m pip install -c constraints.txt -e ".[test,ml]"
+      # The model may only be used for non-commercial purposes; see docs/configuration.md.
+      - name: Keep the face model between runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.insightface/models/buffalo_l
+          key: face-model-${{ hashFiles('src/fr_ops/buffalo_l.sha256') }}
+      - name: Download the face model
+        run: |
+          python -c "from insightface.utils.storage import ensure_available; ensure_available('models', 'buffalo_l')"
+          checksums="$PWD/src/fr_ops/buffalo_l.sha256"
+          cd ~/.insightface/models/buffalo_l && sha256sum --check --strict "$checksums"
       - name: Start local stack
         run: docker compose -f infra/docker-compose.yml up -d
       - name: Verify Stage 1 gate
@@ -43,6 +65,34 @@ jobs:
           cp .env.example .env
           python -m alembic upgrade head
       - name: Integration tests
+        run: python -m pytest -m integration
+
+  # Starts the installation for real use and breaks it on purpose.
+  production:
+    runs-on: ubuntu-latest
+    needs: unit
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: constraints.txt
+      - name: Install
         run: |
-          cp .env.example .env
-          python -m pytest -m integration
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
+          python -m pip install -c constraints.txt -e ".[test,ml]"
+      # The model may only be used for non-commercial purposes; see docs/configuration.md.
+      - name: Keep the face model between runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.insightface/models/buffalo_l
+          key: face-model-${{ hashFiles('src/fr_ops/buffalo_l.sha256') }}
+      - name: Download the face model
+        run: |
+          python -c "from insightface.utils.storage import ensure_available; ensure_available('models', 'buffalo_l')"
+          checksums="$PWD/src/fr_ops/buffalo_l.sha256"
+          cd ~/.insightface/models/buffalo_l && sha256sum --check --strict "$checksums"
+      - name: Crashes, restoring a backup, alerts
+        run: python -m pytest -m production

@@ -36,12 +36,16 @@ Default bind is `0.0.0.0:8000`. Override with:
 - `INGEST_HOST`
 - `INGEST_PORT`
 
+With `0.0.0.0`, other devices in your network can reach the API; it logs a warning if the settings are not safe for that. `INGEST_HOST=127.0.0.1` allows only this computer.
+
 ## Hardening features
 
 - **JWT auth (optional, `/ingest/frame`):** If `AUTH_MODE=required`, requests must include `Authorization: Bearer <token>`. Optional claim checks: `JWT_AUDIENCE`, `JWT_ISSUER`.
 - **Admin token (`/identities*`):** Set `ADMIN_API_TOKEN` and send `X-Admin-Token` (or Bearer). Required when exposing the API off-machine.
 - **Idempotency:** Provide `Idempotency-Key` header to safely retry uploads. Responses are cached in Redis for `INGEST_IDEMPOTENCY_TTL_SECONDS`.
 - **Upload limits:** JPEG uploads are capped by `INGEST_MAX_UPLOAD_BYTES` and must end with the JPEG EOI marker (`FF D9`).
+- **Request limits:** floods and guessed admin tokens are answered with `429` ([details](../configuration.md#request-limits)).
+- **Production:** `APP_ENV=prod` refuses to start with [unsafe settings](../configuration.md#settings-for-production).
 
 Health check:
 

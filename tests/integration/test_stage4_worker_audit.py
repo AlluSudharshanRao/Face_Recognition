@@ -15,6 +15,7 @@ from fr_worker.worker import run as run_worker
 
 @pytest.mark.integration
 def test_stage4_worker_writes_audit_log() -> None:
+    settings = get_settings()
     ingest = TestClient(create_ingest_app())
 
     jpeg_bytes = b"\xff\xd8" + b"\x00" * 128 + b"\xff\xd9"
@@ -30,12 +31,12 @@ def test_stage4_worker_writes_audit_log() -> None:
 
     s3 = boto3.client(
         "s3",
-        endpoint_url="http://localhost:9000",
-        aws_access_key_id="minioadmin",
-        aws_secret_access_key="minioadmin",
+        endpoint_url=settings.s3_endpoint,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
         region_name="us-east-1",
     )
-    _ = s3.get_object(Bucket="frames-raw", Key=s3_key)
+    _ = s3.get_object(Bucket=settings.s3_bucket_raw, Key=s3_key)
 
     processed = run_worker(
         max_messages=1,
@@ -46,7 +47,7 @@ def test_stage4_worker_writes_audit_log() -> None:
     )
     assert processed == 1
 
-    engine = create_engine(get_settings().database_url, future=True)
+    engine = create_engine(settings.database_url, future=True)
     with engine.connect() as conn:
         rows = conn.execute(
             text("SELECT stage, status FROM audit_log WHERE request_id = :rid ORDER BY id ASC"),

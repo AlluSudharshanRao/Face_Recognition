@@ -106,7 +106,7 @@ With `MLFLOW_ENABLED=true`:
 .\.venv\Scripts\python -m fr_core.enroll --name "Visitor" --image .\photo.jpg
 ```
 
-Each enroll logs a run under experiment `face-recognition` with parameters and the reference image artifact in MinIO (`mlflow` bucket).
+Each enroll logs a run under experiment `face-recognition` with the person's id and the model settings. Name and photo are left out, because erasing a person does not reach MLflow. Runs made by older versions contain both; delete them in the MLflow UI if needed.
 
 ### UI
 
@@ -120,9 +120,9 @@ Set `MLFLOW_LOG_MATCHES=true` to log every worker match as a separate run (verbo
 
 | Metric | Labels | Source |
 | ------ | ------ | ------ |
-| `fr_ingest_http_requests_total` | method, path, status | Ingest middleware |
+| `fr_ingest_http_requests_total` | method, path (the route, such as `/ingest/result/{request_id}`), status | Ingest middleware |
 | `fr_ingest_http_request_duration_seconds` | method, path | Ingest middleware |
-| `fr_worker_messages_processed_total` | device_id | Worker |
+| `fr_worker_messages_processed_total` | device_id (first 100 devices, then `other`) | Worker |
 | `fr_worker_messages_skipped_total` | — | Worker |
 | `fr_worker_events_committed_total` | result (`commit_match`, `commit_unknown`) | Worker voting |
 | `fr_worker_processing_errors_total` | — | Worker |

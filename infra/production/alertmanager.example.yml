@@ -1,0 +1,52 @@
+# Where alerts go. The setup copies this file to alertmanager.yml; change it there, then run
+#   docker compose restart alertmanager
+# Until you choose one of the three ways below, alerts are only shown on http://127.0.0.1:9093
+
+route:
+  receiver: me
+  group_by: [alertname]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+  routes:
+    - matchers: [alertname = StillWatching]
+      receiver: outside-check
+      group_wait: 0s
+      repeat_interval: 5m
+
+inhibit_rules:
+  # One message for one problem.
+  - source_matchers: [alertname = ApiDown]
+    target_matchers: [alertname = PartDown]
+
+receivers:
+  - name: me
+    # Remove the # in front of one of these, and fill it in.
+
+    # Telegram: write to @BotFather to get a bot_token, send your bot a message, then read your chat_id at
+    # https://api.telegram.org/bot<token>/getUpdates
+    # telegram_configs:
+    #   - bot_token: "..."
+    #     chat_id: 123456789
+    #     parse_mode: ""
+    #     message: '{{ range .Alerts }}{{ if eq .Status "resolved" }}Solved: {{ end }}{{ .Annotations.summary }}. {{ .Annotations.description }} {{ end }}'
+
+    # Email: use an app password, not your normal one.
+    # email_configs:
+    #   - to: you@example.com
+    #     from: you@example.com
+    #     smarthost: smtp.example.com:587
+    #     auth_username: you@example.com
+    #     auth_password: "..."
+    #     send_resolved: true
+
+    # ntfy: choose a topic nobody can guess, because whoever knows it can read the messages.
+    # webhook_configs:
+    #   - url: https://ntfy.sh/<topic>?template=alertmanager
+
+  - name: outside-check
+    # If this computer is off, it cannot tell you. A free service such as https://healthchecks.io can:
+    # it writes to you when this message stops coming.
+    # webhook_configs:
+    #   - url: https://hc-ping.com/<your number>
+    #     send_resolved: false

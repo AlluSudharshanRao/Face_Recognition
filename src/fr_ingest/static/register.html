@@ -84,7 +84,7 @@
 <body>
   <main>
     <h1>Live registration</h1>
-    <p>Opens this device’s camera, captures one JPEG, and registers it. Use localhost or HTTPS (tunnel) so the browser allows the camera.</p>
+    <p>Opens this device’s camera, captures one JPEG, and registers it. Register the same person again to add more photos, for example with glasses. Use localhost or HTTPS (tunnel) so the browser allows the camera.</p>
 
     <label>Display name
       <input id="name" type="text" placeholder="Alice" autocomplete="name" />
@@ -101,6 +101,7 @@
       <button id="snap" type="button" disabled>Capture</button>
       <button id="register" class="primary" type="button" disabled>Register</button>
       <button id="retake" type="button" disabled>Retake</button>
+      <button id="separate" type="button" hidden>This is a different person</button>
     </div>
 
     <div id="status"></div>
@@ -115,6 +116,7 @@
     const snapBtn = document.getElementById("snap");
     const registerBtn = document.getElementById("register");
     const retakeBtn = document.getElementById("retake");
+    const separateBtn = document.getElementById("separate");
 
     let stream = null;
     let blob = null;
@@ -125,6 +127,7 @@
     }
 
     function showLive() {
+      separateBtn.hidden = true;
       video.style.display = "block";
       shot.style.display = "none";
       snapBtn.disabled = !stream;
@@ -187,7 +190,11 @@
       setStatus("Camera ready — center the face, then Capture.");
     });
 
-    registerBtn.addEventListener("click", async () => {
+    registerBtn.addEventListener("click", () => submit(false));
+    separateBtn.addEventListener("click", () => submit(true));
+
+    async function submit(separatePerson) {
+      separateBtn.hidden = true;
       const displayName = document.getElementById("name").value.trim();
       if (!displayName) {
         setStatus("Enter a display name.", "err");
@@ -202,22 +209,37 @@
       const form = new FormData();
       form.append("display_name", displayName);
       form.append("frame", blob, "webcam.jpg");
+      form.append("separate_person", separatePerson);
       try {
         const res = await fetch("/tools/register", { method: "POST", body: form });
         const text = await res.text();
         let body;
         try { body = JSON.parse(text); } catch { body = text; }
+        const detail = body && body.detail;
+        if (res.status === 409 && detail && ["name_in_use", "face_already_registered"].includes(detail.code)) {
+          setStatus("Not registered: " + detail.message + ".", "err");
+          separateBtn.hidden = false;
+          registerBtn.disabled = false;
+          return;
+        }
+        if (!res.ok && detail && (typeof detail === "string" || detail.message)) {
+          setStatus("Not registered: " + (detail.message || detail) + ".", "err");
+          registerBtn.disabled = false;
+          return;
+        }
         if (!res.ok) {
           setStatus("HTTP " + res.status + "\n" + (typeof body === "string" ? body : JSON.stringify(body, null, 2)), "err");
           registerBtn.disabled = false;
           return;
         }
-        setStatus("Registered.\n" + JSON.stringify(body, null, 2), "ok");
+        setStatus(
+          (body.created ? "Registered " : "Added a photo of ") + body.display_name +
+          " (" + body.photo_count + (body.photo_count === 1 ? " photo)." : " photos)."), "ok");
       } catch (err) {
         setStatus("Request failed: " + (err && err.message ? err.message : err), "err");
         registerBtn.disabled = false;
       }
-    });
+    }
 
     const params = new URLSearchParams(location.search);
     if (params.get("name")) document.getElementById("name").value = params.get("name");

@@ -14,7 +14,7 @@ Recognize **multiple people** from a doorbell wake burst (JPEG frames) or a shor
 
 | Mode | When to use |
 | ---- | ----------- |
-| Single JPEG | One snapshot; top-level match = largest face; optional `faces[]` |
+| Single JPEG | One snapshot; every face counts; top-level match = largest recognised face |
 | Visit burst | Several JPEGs share `visit_id`; set `visit_end=true` on the last frame |
 | Video clip | `POST /ingest/video` samples the file into a visit automatically |
 
@@ -40,6 +40,10 @@ curl.exe -s "http://127.0.0.1:8001/ingest/visit/wake-demo-1"
 
 Expect `"status":"finalized"` with `summary`, `identities`, and `tracks`.
 
+### When a visit gets a name
+
+A person is named only if they were recognised in at least `VISIT_MIN_MATCHES` frames, and in a fair share of the frames in which that face was followed (30%; more than half if it matched only once). One lucky match among many frames of a stranger is reported as `1 unknown (possibly Alice)`, and Alice is listed in `possible_identities`, not in `identities`. Everybody else is counted as unknown, also when a registered person is with them: `Alice and 1 unknown at front`.
+
 ## Video clip
 
 ```powershell
@@ -49,7 +53,9 @@ curl.exe -s -X POST "http://127.0.0.1:8001/ingest/video" `
   -F "video=@.\clip.mp4;type=video/mp4"
 ```
 
-The server samples up to `VIDEO_MAX_FRAMES` at `VIDEO_SAMPLE_FPS`, assigns a `visit_id` (or uses yours), and sets `visit_end` on the last frame.
+The server samples the whole clip at `VIDEO_SAMPLE_FPS`, assigns a `visit_id` (or uses yours), and sets `visit_end` on the last frame. A clip that would need more than `VIDEO_MAX_FRAMES` frames is sampled less often instead of being cut off; `sampled_every_seconds` in the response shows the result. Somebody who is visible for a shorter time than that can be missed, so split very long recordings or raise `VIDEO_MAX_FRAMES` (and `VISIT_MAX_FRAMES`, which also limits it).
+
+If the file is damaged, the readable part is processed and the response has a `warning`.
 
 ## Cloudflare Tunnel (remote test)
 
@@ -57,7 +63,7 @@ The server samples up to `VIDEO_MAX_FRAMES` at `VIDEO_SAMPLE_FPS`, assigns a `vi
 2. `cloudflared tunnel --url http://127.0.0.1:8001`
 3. Use the printed `https://….trycloudflare.com` base URL in the curls above.
 
-Before exposing publicly: set a strong `ADMIN_API_TOKEN`, prefer `AUTH_MODE=required` for device ingest, and set `TOOLS_REGISTER_ENABLED=false` unless you intend open enroll.
+Before exposing publicly: set a strong `ADMIN_API_TOKEN`, prefer `AUTH_MODE=required` for device ingest, and set `TOOLS_REGISTER_ENABLED=false` unless you intend open enroll (which then also needs the tunnel's host name in `TRUSTED_HOSTS`).
 
 ## Config knobs
 

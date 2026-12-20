@@ -52,7 +52,7 @@ config_check: OK
   "app_env": "local",
   "database_url_host": "postgresql://localhost:5432/app",
   "redis_url_host": "redis://localhost:6379/0",
-  "kafka_brokers": "localhost:19092",
+  "kafka_brokers": "127.0.0.1:19092",
   ...
 }
 ```

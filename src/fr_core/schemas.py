@@ -9,6 +9,14 @@ from pydantic import BaseModel, Field
 
 MAX_FRAME_TIMESTAMP_MS = 253_402_300_799_999
 
+# Match the Postgres column sizes, so the worker never receives a value it cannot store.
+MAX_DEVICE_ID_CHARS = 100
+MAX_CAMERA_NAME_CHARS = 100
+MAX_LOCATION_CHARS = 200
+MAX_VISIT_ID_CHARS = 100
+# Postgres text and JSONB cannot hold NUL characters.
+NO_NUL_PATTERN = r"^[^\x00]*$"
+
 
 class FrameIncomingMessage(BaseModel):
     """Payload on topic `frames.incoming` after ingestion validates a frame."""
