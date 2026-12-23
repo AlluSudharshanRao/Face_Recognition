@@ -62,6 +62,14 @@ erDiagram
 | -------- | ---- | ---- |
 | `20260514_0001` | `stage2_initial_schema.py` | Core tables + Postgres enums |
 | `20260527_0002` | `stage5_identity_embeddings.py` | `identity_embeddings` + `vector` extension |
+| `20260916_0003` | `embedding_dim_512.py` | Face data 512 numbers wide (InsightFace) |
+| `20261218_0004` | `several_photos_per_person.py` | Several reference photos per person |
+| `20261218_0005` | `delete_face_data_of_removed_people.py` | Deletes face data of people removed earlier |
+| `20261222_0006` | `dashboard_settings.py` | `app_settings` |
+| `20261222_0007` | `accounts_access_log_consent_faces.py` | `users`, `user_sessions`, `access_log`, `person_consents`, `event_faces` |
+| `20261223_0008` | `vector_indexes.py` | A vector index (HNSW) on `identity_embeddings`; indexes for alerts, cameras and deleting old audit rows. Built without blocking (`CONCURRENTLY`) |
+| `20261223_0009` | `event_people.py` | `event_people`, kept up to date by a trigger on `events`, and filled from the events there are |
+| `20261223_0010` | `face_fingerprints_and_visit_counts.py` | `event_face_bits` (a 512-bit fingerprint of each face seen, for search by photo) and `event_summary` (what the overview counts of each event), both kept up to date by triggers and filled from the rows there are; drops the vector index on `event_faces` of an earlier 0008 |
 
 ```powershell
 .\.venv\Scripts\python -m alembic upgrade head
@@ -81,7 +89,15 @@ erDiagram
 | `identity_embeddings` | 5+ | pgvector (512-dim default) |
 | `events` | 6+ | Committed recognition outcomes |
 | `notifications` | 7+ | Delivery audit trail |
-| `audit_log` | 4+ | Per-request pipeline trace |
+| `audit_log` | 4+ | Per-request pipeline trace; deleted after `AUDIT_RETENTION_DAYS` |
+| `event_faces` | Dashboard | The faces seen at each event, for search by photo |
+| `event_face_bits` | Dashboard | A fingerprint of each of those faces: the photo is compared with all of them, then the closest exactly |
+| `event_summary` | Dashboard | Time, unknown faces and people named of each event, for the overview |
+| `event_people` | Dashboard | Who was at each event, one row a person; written by the database itself, never by the app |
+| `app_settings` | Dashboard | Settings changed on the dashboard |
+| `users`, `user_sessions` | Dashboard | Accounts, and who is signed in (only a hash of each session) |
+| `access_log` | Dashboard | Who viewed or changed what |
+| `person_consents` | Dashboard | Consent given or withdrawn, per person; never changed |
 | `feedback` | — | Human labels (schema only; see [feedback/retraining plan](../future/feedback-and-retraining.md)) |
 
 ## Example: inspect after migrate

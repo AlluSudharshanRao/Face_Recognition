@@ -28,10 +28,13 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `JWT_PUBLIC_KEY_PEM` | When `AUTH_MODE=required` | - | PEM-encoded public key for RS256 verification (multiline or `\n` escapes). |
 | `JWT_AUDIENCE` | No | - | Optional expected JWT `aud` claim for ingestion. |
 | `JWT_ISSUER` | No | - | Optional expected JWT `iss` claim for ingestion. |
-| `ADMIN_API_TOKEN` | Recommended when exposing ingest | - | Shared secret for `/identities*` registration APIs (`X-Admin-Token` or Bearer). Set before Cloudflare Tunnel / LAN exposure. |
+| `ADMIN_API_TOKEN` | Recommended when exposing ingest | - | Shared secret for `/identities*` registration APIs (`X-Admin-Token` or Bearer); counts as a dashboard administrator called "access key". People use [dashboard accounts](how-to/use-the-dashboard.md#sign-in) instead. Set before Cloudflare Tunnel / LAN exposure. |
+| `DASHBOARD_ENABLED` | No | `true` | The page [`/dashboard`](how-to/use-the-dashboard.md). Everything on it needs an account, or `ADMIN_API_TOKEN`. |
 | `TOOLS_REGISTER_ENABLED` | No | auto | Webcam UI `/tools/register`. `true`/`false`, or unset = **on** when `AUTH_MODE=disabled`, **off** when `required`. |
 | `TRUSTED_HOSTS` | No | - | Comma-separated host names, such as a tunnel's, under which browsers may use pages and APIs that need no sign-in. `localhost`, local machine names and IP addresses always may. Plain names only: no scheme, port or wildcard. |
-| `FRAME_RETENTION_DAYS` | No | `30` | Camera photos are deleted from object storage after this many days; `0` keeps them forever. Applied when the worker starts. |
+| `AUDIT_RETENTION_DAYS` | No | `30` | Rows of the [audit log](#worker-audit-stages) are deleted after this many days, by the worker once an hour, a few seconds at a time. Never before the photos they lead to: at least `FRAME_RETENTION_DAYS` + 1, and kept for ever while photos are (`FRAME_RETENTION_DAYS=0`), because erasing a person finds their photos through it. `0` keeps them. |
+| `UNKNOWN_RETENTION_DAYS` | No | `0` | Visits where nobody was recognised are deleted after this many days, with their photos and face data, by the worker once an hour; `0` keeps them. Can be changed on the dashboard's Settings page, which then wins. |
+| `FRAME_RETENTION_DAYS` | No | `30` | Camera photos are deleted from object storage after this many days; `0` keeps them forever. Applied when the worker starts. Can be changed on the dashboard's Settings page, which then wins. |
 | `ERASURE_LEDGER_FILE` | No | - | Who was removed is also written here, so that [restoring a backup](how-to/run-in-production.md#bring-one-back) does not bring them back. Numbers only, no names. |
 | `INGEST_TLS_CERT_FILE`, `INGEST_TLS_KEY_FILE` | No | - | Certificate and key; the API then only answers with HTTPS. Only together. |
 | `LOG_LEVEL` | No | `INFO` | Logging verbosity for application code. |
@@ -45,7 +48,8 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `EMBEDDING_MODEL_NAME` | No | `deterministic-v1` | Model tag stored with each enrolled embedding. |
 | `EMBEDDING_INSIGHTFACE_MODEL` | No | `buffalo_l` | InsightFace model pack when backend is `insightface`. |
 | `EMBEDDING_DET_SIZE` | No | `640` | Detector input size for InsightFace. |
-| `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). |
+| `EMBEDDING_THREADS` | No | `0` (all) | Processor cores the face model may use in this program. The production installation gives the API 2 (`API_EMBEDDING_THREADS`), so that the live view, ZIP imports and search by photo leave the other cores to the workers: without it, five live views or one ZIP import made the cameras' results 13 s late in the [load test](../loadtest/REPORT.md). |
+| `MATCH_MIN_SIMILARITY` | No | `0.92` | Minimum cosine similarity to accept a match (~0.40 for InsightFace). Can be changed on the dashboard's Settings page, which then wins. |
 | `EMBED_MAX_FACES_PER_FRAME` | No | `20` | Max faces to embed/match per JPEG, largest first. The worker logs a warning when a frame has more. |
 | `IDENTITY_MAX_PHOTOS` | No | `10` | Max reference photos per person and embedding model. |
 | `VISIT_MAX_FRAMES` | No | `300` | Finalize a visit after this many frames; later frames continue in a new visit. Also caps the frames taken from one video. |
@@ -61,7 +65,7 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `VOTE_WINDOW_SECONDS` | No | `30` | Vote age limit for consensus. |
 | `VOTE_MIN_MATCHES` | No | `3` | Recent frames a person must appear in before an event is committed. |
 | `EVENT_COOLDOWN_SECONDS` | No | `60` | Cooldown after a committed event, per person and camera. Strangers are told apart by their faces. |
-| `NOTIFICATION_CHANNEL` | No | `log` | Notification channel. Only `log` is available so far; others are refused at startup. |
+| `NOTIFICATION_CHANNEL` | No | `log` | Notification channel. Only `log` is available so far; others are refused at startup. Whether an event's alert is sent depends on the groups of the people in it and the dashboard's alert rules; one that is not is recorded as `suppressed`. |
 | `NOTIFICATION_DESTINATION` | No | `local://log` | Destination string stored on `notifications` rows. |
 
 ### Worker-only environment variables
@@ -95,6 +99,21 @@ Make a token or password with `openssl rand -hex 32`. Check the settings with `p
 
 **Not checked:** whether connections are encrypted. Keep unencrypted ones inside a private network. Nothing is refused in `local` and `staging`; the API only logs a warning when other devices can reach it with such settings.
 
+### Database memory
+
+The production installation starts PostgreSQL with more memory than its defaults, for the face indexes: `shared_buffers=1GB`, `effective_cache_size=3GB`, `maintenance_work_mem=1GB`, sized for a server with 8 GB or more. Change them in `infra/production/.env`:
+
+| Variable | Default | Guide |
+| -------- | ------- | ----- |
+| `POSTGRES_SHARED_BUFFERS` | `1GB` | A quarter of the server's memory |
+| `POSTGRES_EFFECTIVE_CACHE_SIZE` | `3GB` | Three quarters of the server's memory |
+| `POSTGRES_MAINTENANCE_WORK_MEM` | `1GB` | Memory for building an index. The vector index of 20,000 registered faces is 52 MB; one of a million faces would need 1.3 GB, which is why visit faces are searched by fingerprints instead (see the load test report) |
+| `POSTGRES_SHM_SIZE` | `2g` | Shared memory of the database container. Keep it larger than `POSTGRES_MAINTENANCE_WORK_MEM`: an index is built by several processes in shared memory, and the build fails with `could not resize shared memory segment` when it does not fit |
+
+New indexes are built without stopping the saving of results (`CREATE INDEX CONCURRENTLY`), but the API and the workers only start once the update is done, and with a large history that takes a while: migration 0010, which reads every event and face once, took 29 s with a million visits. So update in two steps, as [run in production](how-to/run-in-production.md#keep-it-running) says: first `docker compose run --rm migrate` while the old version goes on working, then `docker compose up -d`. While the update fills its new tables from the events and faces there are (`event_people`, `event_summary`, `event_face_bits`), the old version's results wait, and are saved after. To give one update more memory for its indexes: `docker compose run --rm -e PGOPTIONS="-c maintenance_work_mem=1500MB" migrate`.
+
+See the [load test report](../loadtest/REPORT.md#a-million-visits-december-2026) for what a million visits need.
+
 The `buffalo_l` face model may only be used for non-commercial research. A product needs a [licence](https://www.insightface.ai/solutions/face-recognition-licensing) or another model.
 
 ### Request limits
@@ -122,7 +141,7 @@ Install extras: `pip install -e ".[observability]"`. See [Observability how-to](
 
 ## Worker audit stages
 
-Each processed frame writes rows to `audit_log` with these `stage` values:
+Each processed frame writes rows to `audit_log` with these `stage` values, about five a frame. They are deleted after `AUDIT_RETENTION_DAYS`:
 
 | `stage` | When |
 | ------- | ---- |
@@ -140,7 +159,7 @@ See [Stage reference](stages/README.md) for behavior and idempotency rules.
 - When exposing `fr_ingest` (LAN or tunnel), set a strong `ADMIN_API_TOKEN` (never the one from the examples), set `TOOLS_REGISTER_ENABLED=false` unless you intend open webcam enroll, prefer `AUTH_MODE=required` for device ingest (`/ingest/frame`, `/ingest/video`, `/ingest/result`, `/ingest/visit`), and keep Docker + worker running for the tunnel to work.
 - If JWTs include a `device_id` claim, it must match the multipart `device_id` on ingest, and results and visits of other devices look `pending`. A token **without** that claim can read the results of all devices.
 - Requests sent by other websites in somebody's browser are refused (`403`). Cameras and command-line tools are not affected.
-- Personal data: photos expire after `FRAME_RETENTION_DAYS`. Events, notifications and the audit log keep names and times until a person is erased (`DELETE /identities/{id}?erase=true`).
+- Personal data: photos expire after `FRAME_RETENTION_DAYS`; visits of unknown people, with their face data, after `UNKNOWN_RETENTION_DAYS`. Each visit keeps the face data it saw, for search by photo, until it is deleted. Consent is recorded per person on the dashboard. Events, notifications and the audit log keep names and times until a person is erased (`DELETE /identities/{id}?erase=true`).
 - Local Compose maps Postgres to host port **5433** by default (see `.env.example`) so it does not collide with a native Windows Postgres on `5432`.
 
 ## Kafka message schema (ingestion -> workers)

@@ -253,3 +253,96 @@ class BadInput(Client):
                 repeat(str(i // 10))
 
         self.on_schedule(0.2, one)
+
+
+# --- people using the dashboard ------------------------------------------------------------------------
+
+
+class Screen(Client):
+    """A control-room screen on the home page, all day: alerts every 4 s, the overview every 15 s, as the page does."""
+
+    def work(self) -> None:
+        since = {"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        midnight = time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime())
+
+        def alerts() -> None:
+            with self.client.get("/dashboard/api/alerts", params={"since": since["at"]}, headers=ADMIN,
+                                 name="screen: alerts", catch_response=True) as answer:
+                if answer.status_code == 200:
+                    since["at"] = answer.json()["now"]
+                else:
+                    answer.failure(f"HTTP {answer.status_code}")
+
+        def overview() -> None:
+            self.client.get("/dashboard/api/overview", params={"since": midnight, "hours": 24}, headers=ADMIN,
+                            name="screen: overview today")
+
+        self.sending.spawn(self.on_schedule, 15, overview)
+        self.on_schedule(4, alerts)
+
+
+class Analyst(Client):
+    """Somebody looking into what happened: filters, pages, a visit, people, a download, a search; 3 s between."""
+
+    def work(self) -> None:
+        people, events, cameras = CONFIG["people_ids"], CONFIG["event_ids"], CONFIG["cameras"]
+        week = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 7 * 86400))
+        day = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 86400))
+        photo = DATA[photos("reference")[0]]
+        asks = [
+            ("activity: newest", lambda: self.get("/dashboard/api/events", limit=50)),
+            ("activity: page 10", lambda: self.get("/dashboard/api/events", limit=50, offset=450)),
+            ("activity: one camera", lambda: self.get("/dashboard/api/events", limit=50, camera=random.choice(cameras))),
+            ("activity: one person", lambda: self.get("/dashboard/api/events", limit=50, identity_id=random.choice(people))),
+            ("activity: strangers this week", lambda: self.get("/dashboard/api/events", limit=50, who="strangers", since=week)),
+            ("activity: blocked group", lambda: self.get("/dashboard/api/events", limit=50, group="blocked")),
+            ("activity: not dealt with", lambda: self.get("/dashboard/api/events", limit=50, new_only="true")),
+            ("activity: cameras list", lambda: self.get("/dashboard/api/cameras")),
+            ("a visit", lambda: self.get(f"/dashboard/api/events/{random.choice(events)}")),
+            ("overview: 7 days", lambda: self.get("/dashboard/api/overview", since=week, hours=168)),
+            ("people page", lambda: self.get("/dashboard/api/people")),
+            ("download: last day", lambda: self.get("/dashboard/api/events.csv", since=day)),
+            ("access record", lambda: self.get("/dashboard/api/access-log", limit=100)),
+            ("search by photo", lambda: self.client.post("/dashboard/api/search", headers=ADMIN, name="search by photo",
+                                                         files={"frame": ("p.jpg", photo, "image/jpeg")})),
+        ]
+        while time.time() < self.until:
+            name, ask = random.choice(asks)
+            self.label = name
+            ask()
+            gevent.sleep(3)
+
+    def get(self, path: str, **params) -> None:
+        self.client.get(path, params=params, headers=ADMIN, name=self.label)
+
+
+class SignIn(Client):
+    """Somebody starting their shift: signs in with their own account, then the page asks who they are now and then."""
+
+    def work(self) -> None:
+        number = self.number % len(CONFIG["accounts"])
+        with self.client.post("/dashboard/api/sign-in", name="sign in", catch_response=True,
+                              json={"username": CONFIG["accounts"][number], "password": CONFIG["password"]}) as answer:
+            if answer.status_code != 200:
+                answer.failure(f"HTTP {answer.status_code}")
+                return
+            cookie = answer.headers.get("set-cookie", "").split(";")[0]
+        while time.time() < self.until:
+            self.client.get("/dashboard/api/me", headers={"Cookie": cookie}, name="signed in: who am I")
+            gevent.sleep(5)
+
+
+class LiveViewer(Client):
+    """A browser on the live view: the next picture 120 ms after each answer, as the page sends them."""
+
+    def work(self) -> None:
+        pool = photos("single")
+        while time.time() < self.until:
+            with self.client.post("/dashboard/api/live", headers=ADMIN, name="live picture", catch_response=True,
+                                  files={"frame": ("p.jpg", DATA[random.choice(pool)], "image/jpeg")}) as answer:
+                if answer.status_code == 503:
+                    answer.success()  # the page shows "busy" and sends the next one
+                    self.note(kind="live busy")
+                elif answer.status_code != 200:
+                    answer.failure(f"HTTP {answer.status_code}")
+            gevent.sleep(0.12)

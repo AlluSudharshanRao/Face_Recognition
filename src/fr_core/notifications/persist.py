@@ -9,6 +9,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from fr_core import live_settings
 from fr_core.db.models import Event, Notification, NotificationStatus
 from fr_core.notifications.dispatcher import NotificationDispatcher
 from fr_core.settings import AppSettings
@@ -56,7 +57,10 @@ def persist_and_dispatch_notification(
     settings: AppSettings,
     dispatcher: NotificationDispatcher,
 ) -> uuid.UUID | None:
-    """Create one notification per event, dispatch via stub, mark sent. Idempotent on event_id."""
+    """Create one notification per event, and send it unless the alert rules say not to.
+
+    Idempotent on event_id. One that is not sent is kept as ``suppressed``.
+    """
     if notification_exists_for_event(session, event_id=event_id):
         return None
 
@@ -65,6 +69,25 @@ def persist_and_dispatch_notification(
         raise ValueError(f"event not found: {event_id}")
 
     payload = _build_payload(event)
+    # The groups of the people in it, and the rules set on the dashboard, decide whether it is sent.
+    people = live_settings.people_in(event)
+    found = live_settings.categories(
+        people, live_settings.groups_of(session, people), live_settings.has_strangers(event),
+    )
+    payload["categories"] = found
+    send = live_settings.decide(found, live_settings.alert_rules(live_settings.stored(session)))["send"]
+    if not send:
+        row = Notification(
+            event_id=event_id,
+            channel=settings.notification_channel,
+            destination=settings.notification_destination,
+            status=NotificationStatus.SUPPRESSED,
+            payload_json=payload,
+        )
+        session.add(row)
+        session.flush()
+        return row.id
+
     result = dispatcher.dispatch(destination=settings.notification_destination, payload=payload)
 
     row = Notification(

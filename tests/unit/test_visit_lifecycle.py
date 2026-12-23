@@ -77,7 +77,7 @@ def saved(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setattr(db, "successful_audit_detail", lambda *_a, **_k: {"faces": []})
     monkeypatch.setattr(worker, "persist_visit_event", _persist)
     monkeypatch.setattr(worker, "_dispatch_notification", lambda *_a, **_k: None)
-    monkeypatch.setattr(worker, "search_matches", lambda *_a, **_k: [])
+    monkeypatch.setattr("fr_core.embeddings.matching.search_matches", lambda *_a, **_k: [])
     return state
 
 

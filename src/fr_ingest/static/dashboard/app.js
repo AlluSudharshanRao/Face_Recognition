@@ -1,0 +1,2119 @@
+"use strict";
+
+// Everything shown from the API goes through textContent, never innerHTML: names are typed by people.
+
+const TOKEN_KEY = "fr-admin-token";
+const PARTS = { database: "Records", redis: "Cache", queue: "Photo queue", storage: "Photo storage", worker: "Recognition service" };
+const LONGEST_SIDE = 2560;
+// Live pictures: large enough to register a face from, small enough to send several a second.
+const LIVE_SIDE = 1280;
+const LIVE_MIN_GAP_MS = 120;
+// With "Record to Activity" on: at most one picture a second, like a camera that sends when it sees somebody.
+const RECORD_EVERY_MS = 1000;
+// Boxes older than this are taken away: the person has probably moved.
+const LIVE_STALE_MS = 1500;
+// New alerts are asked for this often; the server's answer says up to when it looked.
+const ALERT_POLL_MS = 4000;
+const SOUND_KEY = "fr-alert-sound";
+const GROUP_NAMES = { blocked: "Blocked", vip: "VIP", staff: "Staff" };
+const CATEGORY_NAMES = { blocked: "Blocked person", vip: "VIP", staff: "Staff", known: "Known person", unknown: "Unknown person" };
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, attributes = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attributes)) {
+    if (key === "class") node.className = value;
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value);
+    else node.setAttribute(key, value);
+  }
+  for (const child of children) {
+    if (child !== null && child !== undefined) node.append(child);
+  }
+  return node;
+}
+
+function say(id, text, kind = "") {
+  const node = $(id);
+  node.textContent = text;
+  node.className = kind;
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// ---- Talking to the API ----
+
+class ApiError extends Error {
+  constructor(status, message, retryAfter) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+function detailText(detail) {
+  if (typeof detail === "string") return detail;
+  if (detail && typeof detail.message === "string") return detail.message;
+  if (Array.isArray(detail)) return detail.map((d) => d.msg || JSON.stringify(d)).join("; ");
+  return "";
+}
+
+async function api(path, { method = "GET", body, signingIn = false } = {}) {
+  const headers = {};
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (token) headers["X-Admin-Token"] = token;
+  if (typeof body === "string") headers["Content-Type"] = "application/json";
+  let answer;
+  try {
+    answer = await fetch(path, { method, body, headers, cache: "no-store" });
+  } catch {
+    throw new ApiError(0, "The server cannot be reached. Check that it is running.");
+  }
+  const text = await answer.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  if (!answer.ok) {
+    const detail = detailText(data && data.detail) || text.slice(0, 200) || answer.statusText;
+    const error = new ApiError(answer.status, detail, answer.headers.get("Retry-After"));
+    if (answer.status === 401 && !signingIn) signedOut(notSignedIn(token));
+    if (answer.status === 403 && detail === "choose a new password first") askNewPassword();
+    throw error;
+  }
+  return data;
+}
+
+function notSignedIn(token) {
+  if (token) return "That access key was not accepted.";
+  return me ? "You were signed out: after 30 minutes without use, or because your account was changed. Sign in again." : "";
+}
+
+function sentence(text) {
+  const trimmed = String(text).trim();
+  if (!trimmed) return trimmed;
+  const capital = trimmed[0].toUpperCase() + trimmed.slice(1);
+  return /[.!?]$/.test(capital) ? capital : capital + ".";
+}
+
+function explain(error) {
+  return sentence(reason(error));
+}
+
+function reason(error) {
+  if (!(error instanceof ApiError)) return String(error.message || error);
+  switch (error.status) {
+    case 0: return error.message;
+    case 401: return "Not signed in.";
+    case 403: return /^this needs the role/.test(error.message) ? "Your account's role does not allow this." : sentence(error.message);
+    case 409: return error.message;
+    case 413: return "The file is too large. " + error.message;
+    case 415: return "This file cannot be used: " + error.message;
+    case 422: return error.message;
+    case 429: return `Too many tries. Wait ${error.retryAfter || "a few"} seconds, then try again.`;
+    case 502:
+    case 503: return "Part of the system is unavailable right now: " + error.message;
+    default: return `Something went wrong (${error.status}): ${error.message}`;
+  }
+}
+
+// ---- Signing in ----
+
+const ROLE_RANK = { viewer: 0, operator: 1, admin: 2 };
+const ROLE_NAMES = { viewer: "Viewer", operator: "Operator", admin: "Administrator" };
+let me = null; // who is signed in: { username, display_name, role, via, must_change_password }
+
+function can(role) {
+  return Boolean(me) && ROLE_RANK[me.role] >= ROLE_RANK[role];
+}
+
+// Hides what the role cannot do. The server refuses it anyway; this only keeps the page tidy.
+function showForRole() {
+  document.body.classList.toggle("can-operate", can("operator"));
+  document.body.classList.toggle("can-admin", can("admin"));
+  $("account-name").textContent = me ? me.display_name : "";
+  $("account-role").textContent = me ? ROLE_NAMES[me.role] : "";
+  for (const input of $("settings-form").querySelectorAll("input")) input.disabled = !can("admin");
+}
+
+function signedOut(message = "") {
+  stopLive();
+  stopAlerts();
+  me = null;
+  for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
+  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = true;
+  sessionStorage.removeItem(TOKEN_KEY);
+  $("app").hidden = $("new-password").hidden = true;
+  $("sign-out").hidden = true;
+  $("sign-in").hidden = false;
+  say("sign-in-error", message, "error");
+  $("username").focus();
+}
+
+async function start() {
+  try {
+    me = await api("/dashboard/api/me", { signingIn: true });
+  } catch (error) {
+    if (error.status === 401) return signedOut(notSignedIn(sessionStorage.getItem(TOKEN_KEY)));
+    if (error.status === 503) return signedOut("No access key is set up on the server yet. Set ADMIN_API_TOKEN in the .env file and restart the server.");
+    return signedOut(explain(error));
+  }
+  $("sign-out").hidden = false;
+  if (me.must_change_password) return askNewPassword();
+  $("sign-in").hidden = $("new-password").hidden = true;
+  $("app").hidden = false;
+  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = false;
+  showForRole();
+  showSoundSetting();
+  startAlerts();
+  const tab = document.querySelector(`nav [data-tab="${currentTab}"]`);
+  openTab(tab && tab.offsetParent !== null ? currentTab : "home");
+}
+
+$("account-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = event.submitter || event.currentTarget.querySelector("button:not([type=button])");
+  button.disabled = true;
+  sessionStorage.removeItem(TOKEN_KEY);
+  try {
+    await api("/dashboard/api/sign-in", { method: "POST", signingIn: true, body: JSON.stringify({
+      username: $("username").value.trim(), password: $("password").value,
+    }) });
+    $("password").value = "";
+    say("sign-in-error", "");
+    await start();
+  } catch (error) {
+    $("password").value = "";
+    say("sign-in-error", error.status === 401 ? "Wrong user name or password." : explain(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("sign-in-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  sessionStorage.setItem(TOKEN_KEY, $("token").value.trim());
+  $("token").value = "";
+  say("sign-in-error", "");
+  start();
+});
+
+$("sign-out").addEventListener("click", async () => {
+  if (!sessionStorage.getItem(TOKEN_KEY)) {
+    try { await api("/dashboard/api/sign-out", { method: "POST", signingIn: true }); } catch { /* signed out anyway */ }
+  }
+  signedOut("Signed out.");
+});
+
+function askNewPassword() {
+  stopLive();
+  $("app").hidden = $("sign-in").hidden = true;
+  $("new-password").hidden = false;
+  $("new-password-user").value = me ? me.username : "";
+  say("new-password-message", "");
+  $("new-password-current").focus();
+}
+
+$("new-password-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const wanted = $("new-password-new").value;
+  if (wanted !== $("new-password-again").value) return say("new-password-message", "The two new passwords are different.", "error");
+  const button = event.submitter || event.currentTarget.querySelector("button:not([type=button])");
+  button.disabled = true;
+  try {
+    await api("/dashboard/api/me/password", { method: "POST", body: JSON.stringify({
+      current_password: $("new-password-current").value, new_password: wanted,
+    }) });
+    $("new-password-form").reset();
+    await start();
+  } catch (error) {
+    say("new-password-message", explain(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("new-password-cancel").addEventListener("click", () => {
+  $("new-password-form").reset();
+  if (!me || me.must_change_password) $("sign-out").click();
+  else start();
+});
+
+$("account-open").addEventListener("click", () => {
+  $("account-display").textContent = me.display_name;
+  $("account-username").textContent = me.via === "account" ? me.username : "None: signed in with the access key";
+  $("account-role-name").textContent = ROLE_NAMES[me.role];
+  $("account-password").hidden = me.via !== "account";
+  $("account-dialog").showModal();
+});
+$("account-close").addEventListener("click", () => $("account-dialog").close());
+$("account-password").addEventListener("click", () => { $("account-dialog").close(); askNewPassword(); });
+
+// ---- Health ----
+
+async function showHealth() {
+  const list = $("health");
+  let report;
+  try {
+    const answer = await fetch("/healthz", { cache: "no-store" });
+    report = await answer.json();
+  } catch {
+    list.replaceChildren(el("li", { class: "failed", title: "The server does not answer" }, "Server not reachable"));
+    return;
+  }
+  const checks = report.checks || {};
+  const down = Object.entries(PARTS).filter(([key]) => checks[key] !== "ok").map(([, label]) => label);
+  const details = Object.entries(PARTS).map(([key, label]) => `${label}: ${checks[key] === "ok" ? "running" : "not running"}`).join("\n");
+  let text = "All systems running";
+  if (down.length === 1 && checks.worker !== "ok") text = "Recognition paused: photos are waiting";
+  else if (down.length) text = `Attention needed: ${down.join(", ")}`;
+  list.replaceChildren(el("li", { class: down.length ? "failed" : "ok", title: details }, text));
+}
+
+// ---- Tabs ----
+
+let currentTab = "home";
+
+function openTab(name) {
+  currentTab = name;
+  for (const tab of document.querySelectorAll("nav [role=tab]")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+    $("tab-" + tab.dataset.tab).hidden = tab.dataset.tab !== name;
+  }
+  if (name !== "live") stopLive();
+  if (name === "home") loadHome();
+  if (name === "people") loadPeople();
+  if (name === "history") loadHistory();
+  if (name === "strangers") loadStrangers();
+  if (name === "settings") loadSettings();
+  if (name === "users") loadUsers();
+  if (name === "access") loadAccess();
+}
+
+for (const tab of document.querySelectorAll("nav [role=tab]")) {
+  tab.addEventListener("click", () => openTab(tab.dataset.tab));
+}
+document.addEventListener("click", (event) => {
+  const go = event.target.closest("[data-go]");
+  if (go) openTab(go.dataset.go);
+});
+
+// ---- Photos ----
+
+// Through a canvas, so that the photo is sent the way it is shown (turned as the phone meant it)
+// and any picture the browser can open becomes a JPEG.
+async function toJpeg(source) {
+  const picture = source instanceof Blob ? await createImageBitmap(source) : source;
+  const width = picture.videoWidth || picture.width;
+  const height = picture.videoHeight || picture.height;
+  const scale = Math.min(1, LONGEST_SIDE / Math.max(width, height));
+  const canvas = el("canvas");
+  canvas.width = Math.round(width * scale);
+  canvas.height = Math.round(height * scale);
+  canvas.getContext("2d").drawImage(picture, 0, 0, canvas.width, canvas.height);
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.95));
+  if (!blob) throw new Error("This picture cannot be read by the browser.");
+  return { blob, bitmap: await createImageBitmap(blob) };
+}
+
+function percent(value) {
+  return `${Math.round(value * 100)}%`;
+}
+
+function seconds(ms) {
+  return ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`;
+}
+
+function faceKind(face) {
+  if (face.matched) return "known";
+  return face.clear === false ? "unclear" : "unknown";
+}
+
+function faceLabel(face) {
+  if (face.matched) return face.display_name || "Known person";
+  return face.clear === false ? "Not clear" : "Unknown";
+}
+
+function drawFaces(bitmap, faces) {
+  const canvas = $("photo-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  drawBoxes(g, bitmap.width, bitmap.height, faces, faceLabel);
+}
+
+function drawBoxes(g, width, height, faces, label) {
+  const style = getComputedStyle(document.documentElement);
+  const line = Math.max(2, Math.round(Math.max(width, height) / 400));
+  const size = Math.max(13, Math.round(Math.max(width, height) / 55));
+  g.font = `600 ${size}px -apple-system, "Segoe UI", system-ui, sans-serif`;
+  g.textBaseline = "top";
+  for (const face of faces) {
+    if (!Array.isArray(face.bbox) || face.bbox.length !== 4) continue;
+    const [x1, y1, x2, y2] = face.bbox;
+    const kind = faceKind(face);
+    const colour = style.getPropertyValue("--" + kind).trim();
+    g.strokeStyle = colour;
+    g.lineWidth = line;
+    g.setLineDash(kind === "unclear" ? [line * 3, line * 2] : []);
+    g.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    const text = label(face) + (face.matched && face.similarity != null ? `  ${percent(face.similarity)}` : "");
+    const tag = g.measureText(text).width + size * 0.6;
+    const top = y1 - size * 1.5 >= 0 ? y1 - size * 1.5 : y2;
+    g.setLineDash([]);
+    g.fillStyle = colour;
+    g.fillRect(x1 - line / 2, top, tag, size * 1.5);
+    g.fillStyle = "#0b0f13";
+    g.fillText(text, x1 + size * 0.3, top + size * 0.25);
+  }
+}
+
+function describePhoto(result) {
+  switch (result.match_status) {
+    case "matched": {
+      const names = (result.faces || []).filter((f) => f.matched).map((f) => f.display_name);
+      return ["Identified: " + names.join(", "), "success"];
+    }
+    case "unknown": return ["No known person in this photo.", ""];
+    case "no_face": return ["No face was found in this photo.", ""];
+    case "failed": return ["The photo could not be processed.", "error"];
+    case "timeout":
+    case "pending": return ["Still processing…", ""];
+    default: return [`Result: ${result.match_status}`, ""];
+  }
+}
+
+function showPhotoResult(result, bitmap) {
+  const faces = (result.faces || []).slice().sort((a, b) => ["known", "unknown", "unclear"].indexOf(faceKind(a)) - ["known", "unknown", "unclear"].indexOf(faceKind(b)));
+  drawFaces(bitmap, faces);
+  const [text, kind] = describePhoto(result);
+  say("photo-status", text, kind);
+  $("photo-faces").replaceChildren(...faces.map((face) => {
+    const parts = [el("strong", {}, faceLabel(face))];
+    if (face.matched && face.similarity != null) {
+      const needed = typeof result.min_similarity === "number" ? ` (a match needs ${percent(result.min_similarity)})` : "";
+      parts.push(el("span", { class: "detail" }, `${percent(face.similarity)} match${needed}`));
+    } else if (face.clear === false) {
+      parts.push(el("span", { class: "detail" }, "too small, blurred or turned away"));
+    }
+    if (face.quality != null) parts.push(el("span", { class: "detail" }, `image quality ${percent(face.quality)}`));
+    return el("li", { class: faceKind(face) }, ...parts);
+  }));
+  const t = result.timing_ms;
+  const timing = $("photo-timing");
+  timing.replaceChildren();
+  if (t) {
+    timing.append("Response time ", el("strong", {}, seconds(t.total)), ` (upload ${seconds(t.upload)}, processing ${seconds(t.recognition)})`);
+  }
+  $("photo-raw").textContent = JSON.stringify(result, null, 2);
+}
+
+async function tryPhoto(source) {
+  const card = $("photo-result");
+  card.hidden = false;
+  say("photo-status", "Preparing the photo…");
+  $("photo-faces").replaceChildren();
+  $("photo-timing").textContent = "";
+  $("photo-raw").textContent = "";
+  let photo;
+  try {
+    photo = await toJpeg(source);
+  } catch (error) {
+    return say("photo-status", "This picture cannot be opened. Try a JPEG or PNG.", "error");
+  }
+  drawFaces(photo.bitmap, []);
+  say("photo-status", "Processing…");
+  card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  const form = new FormData();
+  form.append("frame", photo.blob, "photo.jpg");
+  let result;
+  try {
+    result = await api("/dashboard/api/photo", { method: "POST", body: form });
+  } catch (error) {
+    return say("photo-status", explain(error), "error");
+  }
+  showPhotoResult(result, photo.bitmap);
+  // The recognition took longer than the server waited: keep asking for a while.
+  for (let i = 0; i < 60 && (result.match_status === "timeout" || result.match_status === "pending"); i++) {
+    await sleep(2000);
+    try {
+      const later = await api(`/dashboard/api/photo/${encodeURIComponent(result.request_id)}`);
+      result = { ...result, ...later, timing_ms: null };
+    } catch (error) {
+      return say("photo-status", explain(error), "error");
+    }
+    showPhotoResult(result, photo.bitmap);
+  }
+  if (result.match_status === "pending") {
+    say("photo-status", "No result after 2 minutes. Check the system status at the top.", "error");
+  }
+}
+
+$("photo-file").addEventListener("change", (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (file) tryPhoto(file);
+});
+
+// ---- This computer's camera ----
+
+let cameraStream = null;
+
+function closeCamera() {
+  if (cameraStream) cameraStream.getTracks().forEach((track) => track.stop());
+  cameraStream = null;
+  $("camera").hidden = true;
+}
+
+$("camera-start").addEventListener("click", async () => {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return say("photo-status", "The browser offers no camera here. It only does on https:// or on this computer (localhost).", "error");
+  }
+  try {
+    cameraStream = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 } }, audio: false });
+  } catch {
+    $("photo-result").hidden = false;
+    return say("photo-status", "The camera could not be opened. Allow it in the browser, or choose a photo instead.", "error");
+  }
+  $("camera-video").srcObject = cameraStream;
+  $("camera").hidden = false;
+});
+
+$("camera-take").addEventListener("click", () => {
+  const video = $("camera-video");
+  if (video.videoWidth) tryPhoto(video);
+});
+
+$("camera-stop").addEventListener("click", closeCamera);
+
+// ---- Live camera ----
+
+let live = null; // { stream, last, timer, rate } while the camera runs
+
+function liveLabel(face) {
+  if (face.matched) return face.display_name || "Known person";
+  return face.clear === false ? "Not clear" : "Unknown";
+}
+
+function stopLive(message = "") {
+  if (!live) return;
+  live.stream.getTracks().forEach((track) => track.stop());
+  clearTimeout(live.timer);
+  live = null;
+  $("live-video").srcObject = null;
+  $("live-stage").hidden = true;
+  $("live-stop").hidden = true;
+  $("live-start").hidden = false;
+  $("live-faces").replaceChildren();
+  $("live-recording").hidden = true;
+  $("live-timing").textContent = "";
+  say("live-status", "");
+  say("live-message", message);
+}
+
+async function startLive(deviceId) {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return say("live-status", "The browser offers no camera here. It only does on https:// or on this computer (localhost).", "error");
+  }
+  stopLive();
+  let stream;
+  try {
+    const video = deviceId ? { deviceId: { exact: deviceId } } : { width: { ideal: 1280 }, height: { ideal: 720 } };
+    stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+  } catch {
+    return say("live-status", "The camera could not be opened. Allow it in the browser, and close other programs that use it.", "error");
+  }
+  const session = { stream, last: null, timer: 0, rate: 0 };
+  live = session;
+  $("live-video").srcObject = stream;
+  $("live-stage").hidden = false;
+  $("live-start").hidden = true;
+  $("live-stop").hidden = false;
+  say("live-message", "");
+  say("live-status", "Starting…");
+  showRecording();
+  listCameras(stream);
+  liveLoop(session);
+}
+
+async function listCameras(stream) {
+  const picker = $("live-camera");
+  const cameras = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
+  const current = stream.getVideoTracks()[0]?.getSettings().deviceId;
+  picker.replaceChildren(...cameras.map((camera, i) => {
+    const option = el("option", { value: camera.deviceId }, camera.label || `Camera ${i + 1}`);
+    option.selected = camera.deviceId === current;
+    return option;
+  }));
+  picker.hidden = cameras.length < 2;
+}
+
+// One canvas for every live picture, and no second decoding: this runs several times a second.
+const liveCanvas = el("canvas");
+
+async function grabFrame(video) {
+  const scale = Math.min(1, LIVE_SIDE / Math.max(video.videoWidth, video.videoHeight));
+  liveCanvas.width = Math.round(video.videoWidth * scale);
+  liveCanvas.height = Math.round(video.videoHeight * scale);
+  liveCanvas.getContext("2d").drawImage(video, 0, 0, liveCanvas.width, liveCanvas.height);
+  const [blob, bitmap] = await Promise.all([
+    new Promise((resolve) => liveCanvas.toBlob(resolve, "image/jpeg", 0.85)),
+    createImageBitmap(liveCanvas),
+  ]);
+  if (!blob) throw new Error("no picture");
+  return { blob, bitmap };
+}
+
+async function liveLoop(session) {
+  const video = $("live-video");
+  while (live === session) {
+    if (document.hidden || !video.videoWidth) {
+      await sleep(250);
+      continue;
+    }
+    const began = performance.now();
+    let frame;
+    try {
+      frame = await grabFrame(video);
+    } catch {
+      await sleep(250);
+      continue;
+    }
+    const form = new FormData();
+    form.append("frame", frame.blob, "live.jpg");
+    let result;
+    try {
+      result = await api("/dashboard/api/live", { method: "POST", body: form });
+    } catch (error) {
+      if (live !== session) return;
+      if (error.status === 401) return stopLive();
+      const busy = error.status === 503 && /busy/.test(error.message);
+      say("live-status", busy ? "The server is busy; retrying…" : explain(error), busy ? "" : "error");
+      await sleep(busy ? 1000 : 3000);
+      continue;
+    }
+    if (live !== session) return;
+    const took = performance.now() - began;
+    session.rate = session.rate ? session.rate * 0.8 + (1000 / took) * 0.2 : 1000 / took;
+    session.last = { ...frame, faces: result.faces || [] };
+    showLive(session, result, took);
+    recordLive(session, frame.blob, session.last.faces);
+    await sleep(Math.max(0, LIVE_MIN_GAP_MS - (performance.now() - began)));
+  }
+}
+
+// Sent like a camera's photo, without waiting: the live boxes do not slow down while it is stored.
+function recordLive(session, blob, faces) {
+  if (!$("live-record").checked || session.sending || !faces.length) return;
+  const now = performance.now();
+  if (now < (session.nextRecord || 0)) return;
+  session.nextRecord = now + RECORD_EVERY_MS;
+  session.sending = true;
+  const form = new FormData();
+  form.append("frame", blob, "live.jpg");
+  api("/dashboard/api/live/record", { method: "POST", body: form })
+    .then(() => {
+      if (live !== session) return;
+      session.recorded = (session.recorded || 0) + 1;
+      if (session.recordFailed) say("live-message", "");
+      session.recordFailed = false;
+      showRecording();
+    })
+    .catch((error) => {
+      if (live !== session) return;
+      if (error.status === 401) return stopLive();
+      session.recordFailed = true;
+      if (error.status === 429) session.nextRecord = performance.now() + (Number(error.retryAfter) || 5) * 1000;
+      say("live-message", "A picture could not be recorded: " + explain(error), "error");
+    })
+    .finally(() => { session.sending = false; });
+}
+
+function showRecording() {
+  const tag = $("live-recording");
+  tag.hidden = !(live && $("live-record").checked);
+  if (tag.hidden) return;
+  const count = live.recorded || 0;
+  tag.textContent = count ? `Recording · ${count} picture${count === 1 ? "" : "s"} sent` : "Recording · waiting for a face";
+}
+
+$("live-record").addEventListener("change", showRecording);
+
+function showLive(session, result, took) {
+  const { bitmap, faces } = session.last;
+  const canvas = $("live-boxes");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.clearRect(0, 0, canvas.width, canvas.height);
+  drawBoxes(g, bitmap.width, bitmap.height, faces, liveLabel);
+  clearTimeout(session.timer);
+  session.timer = setTimeout(() => g.clearRect(0, 0, canvas.width, canvas.height), LIVE_STALE_MS);
+
+  const known = faces.filter((f) => f.matched).map((f) => f.display_name);
+  const strangers = faces.filter((f) => !f.matched && f.clear !== false).length;
+  const parts = [];
+  if (known.length) parts.push("Identified: " + known.join(", "));
+  if (strangers) parts.push(`${strangers} unknown`);
+  say("live-status", parts.length ? parts.join(" · ") : (faces.length ? "Faces not clear enough." : "No face in view."), known.length ? "success" : "");
+
+  const t = result.timing_ms || {};
+  $("live-timing").replaceChildren("Response time ", el("strong", {}, seconds(Math.round(took))),
+    ` · ${session.rate.toFixed(1)} updates per second`);
+
+  $("live-faces").replaceChildren(...faces.map((face) => {
+    const parts = [el("strong", {}, liveLabel(face))];
+    if (face.matched && face.similarity != null) parts.push(el("span", { class: "detail" }, `${percent(face.similarity)} match`));
+    else if (face.clear === false) parts.push(el("span", { class: "detail" }, "move closer or into better light"));
+    if (face.clear !== false) {
+      parts.push(el("button", { class: "quiet", onclick: () => askToRegister(face) }, face.matched ? "Add this photo" : "Add person"));
+    }
+    return el("li", { class: faceKind(face) }, ...parts);
+  }));
+}
+
+$("live-boxes").addEventListener("click", (event) => {
+  if (!live || !live.last) return;
+  const canvas = event.currentTarget;
+  const x = (event.offsetX / canvas.clientWidth) * canvas.width;
+  const y = (event.offsetY / canvas.clientHeight) * canvas.height;
+  const face = live.last.faces.find((f) => Array.isArray(f.bbox) && x >= f.bbox[0] && x <= f.bbox[2] && y >= f.bbox[1] && y <= f.bbox[3]);
+  if (face && can("operator")) askToRegister(face);
+});
+
+$("live-start").addEventListener("click", () => startLive());
+$("live-stop").addEventListener("click", () => stopLive("Camera stopped."));
+$("live-camera").addEventListener("change", (event) => startLive(event.target.value));
+
+// The picture and face that were clicked, kept while the camera goes on.
+let chosen = null;
+
+// ``picture`` is { bitmap, blob } for the live camera, or { bitmap, eventId } for a photo in the history.
+async function askToRegister(face, picture = live && live.last) {
+  if (!picture) return;
+  chosen = { ...picture, face };
+  const [x1, y1, x2, y2] = face.bbox;
+  const margin = Math.max(x2 - x1, y2 - y1) * 0.3;
+  const side = Math.max(x2 - x1, y2 - y1) + 2 * margin;
+  const crop = $("live-face").getContext("2d");
+  crop.fillStyle = "#000";
+  crop.fillRect(0, 0, 160, 160);
+  crop.drawImage(chosen.bitmap, (x1 + x2) / 2 - side / 2, (y1 + y2) / 2 - side / 2, side, side, 0, 0, 160, 160);
+
+  $("live-dialog-title").textContent = face.matched ? `Add this photo to ${face.display_name}` : "Add this person";
+  $("live-name").value = "";
+  $("live-separate").checked = false;
+  say("live-dialog-message", "");
+  const picker = $("live-person");
+  picker.replaceChildren(el("option", { value: "" }, "Loading…"));
+  document.querySelector(`input[name=live-who][value=${face.matched ? "known" : "new"}]`).checked = true;
+  $("live-dialog").showModal();
+  (face.matched ? picker : $("live-name")).focus();
+  try {
+    const people = await peopleList();
+    picker.replaceChildren(...people.map((person) => {
+      const option = el("option", { value: person.identity_id }, person.display_name);
+      option.selected = person.identity_id === face.identity_id;
+      return option;
+    }));
+    if (!people.length) picker.replaceChildren(el("option", { value: "" }, "No people added yet"));
+  } catch (error) {
+    say("live-dialog-message", explain(error), "error");
+  }
+}
+
+$("live-name").addEventListener("input", () => { document.querySelector("input[name=live-who][value=new]").checked = true; });
+$("live-person").addEventListener("change", () => { document.querySelector("input[name=live-who][value=known]").checked = true; });
+$("live-cancel").addEventListener("click", () => $("live-dialog").close());
+
+$("live-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (!chosen) return;
+  const isNew = document.querySelector("input[name=live-who]:checked").value === "new";
+  const name = $("live-name").value.trim();
+  const person = $("live-person").value;
+  const picked = $("live-person").selectedOptions[0];
+  if (isNew && !name) return say("live-dialog-message", "Enter their name.", "error");
+  if (!isNew && !person) return say("live-dialog-message", "Choose who this is.", "error");
+  const form = new FormData();
+  if (chosen.blob) form.append("frame", chosen.blob, "live.jpg");
+  form.append("box", chosen.face.bbox.join(","));
+  if (isNew) {
+    form.append("display_name", name);
+    form.append("separate_person", String($("live-separate").checked));
+  } else {
+    form.append("identity_id", person);
+  }
+  const button = $("live-save");
+  button.disabled = true;
+  say("live-dialog-message", "Saving…");
+  try {
+    const path = chosen.eventId ? `/dashboard/api/events/${chosen.eventId}/register` : "/dashboard/api/live/register";
+    const result = await api(path, { method: "POST", body: form });
+    const who = isNew ? name : picked.textContent;
+    $("live-dialog").close();
+    people = null;
+    const done = isNew && result.created ? `${who} was added` : `A photo was added to ${who}`;
+    if (chosen.eventId) {
+      say("event-message", `${done}. They will be identified from now on.`, "success");
+      showEventFaces(chosen.eventId, chosen.bitmap, { keepMessage: true });
+    } else {
+      say("live-message", `${done}. They will be identified from now on.`, "success");
+    }
+  } catch (error) {
+    say("live-dialog-message", explain(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+// ---- Videos ----
+
+function personLine(entry, possible) {
+  const name = entry.display_name || "Known person";
+  const parts = [el("strong", {}, possible ? `Possibly ${name}` : name)];
+  if (entry.hits != null) parts.push(el("span", { class: "detail" }, `seen in ${entry.hits} photo${entry.hits === 1 ? "" : "s"}`));
+  const score = entry.max_similarity ?? entry.similarity;
+  if (typeof score === "number") parts.push(el("span", { class: "detail" }, `best match ${percent(score)}`));
+  return el("li", { class: possible ? "unknown" : "known" }, ...parts);
+}
+
+function showVideoResult(visit, clip, started) {
+  const people = [
+    ...(visit.identities || []).map((entry) => personLine(entry, false)),
+    ...(visit.possible_identities || []).map((entry) => personLine(entry, true)),
+  ];
+  const strangers = visit.unknown_track_count || 0;
+  if (strangers) {
+    people.push(el("li", { class: "unknown" }, el("strong", {}, `${strangers} unknown ${strangers === 1 ? "person" : "people"}`),
+      el("span", { class: "detail" }, `at most ${visit.max_unknowns_in_one_frame || strangers} in one photo`)));
+  }
+  if (visit.unclear_face_sightings) {
+    people.push(el("li", { class: "unclear" }, el("strong", {}, `${visit.unclear_face_sightings} unclear face${visit.unclear_face_sightings === 1 ? "" : "s"}`),
+      el("span", { class: "detail" }, "too small, blurred or turned away")));
+  }
+  $("video-people").replaceChildren(...people);
+  const found = (visit.identities || []).length;
+  say("video-status", visit.summary ? "Seen: " + visit.summary.replace(/\bunknowns\b/g, "unknown people") : (found ? "Done." : "No known person in this video."), found ? "success" : "");
+  const timing = $("video-timing");
+  timing.replaceChildren("Response time ", el("strong", {}, seconds(Math.round(performance.now() - started))),
+    ` (upload ${seconds(clip.timing_ms.upload)}, ${clip.frame_count} frames from ${clip.duration_seconds} s of video)`);
+}
+
+async function tryVideo(file) {
+  $("video-result").hidden = false;
+  $("video-people").replaceChildren();
+  $("video-timing").textContent = "";
+  $("video-raw").textContent = "";
+  const preview = $("video-preview");
+  if (preview.src) URL.revokeObjectURL(preview.src);
+  preview.hidden = false;
+  preview.onerror = () => { preview.hidden = true; };
+  preview.src = URL.createObjectURL(file);
+  const progress = $("video-progress");
+  progress.hidden = true;
+  say("video-status", "Sending the video…");
+  const started = performance.now();
+  const form = new FormData();
+  form.append("video", file, file.name || "clip.mp4");
+  let clip;
+  try {
+    clip = await api("/dashboard/api/video", { method: "POST", body: form });
+  } catch (error) {
+    return say("video-status", explain(error), "error");
+  }
+  progress.hidden = false;
+  progress.max = clip.frame_count;
+  progress.value = 0;
+  say("video-status", `Processing ${clip.frame_count} frames, one every ${clip.sampled_every_seconds} s…` + (clip.warning ? ` Note: ${clip.warning}.` : ""));
+  const deadline = performance.now() + 10 * 60 * 1000;
+  while (performance.now() < deadline) {
+    await sleep(1000);
+    let visit;
+    try {
+      visit = await api(`/dashboard/api/video/${encodeURIComponent(clip.visit_id)}?request_id=${encodeURIComponent(clip.request_ids[0])}`);
+    } catch (error) {
+      return say("video-status", explain(error), "error");
+    }
+    if (visit.status === "finalized") {
+      progress.hidden = true;
+      $("video-raw").textContent = JSON.stringify({ ...clip, ...visit }, null, 2);
+      return showVideoResult(visit, clip, started);
+    }
+    progress.value = visit.frames_done || 0;
+  }
+  say("video-status", "No result after 10 minutes. Check the system status at the top.", "error");
+}
+
+$("video-file").addEventListener("change", (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (file) tryVideo(file);
+});
+
+// ---- Dropping files ----
+
+function dropZone(zone, accepts, use) {
+  zone.addEventListener("dragover", (event) => { event.preventDefault(); zone.classList.add("over"); });
+  zone.addEventListener("dragleave", () => zone.classList.remove("over"));
+  zone.addEventListener("drop", (event) => {
+    event.preventDefault();
+    zone.classList.remove("over");
+    const file = [...event.dataTransfer.files].find((f) => f.type.startsWith(accepts));
+    if (file) use(file);
+  });
+}
+
+dropZone($("photo-drop"), "image/", tryPhoto);
+dropZone($("video-drop"), "video/", tryVideo);
+
+// ---- People ----
+
+async function uploadPhoto(path, file, fields = {}) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, value);
+  form.append("frame", (await toJpeg(file)).blob, "photo.jpg");
+  return api(path, { method: "POST", body: form });
+}
+
+// Registered people, with their visits; kept until somebody is added or removed.
+let people = null;
+
+async function peopleList() {
+  if (!people) people = await api("/dashboard/api/people");
+  return people;
+}
+
+async function loadPeople({ keepMessage = false } = {}) {
+  people = null;
+  let list;
+  try {
+    list = await peopleList();
+  } catch (error) {
+    return say("people-message", explain(error), "error");
+  }
+  if (!list.length) say("people-message", "No people added yet.");
+  else if (!keepMessage) say("people-message", "");
+  $("people").replaceChildren(...list.map((person) => {
+    const picker = el("input", { type: "file", accept: "image/*", hidden: "" });
+    picker.addEventListener("change", async () => {
+      const file = picker.files[0];
+      picker.value = "";
+      if (!file) return;
+      say("people-message", `Adding a photo of ${person.display_name}…`);
+      try {
+        const result = await uploadPhoto(`/identities/${person.identity_id}/enroll`, file);
+        say("people-message", `Photo added. ${person.display_name} now has ${result.photo_count ?? "more"} photo${result.photo_count === 1 ? "" : "s"}.`, "success");
+        loadPeople({ keepMessage: true });
+      } catch (error) {
+        say("people-message", explain(error), "error");
+      }
+    });
+    const row = el("tr", { "data-name": person.display_name.toLowerCase() },
+      el("td", {}, el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name))),
+      el("td", {}, groupPicker(person)),
+      el("td", {}, consentChip(person)),
+      el("td", {}, String(person.photos)),
+      el("td", {}, String(person.visits)),
+      timeCell(person.last_seen),
+      timeCell(person.first_seen),
+      timeCell(person.registered_at),
+      el("td", { class: "actions" },
+        el("button", { class: "quiet", onclick: () => showPersonHistory(person) }, "History"),
+        el("button", { class: "quiet", "data-needs": "operator", onclick: () => openConsent(person) }, "Consent"),
+        el("button", { class: "quiet", "data-needs": "operator", onclick: () => picker.click() }, "Add photo"),
+        el("button", { class: "quiet", "data-needs": "admin", onclick: () => askToRemove(person) }, "Remove"),
+        picker));
+    return row;
+  }));
+  filterPeople();
+  const missing = list.filter((person) => !person.consent || person.consent.action !== "given").length;
+  $("consent-missing").hidden = !missing || !can("operator");
+  $("consent-missing").textContent = missing === 1
+    ? "1 person has no consent recorded. Record it with Consent in their row."
+    : `${missing} people have no consent recorded. Record it with Consent in their row.`;
+}
+
+const CONSENT_METHODS = { written: "Signed a form", digital: "Agreed online", verbal: "Said so", other: "Another way" };
+
+function consentChip(person) {
+  const consent = person.consent;
+  if (!consent || consent.action !== "given") return el("span", { class: "chip warn" }, "Not recorded");
+  return el("span", { class: "chip done", title: `${fullTime.format(new Date(consent.recorded_at))}, by ${consent.recorded_by}` },
+    CONSENT_METHODS[consent.method] || "Given");
+}
+
+// ---- Consent ----
+
+let consentOf = null;
+
+async function openConsent(person) {
+  consentOf = person;
+  $("consent-name").textContent = person.display_name;
+  $("consent-form").reset();
+  say("consent-message", "Loading…");
+  $("consent-entries").replaceChildren();
+  $("consent-dialog").showModal();
+  try {
+    showConsent(await api(`/dashboard/api/people/${person.identity_id}/consent`));
+    say("consent-message", "");
+  } catch (error) {
+    say("consent-message", explain(error), "error");
+  }
+}
+
+function showConsent(record) {
+  const words = { given: "Gave consent", withdrawn: "Withdrew consent" };
+  $("consent-entries").replaceChildren(...(record.entries.length ? record.entries.map((entry) => el("tr", {},
+    timeCell(entry.recorded_at),
+    el("td", {}, words[entry.action] || entry.action),
+    el("td", {}, CONSENT_METHODS[entry.method] || "–"),
+    el("td", {}, entry.purpose || ""),
+    el("td", {}, entry.notes || ""),
+    el("td", {}, entry.recorded_by))) : [el("tr", {}, el("td", { colspan: "6", class: "muted" }, "Nothing recorded yet."))]));
+}
+
+$("consent-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const person = consentOf;
+  try {
+    const record = await api(`/dashboard/api/people/${person.identity_id}/consent`, { method: "POST", body: JSON.stringify({
+      action: "given", method: $("consent-method").value,
+      purpose: $("consent-purpose").value.trim() || null, notes: $("consent-notes").value.trim() || null,
+    }) });
+    showConsent(record);
+    $("consent-form").reset();
+    say("consent-message", "Recorded.", "success");
+    loadPeople({ keepMessage: true });
+  } catch (error) {
+    say("consent-message", explain(error), "error");
+  }
+});
+
+$("consent-withdraw").addEventListener("click", async () => {
+  const person = consentOf;
+  if (!window.confirm(`${person.display_name} withdrew consent: remove them now? Their face data, photos and name in Activity are deleted. This cannot be undone.`)) return;
+  try {
+    await api(`/dashboard/api/people/${person.identity_id}/consent`, { method: "POST", body: JSON.stringify({
+      action: "withdrawn", notes: $("consent-notes").value.trim() || null,
+    }) });
+    $("consent-dialog").close();
+    say("people-message", `${person.display_name} withdrew consent and was removed, with their photos.`, "success");
+  } catch (error) {
+    say("consent-message", explain(error), "error");
+  }
+  loadPeople({ keepMessage: true });
+});
+
+$("consent-close").addEventListener("click", () => $("consent-dialog").close());
+
+// ---- Many people from a ZIP ----
+
+$("import-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const file = $("import-file").files[0];
+  if (!file) return;
+  const button = event.submitter || event.currentTarget.querySelector("button:not([type=button])");
+  button.disabled = true;
+  const form = new FormData();
+  form.append("archive", file, file.name);
+  form.append("consent_method", $("import-consent").value);
+  form.append("consent_confirmed", String($("import-confirm").checked));
+  if ($("import-group").value) form.append("group", $("import-group").value);
+  say("import-message", "Adding them… a few seconds per photo.");
+  $("import-report").replaceChildren();
+  try {
+    const result = await api("/dashboard/api/people/import", { method: "POST", body: form });
+    const t = result.totals;
+    say("import-message", `${t.people} ${t.people === 1 ? "person" : "people"} done: ${t.created} new, ${t.photos_added} photo${t.photos_added === 1 ? "" : "s"} added.` +
+      (t.problems ? ` ${t.problems} file${t.problems === 1 ? " was" : "s were"} not used; see below.` : ""), t.problems ? "error" : "success");
+    const problems = [
+      ...result.people.flatMap((p) => p.problems.map((x) => [x.file, sentence(x.problem)])),
+      ...result.skipped.map((x) => [x.file, sentence(x.reason)]),
+    ];
+    if (problems.length) {
+      $("import-report").replaceChildren(el("table", {},
+        el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", {}, "Not used because"))),
+        el("tbody", {}, ...problems.map(([file, why]) => el("tr", {}, el("td", {}, file), el("td", {}, why))))));
+    }
+    $("import-form").reset();
+    loadPeople({ keepMessage: true });
+  } catch (error) {
+    say("import-message", explain(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function filterPeople() {
+  const wanted = $("people-search").value.trim().toLowerCase();
+  for (const row of $("people").children) row.hidden = Boolean(wanted) && !row.dataset.name.includes(wanted);
+}
+
+$("people-search").addEventListener("input", filterPeople);
+
+function showPersonHistory(person) {
+  $("history-filters").reset();
+  fillFilterChoices().then(() => {
+    $("filter-person").value = person.identity_id;
+    openTab("history");
+  });
+}
+
+function askToRemove(person) {
+  const dialog = $("remove-dialog");
+  $("remove-name").textContent = person.display_name;
+  $("remove-erase").checked = false;
+  dialog.returnValue = "";
+  dialog.onclose = async () => {
+    if (dialog.returnValue !== "remove") return;
+    const erase = $("remove-erase").checked;
+    try {
+      await api(`/identities/${person.identity_id}?erase=${erase}`, { method: "DELETE" });
+      say("people-message", erase ? `${person.display_name} was removed, with their photos.` : `${person.display_name} was removed.`, "success");
+    } catch (error) {
+      say("people-message", explain(error), "error");
+    }
+    loadPeople({ keepMessage: true });
+  };
+  dialog.showModal();
+}
+
+$("register-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const name = $("register-name").value.trim();
+  const files = [...$("register-files").files];
+  if (!name || !files.length) return;
+  const button = event.submitter || event.currentTarget.querySelector("button:not([type=button])");
+  button.disabled = true;
+  try {
+    say("register-message", `Adding ${name}…`);
+    const first = await uploadPhoto("/identities/register", files[0], {
+      display_name: name, separate_person: String($("register-separate").checked),
+    });
+    const problems = [];
+    for (const [i, file] of files.slice(1).entries()) {
+      say("register-message", `Adding photo ${i + 2} of ${files.length}…`);
+      try {
+        await uploadPhoto(`/identities/${first.identity_id}/enroll`, file);
+      } catch (error) {
+        problems.push(`photo ${i + 2} (${file.name}): ${explain(error)}`);
+      }
+    }
+    const method = $("register-consent").value;
+    if (method) {
+      try {
+        await api(`/dashboard/api/people/${first.identity_id}/consent`, { method: "POST", body: JSON.stringify({ action: "given", method }) });
+      } catch (error) {
+        problems.push(`Their consent was not recorded: ${explain(error)}`);
+      }
+    }
+    const done = first.created ? `${name} was added.` : `A photo was added to ${name}, who was already known.`;
+    if (problems.length) say("register-message", `${done} Not used: ${problems.join(" ")}`, "error");
+    else say("register-message", done, "success");
+    $("register-form").reset();
+    loadPeople({ keepMessage: true });
+  } catch (error) {
+    say("register-message", explain(error), "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+$("people-refresh").addEventListener("click", loadPeople);
+
+// ---- Times ----
+
+const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+
+function ago(iso) {
+  const seconds = (new Date(iso) - Date.now()) / 1000;
+  const steps = [[60, "second"], [60, "minute"], [24, "hour"], [7, "day"], [4.35, "week"], [12, "month"], [Infinity, "year"]];
+  let value = seconds;
+  for (const [size, unit] of steps) {
+    if (Math.abs(value) < size) return relative.format(Math.round(value), unit);
+    value /= size;
+  }
+  return fullTime.format(new Date(iso));
+}
+
+function timeCell(iso) {
+  if (!iso) return el("td", { class: "muted" }, "never");
+  return el("td", { title: fullTime.format(new Date(iso)) }, ago(iso));
+}
+
+// ---- Events: pictures and cards ----
+
+async function apiBlob(path) {
+  const headers = {};
+  const token = sessionStorage.getItem(TOKEN_KEY);
+  if (token) headers["X-Admin-Token"] = token;
+  let answer;
+  try {
+    answer = await fetch(path, { headers, cache: "no-store" });
+  } catch {
+    throw new ApiError(0, "The server cannot be reached. Check that it is running.");
+  }
+  if (!answer.ok) {
+    let detail = answer.statusText;
+    try { detail = detailText((await answer.json()).detail) || detail; } catch { /* not JSON */ }
+    if (answer.status === 401) signedOut(notSignedIn(token));
+    throw new ApiError(answer.status, detail, answer.headers.get("Retry-After"));
+  }
+  return answer.blob();
+}
+
+// Small photos, fetched once each, when they come into view.
+const thumbs = new Map();
+const thumbWatcher = new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    thumbWatcher.unobserve(entry.target);
+    showThumb(entry.target);
+  }
+}, { rootMargin: "200px" });
+
+async function showThumb(frame) {
+  const id = frame.dataset.event;
+  if (!thumbs.has(id)) {
+    if (thumbs.size > 500) {
+      for (const url of thumbs.values()) url.then((u) => u && URL.revokeObjectURL(u));
+      thumbs.clear();
+    }
+    thumbs.set(id, apiBlob(`/dashboard/api/events/${id}/photo?size=small`).then((b) => URL.createObjectURL(b), () => null));
+  }
+  const url = await thumbs.get(id);
+  if (!url) return frame.replaceChildren(el("span", {}, "Photo deleted"));
+  const picture = el("img", { src: url, alt: "" });
+  picture.addEventListener("error", () => frame.replaceChildren(el("span", {}, "Photo cannot be shown")));
+  frame.replaceChildren(picture);
+}
+
+function thumbFor(row) {
+  const frame = el("span", { class: "thumb", "data-event": row.event_id });
+  if (row.has_photo) thumbWatcher.observe(frame);
+  else frame.append(el("span", {}, "No photo"));
+  return frame;
+}
+
+function chips(row) {
+  const list = [];
+  for (const person of row.people) {
+    const name = person.display_name || "Removed person";
+    if (person.rejected) {
+      list.push(el("span", { class: "chip wrong", title: "Marked as not this person" }, name));
+    } else {
+      const score = typeof person.similarity === "number" ? ` · ${percent(person.similarity)}` : "";
+      list.push(el("span", { class: "chip known" }, name + score));
+      if (person.group) list.push(el("span", { class: `chip group ${person.group}` }, GROUP_NAMES[person.group]));
+    }
+  }
+  if (row.strangers) list.push(el("span", { class: "chip stranger" }, row.strangers === 1 ? "Unknown" : `${row.strangers} unknown`));
+  if (!list.length) list.push(el("span", { class: "chip" }, row.unclear ? "Faces not clear" : "No known person"));
+  if (row.ignored) list.push(el("span", { class: "chip done" }, "reviewed"));
+  return list;
+}
+
+function eventCard(row) {
+  return el("button", { type: "button", class: "event-card", onclick: () => openEvent(row) },
+    thumbFor(row),
+    el("span", { class: "event-text" },
+      el("span", { class: "chips" }, ...chips(row)),
+      el("span", { class: "muted", title: fullTime.format(new Date(row.observed_at)) },
+        `${row.camera_name} · ${ago(row.observed_at)}`)));
+}
+
+function eventTitle(row) {
+  const names = row.people.filter((p) => !p.rejected).map((p) => p.display_name || "a removed person");
+  if (row.strangers) names.push(row.strangers === 1 ? "an unknown person" : `${row.strangers} unknown people`);
+  if (!names.length) return "No known person";
+  const text = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
+  return text[0].toUpperCase() + text.slice(1);
+}
+
+// ---- One event ----
+
+let shown = null; // the event in the window
+
+async function openEvent(row) {
+  shown = row;
+  const dialog = $("event-dialog");
+  $("event-compare").hidden = true;
+  $("event-compare").replaceChildren();
+  showEventText(row);
+  say("event-message", row.has_photo ? "Loading the photo…" : "This visit has no photo.");
+  const canvas = $("event-canvas");
+  canvas.width = canvas.height = 0;
+  if (!dialog.open) dialog.showModal();
+  if (!row.has_photo) return;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${row.event_id}/photo`));
+  } catch (error) {
+    if (!(error instanceof ApiError)) return say("event-message", "This photo cannot be shown: the file is damaged.", "error");
+    return say("event-message", explain(error), error.status === 404 ? "" : "error");
+  }
+  if (shown !== row) return;
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  canvas.getContext("2d").drawImage(bitmap, 0, 0);
+  showEventFaces(row.event_id, bitmap);
+}
+
+function showEventText(row) {
+  $("event-title").textContent = eventTitle(row);
+  $("event-when").textContent = `${fullTime.format(new Date(row.observed_at))} · ${row.camera_name}` +
+    (row.kind === "visit" ? " · last photo of the visit" : "");
+  $("event-people").replaceChildren(...row.people.map((person) => {
+    const name = person.display_name || "A removed person";
+    const parts = [el("strong", {}, person.rejected ? `Not ${name}` : name)];
+    if (person.group && !person.rejected) parts.push(el("span", { class: `chip group ${person.group}` }, GROUP_NAMES[person.group]));
+    if (typeof person.similarity === "number") parts.push(el("span", { class: "detail" }, `${percent(person.similarity)} match`));
+    parts.push(el("button", { class: "quiet", "data-needs": "operator", onclick: () => markWrong(row, person) },
+      person.rejected ? "Undo" : `Not ${name}`));
+    return el("li", { class: person.rejected ? "unclear" : "known" }, ...parts);
+  }));
+  const done = $("event-done");
+  done.hidden = !row.strangers;
+  done.textContent = row.ignored ? "Mark as not reviewed" : "Mark as reviewed";
+  const named = row.people.find((p) => !p.rejected && p.display_name);
+  const history = $("event-person-history");
+  history.hidden = !named;
+  if (named) {
+    history.textContent = `All activity of ${named.display_name}`;
+    history.onclick = () => { $("event-dialog").close(); showPersonHistory(named); };
+  }
+}
+
+async function showEventFaces(eventId, bitmap, { keepMessage = false } = {}) {
+  if (!keepMessage) say("event-message", "Checking the faces…");
+  let result;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      result = await api(`/dashboard/api/events/${eventId}/faces`);
+      break;
+    } catch (error) {
+      if (error.status === 503 && /busy/.test(error.message) && attempt < 4) { await sleep(1000); continue; }
+      const unreadable = error instanceof ApiError && (error.status === 415 || error.status === 422);
+      return say("event-message", unreadable ? "This photo cannot be read, so its faces cannot be checked." : explain(error), "error");
+    }
+  }
+  if (!shown || shown.event_id !== eventId) return;
+  const canvas = $("event-canvas");
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  drawBoxes(g, bitmap.width, bitmap.height, result.faces, liveLabel);
+  showComparison(shown, bitmap, result.faces);
+  canvas.onclick = (event) => {
+    const x = (event.offsetX / canvas.clientWidth) * canvas.width;
+    const y = (event.offsetY / canvas.clientHeight) * canvas.height;
+    const face = result.faces.find((f) => x >= f.bbox[0] && x <= f.bbox[2] && y >= f.bbox[1] && y <= f.bbox[3]);
+    if (face && face.clear !== false && can("operator")) askToRegister(face, { bitmap, eventId });
+  };
+  if (!keepMessage) {
+    const strangers = result.faces.filter((f) => !f.matched && f.clear !== false).length;
+    say("event-message", result.faces.length
+      ? `Boxes show who is in this photo, checked against the people known today.${strangers && can("operator") ? " Click a red box to add that person." : ""}`
+      : "No face found in this photo.");
+  }
+}
+
+async function markWrong(row, person) {
+  const method = person.rejected ? "DELETE" : "PUT";
+  try {
+    const changed = await api(`/dashboard/api/events/${row.event_id}/wrong/${person.identity_id}`, { method });
+    Object.assign(row, changed);
+    people = null;
+    showEventText(row);
+    say("event-message", person.rejected ? `Undone.` : `Corrected. This visit no longer counts for ${person.display_name}.`, "success");
+    listsChanged = true;
+  } catch (error) {
+    say("event-message", explain(error), "error");
+  }
+}
+
+$("event-done").addEventListener("click", async () => {
+  const row = shown;
+  try {
+    Object.assign(row, await api(`/dashboard/api/events/${row.event_id}/done`, { method: row.ignored ? "DELETE" : "PUT" }));
+    showEventText(row);
+    say("event-message", row.ignored ? "Marked as reviewed." : "Marked as not reviewed.", "success");
+    listsChanged = true;
+  } catch (error) {
+    say("event-message", explain(error), "error");
+  }
+});
+
+$("event-close").addEventListener("click", () => $("event-dialog").close());
+
+// Lists are loaded again when a change was made in the window.
+let listsChanged = false;
+$("event-dialog").addEventListener("close", () => {
+  shown = null;
+  if (!listsChanged) return;
+  listsChanged = false;
+  openTab(currentTab);
+});
+
+// ---- Home ----
+
+let homeTimer = 0;
+
+async function loadHome() {
+  clearTimeout(homeTimer);
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  let view;
+  try {
+    view = await api(`/dashboard/api/overview?since=${encodeURIComponent(midnight.toISOString())}&hours=24`);
+  } catch (error) {
+    return say("home-message", explain(error), "error");
+  }
+  say("home-message", "");
+  const t = view.totals;
+  $("tile-visits").textContent = t.visits;
+  $("tile-visits-sub").textContent = `${t.known_visits} with known people only`;
+  $("tile-people").textContent = t.people_seen;
+  $("tile-people-sub").textContent = "unique people";
+  $("tile-strangers").textContent = t.stranger_visits;
+  $("tile-strangers-sub").textContent = t.strangers === 1 ? "1 unknown person" : `${t.strangers} unknown people`;
+  $("tile-registered").textContent = t.people_registered;
+  $("tile-registered-sub").textContent = `camera photos kept for ${view.photo_days} days`;
+  drawChart(view.hours);
+  $("latest").replaceChildren(...view.latest.map(eventCard));
+  if (!view.latest.length) $("latest").replaceChildren(el("p", { class: "muted" }, "Nothing yet. Visitors appear here once a camera sends photos."));
+  homeTimer = setTimeout(() => { if (currentTab === "home" && !document.hidden && !$("event-dialog").open) loadHome(); }, 15000);
+}
+
+let lastHours = [];
+
+function drawChart(hours) {
+  lastHours = hours;
+  const box = $("chart");
+  const width = Math.max(320, box.clientWidth);
+  const height = 220;
+  const left = 34, right = 8, top = 10, bottom = 26;
+  const plotWidth = width - left - right, plotHeight = height - top - bottom;
+  const most = Math.max(1, ...hours.map((h) => h.known + h.strangers));
+  const step = Math.max(1, Math.ceil(most / 4));
+  const ceiling = step * Math.ceil(most / step);
+  const y = (value) => top + plotHeight - (value / ceiling) * plotHeight;
+  const band = plotWidth / hours.length;
+  const barWidth = Math.min(28, band * 0.62);
+  const style = getComputedStyle(document.documentElement);
+  const colour = (name) => style.getPropertyValue(name).trim();
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = (tag, attributes = {}, ...children) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+    node.append(...children);
+    return node;
+  };
+  const roundedTop = (x, top, w, h, r) => {
+    r = Math.min(r, h, w / 2);
+    return `M${x},${top + h}V${top + r}Q${x},${top} ${x + r},${top}H${x + w - r}Q${x + w},${top} ${x + w},${top + r}V${top + h}Z`;
+  };
+  const chart = svg("svg", { width, height, viewBox: `0 0 ${width} ${height}`, role: "img",
+    "aria-label": `Visits by hour today: ${hours.reduce((n, h) => n + h.known + h.strangers, 0)} in all` });
+  chart.append(svg("defs", {}, svg("pattern", { id: "stripes", width: 6, height: 6, patternUnits: "userSpaceOnUse", patternTransform: "rotate(45)" },
+    svg("rect", { width: 6, height: 6, fill: colour("--chart-stranger") }),
+    svg("rect", { width: 2, height: 6, fill: "rgb(0 0 0 / 0.35)" }))));
+  for (let value = 0; value <= ceiling; value += step) {
+    chart.append(svg("line", { x1: left, x2: width - right, y1: y(value), y2: y(value), stroke: colour("--border"), "stroke-width": 1 }));
+    chart.append(svg("text", { x: left - 6, y: y(value) + 4, "text-anchor": "end", class: "axis" }, String(value)));
+  }
+  const hourName = new Intl.DateTimeFormat(undefined, { hour: "numeric" });
+  const now = Date.now();
+  hours.forEach((h, i) => {
+    const x = left + band * i + (band - barWidth) / 2;
+    const start = new Date(h.start);
+    if (i % 3 === 0) chart.append(svg("text", { x: left + band * i + band / 2, y: height - 8, "text-anchor": "middle", class: "axis" }, hourName.format(start)));
+    const hover = svg("rect", { x: left + band * i, y: top, width: band, height: plotHeight, class: "hit", tabindex: "0" });
+    const known = h.known, strangers = h.strangers;
+    const gap = known && strangers ? 2 : 0;
+    if (known) {
+      const shape = strangers
+        ? svg("rect", { x, y: y(known), width: barWidth, height: top + plotHeight - y(known), fill: colour("--chart-known") })
+        : svg("path", { d: roundedTop(x, y(known), barWidth, top + plotHeight - y(known), 4), fill: colour("--chart-known") });
+      chart.append(shape);
+    }
+    if (strangers) {
+      const base = y(known) - gap;
+      const topY = y(known + strangers) - gap;
+      chart.append(svg("path", { d: roundedTop(x, topY, barWidth, base - topY, 4), fill: "url(#stripes)" }));
+    }
+    const later = start.getTime() > now;
+    const text = `${hourName.format(start)}–${hourName.format(new Date(start.getTime() + 3600e3))}: ` +
+      (later ? "not yet" : `${known} with known people only, ${strangers} with unknown people`);
+    const show = () => {
+      const tip = $("chart-tip");
+      tip.textContent = text;
+      tip.hidden = false;
+      const space = box.getBoundingClientRect();
+      tip.style.left = `${Math.min(space.width - 200, Math.max(0, left + band * i - 60))}px`;
+      tip.style.top = `${Math.max(0, y(known + strangers) - 44)}px`;
+    };
+    hover.addEventListener("mouseenter", show);
+    hover.addEventListener("focus", show);
+    hover.addEventListener("mouseleave", () => { $("chart-tip").hidden = true; });
+    hover.addEventListener("blur", () => { $("chart-tip").hidden = true; });
+    chart.append(hover);
+  });
+  box.replaceChildren(chart);
+  $("chart-table").querySelector("tbody").replaceChildren(...hours.map((h) => el("tr", {},
+    el("td", {}, hourName.format(new Date(h.start))), el("td", {}, String(h.known)), el("td", {}, String(h.strangers)))));
+}
+
+$("chart-as-table").addEventListener("click", (event) => {
+  const asTable = event.target.getAttribute("aria-pressed") !== "true";
+  event.target.setAttribute("aria-pressed", String(asTable));
+  event.target.textContent = asTable ? "Show as a chart" : "Show as a table";
+  $("chart").hidden = asTable;
+  $("chart-table").hidden = !asTable;
+});
+
+window.addEventListener("resize", () => { if (currentTab === "home" && lastHours.length) drawChart(lastHours); });
+
+// ---- History ----
+
+const PAGE = 50;
+let historyShown = 0;
+
+async function fillFilterChoices() {
+  const [list, cameras] = await Promise.all([peopleList(), api("/dashboard/api/cameras")]);
+  const keep = (select, options) => {
+    const before = select.value;
+    select.replaceChildren(select.options[0], ...options);
+    select.value = [...select.options].some((o) => o.value === before) ? before : "";
+  };
+  keep($("filter-person"), list.map((p) => el("option", { value: p.identity_id }, p.display_name)));
+  keep($("filter-camera"), cameras.map((name) => el("option", { value: name }, name)));
+}
+
+function historyQuery() {
+  const query = new URLSearchParams();
+  const who = $("filter-who").value;
+  if (who !== "all") query.set("who", who);
+  if ($("filter-person").value) query.set("identity_id", $("filter-person").value);
+  if ($("filter-camera").value) query.set("camera", $("filter-camera").value);
+  if ($("filter-group").value) query.set("group", $("filter-group").value);
+  if ($("filter-since").value) query.set("since", new Date(`${$("filter-since").value}T00:00`).toISOString());
+  if ($("filter-until").value) {
+    const end = new Date(`${$("filter-until").value}T00:00`);
+    end.setDate(end.getDate() + 1);
+    query.set("until", end.toISOString());
+  }
+  return query;
+}
+
+async function loadHistory({ more = false } = {}) {
+  if (!more) {
+    historyShown = 0;
+    try {
+      await fillFilterChoices();
+    } catch (error) {
+      return say("history-message", explain(error), "error");
+    }
+  }
+  const query = historyQuery();
+  query.set("limit", String(PAGE));
+  query.set("offset", String(historyShown));
+  let rows;
+  try {
+    rows = await api(`/dashboard/api/events?${query}`);
+  } catch (error) {
+    return say("history-message", explain(error), "error");
+  }
+  const cards = rows.map(eventCard);
+  if (more) $("history").append(...cards);
+  else $("history").replaceChildren(...cards);
+  historyShown += rows.length;
+  say("history-message", historyShown ? "" : "Nothing found.");
+  $("history-more").hidden = rows.length < PAGE;
+}
+
+$("history-filters").addEventListener("change", () => loadHistory());
+$("history-filters").addEventListener("reset", () => setTimeout(() => loadHistory()));
+$("history-refresh").addEventListener("click", () => loadHistory());
+$("history-more").addEventListener("click", () => loadHistory({ more: true }));
+
+$("history-export").addEventListener("click", async () => {
+  try {
+    const blob = await apiBlob(`/dashboard/api/events.csv?${historyQuery()}`);
+    const url = URL.createObjectURL(blob);
+    const link = el("a", { href: url, download: `history-${new Date().toISOString().slice(0, 10)}.csv` });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  } catch (error) {
+    say("history-message", explain(error), "error");
+  }
+});
+
+// ---- Strangers ----
+
+let strangersShown = 0;
+
+async function loadStrangers({ more = false } = {}) {
+  if (!more) strangersShown = 0;
+  const query = new URLSearchParams({ who: "strangers", limit: String(PAGE), offset: String(strangersShown) });
+  if (!$("strangers-all").checked) query.set("new_only", "true");
+  let rows;
+  try {
+    rows = await api(`/dashboard/api/events?${query}`);
+  } catch (error) {
+    return say("strangers-message", explain(error), "error");
+  }
+  const cards = rows.map(eventCard);
+  if (more) $("strangers").append(...cards);
+  else $("strangers").replaceChildren(...cards);
+  strangersShown += rows.length;
+  say("strangers-message", strangersShown ? "" : "Nothing to review.");
+  $("strangers-more").hidden = rows.length < PAGE;
+}
+
+$("strangers-all").addEventListener("change", () => loadStrangers());
+$("strangers-more").addEventListener("click", () => loadStrangers({ more: true }));
+
+
+
+// ---- Groups and the face photo of each person ----
+
+const personPhotos = new Map();
+
+function personPhoto(person) {
+  if (!person.has_photo && person.has_photo !== undefined) return Promise.resolve(null);
+  if (!personPhotos.has(person.identity_id)) {
+    personPhotos.set(person.identity_id, apiBlob(`/dashboard/api/people/${person.identity_id}/photo`)
+      .then((blob) => URL.createObjectURL(blob), () => null));
+  }
+  return personPhotos.get(person.identity_id);
+}
+
+function initials(name) {
+  return (name || "?").split(/\s+/).filter(Boolean).slice(0, 2).map((part) => part[0].toUpperCase()).join("");
+}
+
+function avatar(person) {
+  const frame = el("span", { class: "avatar", "aria-hidden": "true" }, initials(person.display_name));
+  personPhoto(person).then((url) => { if (url) frame.replaceChildren(el("img", { src: url, alt: "" })); });
+  return frame;
+}
+
+function groupPicker(person) {
+  const picker = el("select", { "aria-label": `Group of ${person.display_name}`, class: "group-picker" },
+    el("option", { value: "" }, "No group"),
+    ...Object.entries(GROUP_NAMES).map(([value, label]) => el("option", { value }, label)));
+  picker.value = person.group || "";
+  picker.disabled = !can("operator");
+  picker.addEventListener("change", async () => {
+    const group = picker.value || null;
+    try {
+      await api(`/dashboard/api/people/${person.identity_id}/group`, {
+        method: "PUT", body: JSON.stringify({ group }),
+      });
+      person.group = group;
+      say("people-message", group ? `${person.display_name} is now in the group ${GROUP_NAMES[group]}.` : `${person.display_name} is in no group now.`, "success");
+    } catch (error) {
+      picker.value = person.group || "";
+      say("people-message", explain(error), "error");
+    }
+  });
+  return picker;
+}
+
+// The camera's face next to the registered one, for each person named at the visit.
+function faceCrop(bitmap, bbox, side = 128) {
+  const canvas = el("canvas", { width: String(side), height: String(side) });
+  const [x1, y1, x2, y2] = bbox;
+  const size = Math.max(x2 - x1, y2 - y1) * 1.6;
+  const cx = (x1 + x2) / 2;
+  const cy = (y1 + y2) / 2;
+  canvas.getContext("2d").drawImage(bitmap, cx - size / 2, cy - size / 2, size, size, 0, 0, side, side);
+  return canvas;
+}
+
+function comparePair(label, cameraPart, person) {
+  const registered = el("span", { class: "face-box empty" }, "No registered photo kept");
+  personPhoto(person).then((url) => {
+    if (url) registered.replaceChildren(el("img", { src: url, alt: `Registered photo of ${person.display_name}` }));
+    registered.classList.toggle("empty", !url);
+  });
+  return el("div", { class: "pair" },
+    el("strong", {}, label),
+    el("div", { class: "faces-side" },
+      el("figure", {}, cameraPart, el("figcaption", {}, "Camera")),
+      el("figure", {}, registered, el("figcaption", {}, "Registered"))));
+}
+
+function showComparison(row, bitmap, faces) {
+  const box = $("event-compare");
+  const named = (row.people || []).filter((p) => !p.rejected && p.display_name);
+  const pairs = named.map((person) => {
+    const face = faces.find((f) => f.identity_id === person.identity_id);
+    const camera = face ? faceCrop(bitmap, face.bbox) : el("span", { class: "face-box empty" }, "Not in this photo now");
+    return comparePair(person.display_name, camera, person);
+  });
+  box.replaceChildren(...pairs);
+  box.hidden = !pairs.length;
+}
+
+// ---- Alerts ----
+
+let alerting = null; // { since, seen, timer, unread } while signed in
+let audio = null;
+
+function soundOn() {
+  return localStorage.getItem(SOUND_KEY) !== "off";
+}
+
+function showSoundSetting() {
+  const button = $("sound-toggle");
+  button.textContent = soundOn() ? "Sound on" : "Sound off";
+  button.setAttribute("aria-pressed", String(soundOn()));
+}
+
+// Browsers only play sound after somebody clicked on the page; every click unlocks it.
+function unlockAudio() {
+  try {
+    audio = audio || new AudioContext();
+    if (audio.state === "suspended") audio.resume();
+  } catch { /* no sound in this browser */ }
+}
+document.addEventListener("click", unlockAudio);
+
+// True when it played; false when the browser does not allow sound yet.
+function beep(urgent) {
+  if (!soundOn()) return true;
+  if (!audio || audio.state !== "running") return false;
+  const tones = urgent ? [880, 660, 880, 660] : [740, 990];
+  tones.forEach((frequency, i) => {
+    const tone = audio.createOscillator();
+    const volume = audio.createGain();
+    const at = audio.currentTime + i * 0.22;
+    tone.frequency.value = frequency;
+    volume.gain.setValueAtTime(0.0001, at);
+    volume.gain.exponentialRampToValueAtTime(0.25, at + 0.02);
+    volume.gain.exponentialRampToValueAtTime(0.0001, at + 0.2);
+    tone.connect(volume).connect(audio.destination);
+    tone.start(at);
+    tone.stop(at + 0.21);
+  });
+  return true;
+}
+
+$("sound-toggle").addEventListener("click", () => {
+  localStorage.setItem(SOUND_KEY, soundOn() ? "off" : "on");
+  showSoundSetting();
+  if (soundOn()) beep(false);
+});
+
+function startAlerts() {
+  if (alerting) return;
+  // Alerts of the last minute are not shown as pop-ups when the page opens; they are in the list.
+  alerting = { since: new Date(Date.now() - 60_000).toISOString(), seen: new Set(), timer: 0, unread: 0, first: true };
+  showUnread();
+  pollAlerts(alerting);
+}
+
+function stopAlerts() {
+  if (!alerting) return;
+  clearTimeout(alerting.timer);
+  alerting = null;
+  $("toasts").replaceChildren();
+}
+
+async function pollAlerts(state) {
+  if (alerting !== state) return;
+  try {
+    // A minute back from the last look: an event is saved with the time its saving began.
+    const since = new Date(new Date(state.since).getTime() - 60_000).toISOString();
+    const answer = await api(`/dashboard/api/alerts?since=${encodeURIComponent(since)}`);
+    if (alerting !== state) return;
+    state.since = answer.now;
+    const fresh = answer.alerts.filter((alert) => !state.seen.has(alert.event_id)).reverse();
+    for (const alert of fresh) {
+      state.seen.add(alert.event_id);
+      if (state.first) continue;
+      state.unread += 1;
+      showToast(alert);
+    }
+    state.first = false;
+    showUnread();
+  } catch (error) {
+    if (error.status === 401 || alerting !== state) return;
+  }
+  state.timer = setTimeout(() => pollAlerts(state), ALERT_POLL_MS);
+}
+
+function showUnread() {
+  const badge = $("alerts-count");
+  const count = alerting ? alerting.unread : 0;
+  badge.hidden = !count;
+  badge.textContent = String(count);
+  $("alerts-open").setAttribute("aria-label", count ? `Alerts, ${count} new` : "Alerts");
+}
+
+function showToast(alert) {
+  const main = alert.categories[0];
+  const named = alert.people.find((p) => !p.rejected && p.display_name);
+  const camera = el("span", { class: "face-box" });
+  if (alert.has_photo) {
+    apiBlob(`/dashboard/api/events/${alert.event_id}/photo?size=small`)
+      .then((blob) => camera.replaceChildren(el("img", { src: URL.createObjectURL(blob), alt: "Camera photo" })))
+      .catch(() => camera.replaceChildren("Photo deleted"));
+  } else {
+    camera.append("No photo");
+  }
+  const sides = [el("figure", {}, camera, el("figcaption", {}, "Camera"))];
+  if (named) {
+    const registered = el("span", { class: "face-box empty" }, "No registered photo");
+    personPhoto(named).then((url) => {
+      if (url) registered.replaceChildren(el("img", { src: url, alt: `Registered photo of ${named.display_name}` }));
+    });
+    sides.push(el("figure", {}, registered, el("figcaption", {}, "Registered")));
+  }
+  const toast = el("div", { class: `toast ${main}`, role: "alert" },
+    el("div", { class: "toast-head" },
+      el("strong", {}, CATEGORY_NAMES[main]),
+      el("span", { class: "muted" }, `${alert.camera_name} · ${timeOfDay.format(new Date(alert.observed_at))}`)),
+    el("p", {}, eventTitle(alert)),
+    el("div", { class: "faces-side" }, ...sides),
+    el("div", { class: "row" },
+      el("button", { class: "primary", onclick: () => { close(); openEvent(alert); } }, "Open"),
+      el("button", { class: "quiet", onclick: () => close() }, "Dismiss")));
+  function close() {
+    toast.remove();
+  }
+  $("toasts").prepend(toast);
+  while ($("toasts").children.length > 4) $("toasts").lastElementChild.remove();
+  // A blocked person stays on screen until somebody dismisses it.
+  if (main !== "blocked") setTimeout(close, 60_000);
+  if (alert.sound && !beep(main === "blocked")) {
+    toast.insertBefore(el("p", { class: "muted small" }, "No sound: the browser plays sound only after a click on this page."), toast.lastElementChild);
+  }
+}
+
+const timeOfDay = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+
+$("alerts-open").addEventListener("click", async () => {
+  if (alerting) alerting.unread = 0;
+  showUnread();
+  const dialog = $("alerts-dialog");
+  $("alerts-list").replaceChildren();
+  say("alerts-message", "Loading…");
+  dialog.showModal();
+  const midnight = new Date();
+  midnight.setHours(0, 0, 0, 0);
+  try {
+    const answer = await api(`/dashboard/api/alerts?since=${encodeURIComponent(midnight.toISOString())}&limit=100`);
+    say("alerts-message", answer.alerts.length ? "" : "No alerts today.");
+    $("alerts-list").replaceChildren(...answer.alerts.map((alert) => {
+      const card = eventCard(alert);
+      card.querySelector(".chips").prepend(el("span", { class: `chip category ${alert.categories[0]}` }, CATEGORY_NAMES[alert.categories[0]]));
+      card.addEventListener("click", () => dialog.close(), { capture: true });
+      return card;
+    }));
+  } catch (error) {
+    say("alerts-message", explain(error), "error");
+  }
+});
+
+$("alerts-close").addEventListener("click", () => $("alerts-dialog").close());
+
+// ---- Settings ----
+
+let settingsShown = null;
+
+async function loadSettings() {
+  say("settings-message", "Loading…");
+  try {
+    settingsShown = await api("/dashboard/api/settings");
+  } catch (error) {
+    return say("settings-message", explain(error), "error");
+  }
+  fillSettings(settingsShown, settingsShown);
+  say("settings-message", "");
+}
+
+function fillSettings(values, info) {
+  $("settings-alerts").replaceChildren(...Object.entries(CATEGORY_NAMES).map(([category, label]) => el("tr", {},
+    el("th", { scope: "row" }, category === "known" ? "Known person, in no group" : label),
+    ...["popup", "sound", "send"].map((rule) => {
+      const box = el("input", { type: "checkbox", "data-category": category, "data-rule": rule,
+        "aria-label": `${label}: ${{ popup: "pop-up", sound: "sound", send: "send alert" }[rule]}` });
+      box.checked = Boolean(values.alerts[category][rule]);
+      box.disabled = !can("admin");
+      return el("td", {}, box);
+    }))));
+  $("settings-match").value = Math.round(values.match_min_similarity * 100);
+  $("settings-days").value = values.frame_retention_days;
+  $("settings-unknown").value = values.unknown_retention_days;
+  $("settings-unknown-env").textContent = String(info.environment.unknown_retention_days);
+  $("settings-match-env").textContent = percent(info.environment.match_min_similarity);
+  $("settings-days-env").textContent = String(info.environment.frame_retention_days);
+  const fixed = info.fixed;
+  const onlyLogged = fixed.notification_channel === "log";
+  $("settings-channel").textContent = onlyLogged
+    ? "the server's log (no message goes out yet: there is no SMS, email or app channel)"
+    : `${fixed.notification_channel} (${fixed.notification_destination})`;
+  $("settings-fixed").replaceChildren(...[
+    ["Alerts are sent by", onlyLogged ? "Server log only" : fixed.notification_channel],
+    ["Alerts are sent to", onlyLogged ? "Nobody yet" : fixed.notification_destination],
+    ["Recognition model", fixed.recognition_model],
+    ["Most registration photos per person", String(fixed.max_photos_per_person)],
+  ].flatMap(([term, value]) => [el("dt", {}, term), el("dd", {}, value)]));
+}
+
+// A pop-up with sound only makes sense with the pop-up: ticking sound ticks it too.
+$("settings-alerts").addEventListener("change", (event) => {
+  const box = event.target;
+  const row = box.closest("tr");
+  const get = (rule) => row.querySelector(`[data-rule=${rule}]`);
+  if (box.dataset.rule === "sound" && box.checked) get("popup").checked = true;
+  if (box.dataset.rule === "popup" && !box.checked) get("sound").checked = false;
+});
+
+async function saveSettings(body, done) {
+  say("settings-message", "Saving…");
+  try {
+    settingsShown = await api("/dashboard/api/settings", body === null
+      ? { method: "DELETE" }
+      : { method: "PUT", body: JSON.stringify(body) });
+  } catch (error) {
+    return say("settings-message", explain(error), "error");
+  }
+  fillSettings(settingsShown, settingsShown);
+  say("settings-message", done, "success");
+}
+
+$("settings-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const alerts = {};
+  for (const box of $("settings-alerts").querySelectorAll("input")) {
+    (alerts[box.dataset.category] ||= {})[box.dataset.rule] = box.checked;
+  }
+  saveSettings({
+    alerts,
+    match_min_similarity: Number($("settings-match").value) / 100,
+    frame_retention_days: Number($("settings-days").value),
+    unknown_retention_days: Number($("settings-unknown").value),
+  }, "Saved. It applies to every camera within a few seconds.");
+});
+
+// Removes the changes, so that a later change of the server's .env file applies again.
+$("settings-reset").addEventListener("click", () => saveSettings(null, "The server's values are used again."));
+
+// ---- Search by photo ----
+
+$("search-file").addEventListener("change", async (event) => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  say("search-message", "Searching…");
+  $("search-result").hidden = true;
+  let prepared;
+  try {
+    prepared = await toJpeg(file);
+  } catch {
+    return say("search-message", "This file cannot be opened as a photo.", "error");
+  }
+  const form = new FormData();
+  form.append("frame", prepared.blob, "photo.jpg");
+  let result;
+  try {
+    result = await api("/dashboard/api/search", { method: "POST", body: form });
+  } catch (error) {
+    return say("search-message", explain(error), "error");
+  }
+  const crop = $("search-face");
+  const g = crop.getContext("2d");
+  g.clearRect(0, 0, crop.width, crop.height);
+  if (result.face_box) g.drawImage(faceCrop(prepared.bitmap, result.face_box, crop.width), 0, 0);
+  const likeness = (item) => `${percent(item.similarity)} alike · ${item.likely ? "probably the same person" : "possibly"}`;
+  $("search-people").replaceChildren(...(result.people.length ? result.people.map((person) => el("li", { class: person.likely ? "known" : "unclear" },
+    el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name)),
+    el("span", { class: "detail" }, likeness(person)))) : [el("li", { class: "muted" }, "Nobody known looks like this.")]));
+  const scale = `"Probably" is ${percent(result.match_min_similarity)} alike or more, the match needed to name somebody; "possibly" is down to ${percent(result.lowest_shown)}.`;
+  $("search-hint").textContent = result.events.length
+    ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the most alike first. ${scale}`
+    : `No visit has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
+  $("search-events").replaceChildren(...result.events.map((row) => {
+    const card = eventCard(row);
+    card.querySelector(".chips").append(el("span", { class: `chip ${row.likely ? "known" : ""}` }, likeness(row)));
+    return card;
+  }));
+  $("search-result").hidden = false;
+  const several = result.faces_in_photo > 1 ? ` The photo has ${result.faces_in_photo} faces; the largest was used.` : "";
+  say("search-message", (result.events.length || result.people.length ? "Done." : "Nothing alike was found.") + several);
+});
+
+// ---- Accounts ----
+
+function firstPassword() {
+  // Easy to read out: no 0/O or 1/l.
+  const letters = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  const bytes = crypto.getRandomValues(new Uint8Array(14));
+  return Array.from(bytes, (b) => letters[b % letters.length]).join("");
+}
+
+async function loadUsers() {
+  let users;
+  try {
+    users = await api("/dashboard/api/users");
+  } catch (error) {
+    return say("user-message", explain(error), "error");
+  }
+  if (!users.length) {
+    return $("users").replaceChildren(el("tr", {}, el("td", { colspan: "6", class: "muted" },
+      "No accounts yet. Add one for each person who uses the dashboard; the access key is for setting up only.")));
+  }
+  $("users").replaceChildren(...users.map((user) => {
+    const role = el("select", { "aria-label": `Role of ${user.display_name}` },
+      ...Object.entries(ROLE_NAMES).map(([value, label]) => el("option", { value }, label)));
+    role.value = user.role;
+    role.addEventListener("change", () => changeUser(user, { role: role.value },
+      `${user.display_name} is now ${ROLE_NAMES[role.value].toLowerCase()}. They sign in again to use it.`, () => { role.value = user.role; }));
+    return el("tr", { class: user.active ? "" : "muted" },
+      el("td", {}, el("strong", {}, user.display_name)),
+      el("td", {}, user.username),
+      el("td", {}, role),
+      timeCell(user.last_sign_in_at),
+      el("td", {}, !user.active ? "Switched off" : user.must_change_password ? "First password not changed yet" : "Active"),
+      el("td", { class: "actions" },
+        el("button", { class: "quiet", onclick: () => newPasswordFor(user) }, "New password"),
+        el("button", { class: "quiet", onclick: () => changeUser(user, { active: !user.active },
+          user.active ? `${user.display_name} cannot sign in any more.` : `${user.display_name} can sign in again.`) },
+          user.active ? "Switch off" : "Switch on")));
+  }));
+}
+
+async function changeUser(user, change, done, undo = () => {}) {
+  try {
+    await api(`/dashboard/api/users/${user.user_id}`, { method: "PATCH", body: JSON.stringify(change) });
+    say("user-message", done, "success");
+  } catch (error) {
+    undo();
+    say("user-message", explain(error), "error");
+  }
+  loadUsers();
+}
+
+async function newPasswordFor(user) {
+  if (!window.confirm(`Give ${user.display_name} a new first password? Their current one stops working, and they are signed out.`)) return;
+  const password = firstPassword();
+  try {
+    await api(`/dashboard/api/users/${user.user_id}/password`, { method: "POST", body: JSON.stringify({ password }) });
+    say("user-message", `First password for ${user.username}: ${password}  Give it to them yourself; they choose their own at the next sign-in. It is not shown again.`, "success");
+  } catch (error) {
+    say("user-message", explain(error), "error");
+  }
+  loadUsers();
+}
+
+$("user-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  try {
+    const user = await api("/dashboard/api/users", { method: "POST", body: JSON.stringify({
+      username: $("user-username").value.trim(), display_name: $("user-name").value.trim(),
+      role: $("user-role").value, password: $("user-password").value,
+    }) });
+    say("user-message", `Account ${user.username} added, as ${ROLE_NAMES[user.role].toLowerCase()}. Give them the first password yourself; they choose their own when they first sign in.`, "success");
+    $("user-form").reset();
+  } catch (error) {
+    say("user-message", explain(error), "error");
+  }
+  loadUsers();
+});
+
+// ---- Access record ----
+
+const ACTIONS = [
+  [/^sign in$/, "Signed in"],
+  [/^sign out$/, "Signed out"],
+  [/^add administrator$/, "Added an administrator on the server"],
+  [/^GET \/dashboard\/api\/events\/\{event_id\}\/photo$/, "Looked at a visit's photo"],
+  [/^GET \/dashboard\/api\/events\.csv$/, "Downloaded activity as a spreadsheet"],
+  [/^GET \/dashboard\/api\/events$/, "Looked at the list of visits"],
+  [/^GET \/dashboard\/api\/access-log$/, "Looked at the access record"],
+  [/^GET \/dashboard\/api\/people\/\{identity_id\}\/consent$/, "Looked at a consent record"],
+  [/^POST \/dashboard\/api\/people\/\{identity_id\}\/consent$/, "Recorded consent"],
+  [/^POST \/dashboard\/api\/people\/import$/, "Added people from a ZIP"],
+  [/^POST \/dashboard\/api\/search$/, "Searched by photo"],
+  [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/group$/, "Changed a person's group"],
+  [/^(PUT|DELETE) \/dashboard\/api\/settings$/, "Changed the settings"],
+  [/^POST \/dashboard\/api\/users$/, "Added an account"],
+  [/^PATCH \/dashboard\/api\/users\/\{user_id\}$/, "Changed an account"],
+  [/^POST \/dashboard\/api\/users\/\{user_id\}\/password$/, "Gave an account a new password"],
+  [/^POST \/dashboard\/api\/me\/password$/, "Changed their own password"],
+  [/^DELETE \/identities\/\{identity_id\}$/, "Removed a person"],
+  [/^POST \/identities\/register$/, "Added a person"],
+  [/^POST \/identities\/\{identity_id\}\/enroll$/, "Added a photo of a person"],
+  [/^POST \/dashboard\/api\/(live|events\/\{event_id\})\/register$/, "Added a person from a photo"],
+  [/^(PUT|DELETE) \/dashboard\/api\/events\/\{event_id\}\/wrong/, "Corrected a name on a visit"],
+  [/^(PUT|DELETE) \/dashboard\/api\/events\/\{event_id\}\/done$/, "Marked a visit as reviewed, or not"],
+  [/^POST \/dashboard\/api\/photo$/, "Checked a photo"],
+  [/^POST \/dashboard\/api\/video$/, "Checked a video"],
+];
+
+function actionWords(row) {
+  const found = ACTIONS.find(([pattern]) => pattern.test(row.action));
+  return found ? found[1] : row.action;
+}
+
+function outcomeWords(outcome) {
+  if (outcome === "ok") return "Done";
+  if (outcome === "refused: role") return "Refused: not allowed for their role";
+  if (outcome === "refused: wrong name or password") return "Refused: wrong name or password";
+  const failed = /^failed (\d+)$/.exec(outcome);
+  return failed ? `Did not work (${failed[1]})` : outcome;
+}
+
+function accessDetail(row) {
+  const parts = [];
+  if (row.target) parts.push(row.target);
+  if (row.detail) parts.push(Object.entries(row.detail).map(([k, v]) => `${k}: ${typeof v === "object" ? JSON.stringify(v) : v}`).join(", "));
+  return parts.join(" · ");
+}
+
+let accessShown = 0;
+
+async function loadAccess({ more = false } = {}) {
+  const query = new URLSearchParams({ limit: String(PAGE), offset: String(more ? accessShown : 0) });
+  if ($("access-actor").value.trim()) query.set("actor", $("access-actor").value.trim());
+  if ($("access-since").value) query.set("since", new Date($("access-since").value + "T00:00").toISOString());
+  if ($("access-until").value) {
+    const until = new Date($("access-until").value + "T00:00");
+    until.setDate(until.getDate() + 1);
+    query.set("until", until.toISOString());
+  }
+  if ($("access-changes").checked) query.set("changes_only", "true");
+  let rows;
+  try {
+    rows = await api(`/dashboard/api/access-log?${query}`);
+  } catch (error) {
+    return say("access-message", explain(error), "error");
+  }
+  const lines = rows.map((row) => el("tr", { class: row.outcome === "ok" ? "" : "refused" },
+    timeCell(row.at),
+    el("td", {}, el("strong", {}, row.actor), row.role ? el("span", { class: "muted" }, ` ${ROLE_NAMES[row.role] || row.role}`) : null),
+    el("td", {}, actionWords(row), el("span", { class: "detail small" }, accessDetail(row))),
+    el("td", {}, outcomeWords(row.outcome)),
+    el("td", { class: "muted" }, row.address || "")));
+  if (more) $("access").append(...lines);
+  else $("access").replaceChildren(...lines);
+  accessShown = (more ? accessShown : 0) + rows.length;
+  $("access-more").hidden = rows.length < PAGE;
+  say("access-message", accessShown ? "" : "Nothing recorded for this choice.");
+}
+
+$("access-filters").addEventListener("change", () => loadAccess());
+$("access-filters").addEventListener("submit", (event) => { event.preventDefault(); loadAccess(); });
+$("access-filters").addEventListener("reset", () => setTimeout(() => loadAccess()));
+$("access-refresh").addEventListener("click", () => loadAccess());
+$("access-more").addEventListener("click", () => loadAccess({ more: true }));
+
+showHealth();
+setInterval(showHealth, 10000);
+start();

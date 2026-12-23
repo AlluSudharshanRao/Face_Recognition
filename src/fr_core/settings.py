@@ -90,6 +90,11 @@ class AppSettings(DatabaseSettings):
         validation_alias="ADMIN_API_TOKEN",
         description="Shared secret for identity registration APIs (Bearer or X-Admin-Token).",
     )
+    dashboard_enabled: bool = Field(
+        default=True,
+        validation_alias="DASHBOARD_ENABLED",
+        description="The page /dashboard for trying out recognition. Everything on it needs ADMIN_API_TOKEN.",
+    )
     tools_register_enabled: bool | None = Field(
         default=None,
         validation_alias="TOOLS_REGISTER_ENABLED",
@@ -134,6 +139,23 @@ class AppSettings(DatabaseSettings):
         description="Camera photos are deleted after this many days (0 = never).",
     )
 
+    unknown_retention_days: int = Field(
+        default=0,
+        ge=0,
+        le=3650,
+        validation_alias="UNKNOWN_RETENTION_DAYS",
+        description="Visits with only unknown people are deleted after this many days, with their photos (0 = never).",
+    )
+
+    audit_retention_days: int = Field(
+        default=30,
+        ge=0,
+        le=3650,
+        validation_alias="AUDIT_RETENTION_DAYS",
+        description="Audit rows (each photo's way through the app) are deleted after this many days, but never "
+        "before the photos they lead to (FRAME_RETENTION_DAYS); 0 = never.",
+    )
+
     erasure_ledger_file: str | None = Field(
         default=None,
         validation_alias="ERASURE_LEDGER_FILE",
@@ -173,6 +195,15 @@ class AppSettings(DatabaseSettings):
         validation_alias="EMBEDDING_INSIGHTFACE_MODEL",
         description="InsightFace model pack name (buffalo_l, buffalo_s, …).",
     )
+    embedding_threads: int = Field(
+        default=0,
+        ge=0,
+        le=64,
+        validation_alias="EMBEDDING_THREADS",
+        description="Processor cores the face model may use in this program; 0 = all. On the API, a few (such as 2) "
+        "keep the live view, ZIP imports and search by photo from slowing the workers down.",
+    )
+
     embedding_det_size: int = Field(
         default=640,
         ge=32,
@@ -410,6 +441,7 @@ class AppSettings(DatabaseSettings):
             "s3_bucket_raw": self.s3_bucket_raw,
             "auth_mode": self.auth_mode,
             "tools_register_enabled": str(self.is_tools_register_enabled()),
+            "dashboard_enabled": str(self.dashboard_enabled),
             "trusted_hosts": self.trusted_hosts,
             "https": str(bool(self.ingest_tls_cert_file)),
             "kafka_sign_in": str(bool(self.kafka_username)),
@@ -417,6 +449,8 @@ class AppSettings(DatabaseSettings):
             "erasure_ledger_file": self.erasure_ledger_file or "",
             "log_level": self.log_level,
             "frame_retention_days": str(self.frame_retention_days),
+            "unknown_retention_days": str(self.unknown_retention_days),
+            "audit_retention_days": str(self.audit_retention_days),
             "rate_limit_requests": str(self.rate_limit_requests),
             "rate_limit_photos": str(self.rate_limit_photos),
             "rate_limit_admin_failures": str(self.rate_limit_admin_failures),
@@ -425,6 +459,7 @@ class AppSettings(DatabaseSettings):
             "embedding_backend": self.embedding_backend,
             "embedding_model_name": self.embedding_model_name,
             "embedding_dim": str(self.embedding_dim),
+            "embedding_threads": str(self.embedding_threads),
             "embed_max_faces_per_frame": str(self.embed_max_faces_per_frame),
             "match_min_similarity": str(self.match_min_similarity),
             "visit_max_frames": str(self.visit_max_frames),

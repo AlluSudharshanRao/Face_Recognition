@@ -205,6 +205,59 @@ def test_a_visitor_is_recognised(live: Installation, faces: dict[str, bytes]) ->
     assert live.who(faces["bob"]) is None
 
 
+def test_the_dashboard_works_in_the_installed_program(live: Installation, faces: dict[str, bytes]) -> None:
+    with live.client() as client:
+        for name in ("", "/app.js", "/app.css"):
+            assert client.get(f"/dashboard{name}").status_code == 200, name  # the files are in the image
+        assert client.post("/dashboard/api/photo", files={"frame": ("p.jpg", faces["alice"], "image/jpeg")}).status_code == 401
+    tried = live.admin("POST", "/dashboard/api/photo", files={"frame": ("p.jpg", faces["alice"], "image/jpeg")})
+    assert tried["display_name"] == "Alice" and tried["timing_ms"]["total"] > 0
+    seen = live.admin("POST", "/dashboard/api/live", files={"frame": ("p.jpg", faces["alice"], "image/jpeg")})
+    assert [face.get("display_name") for face in seen["faces"]] == ["Alice"]  # the API has the model too
+    assert "Alice" in [person["display_name"] for person in live.admin("GET", "/dashboard/api/people")]
+    assert "totals" in live.admin("GET", "/dashboard/api/overview", params={"since": "2026-01-01T00:00:00Z"})
+    recorded = live.admin("POST", "/dashboard/api/live/record", files={"frame": ("p.jpg", faces["alice"], "image/jpeg")})
+    assert recorded["camera_name"] == "Live view" and recorded["request_id"]
+
+    # Round B: the registered face photo is kept, and groups and settings work with the new table.
+    [alice] = [p for p in live.admin("GET", "/dashboard/api/people") if p["display_name"] == "Alice"]
+    assert alice["has_photo"]
+    with live.client(live.settings["ADMIN_API_TOKEN"]) as client:
+        photo = client.get(f"/dashboard/api/people/{alice['identity_id']}/photo")
+    assert photo.status_code == 200 and photo.content[:2] == b"\xff\xd8"
+    assert live.admin("PUT", f"/dashboard/api/people/{alice['identity_id']}/group", json={"group": "vip"})["group"] == "vip"
+    assert live.admin("GET", "/dashboard/api/settings")["alerts"]["vip"]["popup"] is True
+    assert "alerts" in live.admin("GET", "/dashboard/api/alerts", params={"since": "2026-01-01T00:00:00Z"})
+    live.admin("PUT", f"/dashboard/api/people/{alice['identity_id']}/group", json={"group": None})
+
+    # Round C: an account signs in with a cookie (HTTPS only), has its role, and is in the access record;
+    # search by photo finds Alice and her visits; consent is recorded.
+    # A visit of Alice, closed at once, so that there is one to find.
+    with live.client(live.token("door")) as camera:
+        sent = camera.post("/ingest/frame", files={"frame": ("f.jpg", faces["alice"], "image/jpeg")}, data={
+            "device_id": "door", "camera_name": "Search check", "timestamp_ms": str(int(time.time() * 1000)),
+            "visit_id": "search-check", "visit_end": "true"})
+    assert sent.status_code == 202, sent.text
+    wait_for(lambda: live.admin("GET", "/dashboard/api/events", params={"camera": "Search check"}) or None, 60, "the visit")
+    live.admin("POST", "/dashboard/api/users", json={
+        "username": "prod-operator", "display_name": "Operator", "role": "operator", "password": "First-pass-123"})
+    with live.client() as browser:
+        signed_in = browser.post("/dashboard/api/sign-in", json={"username": "prod-operator", "password": "First-pass-123"})
+        assert signed_in.status_code == 200, signed_in.text
+        assert "secure" in signed_in.headers["set-cookie"].lower()
+        assert browser.post("/dashboard/api/me/password", json={
+            "current_password": "First-pass-123", "new_password": "Own-pass-456789"}).status_code == 200
+        found = browser.post("/dashboard/api/search", files={"frame": ("a.jpg", faces["alice"], "image/jpeg")})
+        assert found.status_code == 200, found.text
+        assert found.json()["people"][0]["display_name"] == "Alice"
+        assert any(e["likely"] and e["camera_name"] == "Search check" for e in found.json()["events"]), found.text
+        consent = browser.post(f"/dashboard/api/people/{alice['identity_id']}/consent", json={"action": "given", "method": "written"})
+        assert consent.status_code == 201, consent.text
+        assert browser.put("/dashboard/api/settings", json={"unknown_retention_days": 3}).status_code == 403
+    log = live.admin("GET", "/dashboard/api/access-log", params={"actor": "prod-operator"})
+    assert {row["action"] for row in log} >= {"sign in", "POST /dashboard/api/search", "PUT /dashboard/api/settings"}
+
+
 def test_nothing_is_open_without_signing_in(live: Installation) -> None:
     with live.client() as client:
         assert client.get("/identities").status_code == 401

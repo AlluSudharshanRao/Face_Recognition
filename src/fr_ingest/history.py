@@ -1,0 +1,424 @@
+"""What the dashboard reads from the history: events, who was in them, counts, and corrections.
+
+A visit can name several people (``metadata_json.identities``); a single photo names at most one
+(``matched_identity_id``). A person marked "not this person" on an event no longer counts as
+seen there, but the event keeps showing the correction.
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.orm import Session, aliased
+
+from fr_core import live_settings
+from fr_core.db.models import (
+    Event,
+    EventPerson,
+    Feedback,
+    FeedbackType,
+    Identity,
+    IdentityStatus,
+    Notification,
+    RecognitionStatus,
+)
+
+ACTOR = "dashboard"
+# Cells starting with these are run as formulas by spreadsheet programs.
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+@dataclass(frozen=True)
+class Filters:
+    identity_id: uuid.UUID | None = None
+    camera: str | None = None
+    who: str = "all"  # all, known or strangers
+    since: datetime | None = None
+    until: datetime | None = None
+    include_ignored: bool = True
+    group: str | None = None  # blocked, vip or staff: visits of somebody now in that group
+
+
+def aware(moment: datetime | None) -> datetime | None:
+    """Times without a zone are taken as UTC."""
+    if moment is None or moment.tzinfo is not None:
+        return moment
+    return moment.replace(tzinfo=UTC)
+
+
+def _conditions(filters: Filters) -> list[Any]:
+    where: list[Any] = []
+    if filters.identity_id is not None:
+        where.append(Event.id.in_(select(EventPerson.event_id).where(EventPerson.identity_id == filters.identity_id)))
+    if filters.camera:
+        where.append(Event.camera_name == filters.camera)
+    if filters.who == "known":
+        where.append(Event.recognition_status == RecognitionStatus.MATCHED)
+    elif filters.who == "strangers":
+        where.append(or_(
+            Event.recognition_status == RecognitionStatus.UNKNOWN,
+            func.coalesce(Event.metadata_json["unknown_track_count"].as_integer(), 0) > 0,
+        ))
+    if filters.since is not None:
+        where.append(Event.observed_at >= aware(filters.since))
+    if filters.until is not None:
+        where.append(Event.observed_at < aware(filters.until))
+    if filters.group is not None:
+        # Its own alias: the events query joins the person it names already.
+        person = aliased(Identity)
+        member = (
+            select(EventPerson.event_id)
+            .join(person, person.id == EventPerson.identity_id)
+            .where(EventPerson.event_id == Event.id, person.metadata_json["group"].astext == filters.group)
+            .correlate(Event)
+        )
+        where.append(member.exists())
+    if not filters.include_ignored:
+        where.append(~select(Feedback.id).where(
+            Feedback.event_id == Event.id, Feedback.feedback_type == FeedbackType.IGNORE,
+        ).exists())
+    return where
+
+
+def _corrections(session: Session, event_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, Any]]:
+    found: dict[uuid.UUID, dict[str, Any]] = {}
+    if not event_ids:
+        return found
+    rows = session.execute(
+        select(Feedback.event_id, Feedback.identity_id, Feedback.feedback_type).where(
+            Feedback.event_id.in_(event_ids), Feedback.actor == ACTOR,
+            Feedback.feedback_type.in_([FeedbackType.REJECT_MATCH, FeedbackType.IGNORE]),
+        )
+    ).all()
+    for event_id, identity_id, kind in rows:
+        entry = found.setdefault(event_id, {"rejected": set(), "ignored": False})
+        if kind == FeedbackType.IGNORE:
+            entry["ignored"] = True
+        elif identity_id is not None:
+            entry["rejected"].add(str(identity_id))
+    return found
+
+
+def _people(event: Event, name: str | None, rejected: set[str]) -> list[dict[str, Any]]:
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    people = []
+    if isinstance(meta.get("identities"), list):
+        for person in meta["identities"]:
+            if isinstance(person, dict) and person.get("identity_id"):
+                people.append({
+                    "identity_id": str(person["identity_id"]),
+                    "display_name": person.get("display_name"),
+                    "similarity": person.get("max_similarity", person.get("similarity")),
+                })
+    elif event.matched_identity_id is not None:
+        people.append({
+            "identity_id": str(event.matched_identity_id),
+            "display_name": name,
+            "similarity": float(event.confidence) if event.confidence is not None else None,
+        })
+    for person in people:
+        person["rejected"] = person["identity_id"] in rejected
+    return people
+
+
+def _strangers(event: Event) -> int:
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    if meta.get("visit_id"):
+        return int(meta.get("unknown_track_count") or 0)
+    return 1 if event.recognition_status == RecognitionStatus.UNKNOWN else 0
+
+
+def _row(event: Event, name: str | None, correction: dict[str, Any] | None) -> dict[str, Any]:
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    rejected = (correction or {}).get("rejected", set())
+    return {
+        "event_id": str(event.id),
+        "observed_at": event.observed_at.isoformat(),
+        "device_id": event.device_id,
+        "camera_name": event.camera_name,
+        "kind": "visit" if meta.get("visit_id") else "photo",
+        "recognition_status": event.recognition_status.value,
+        "people": _people(event, name, rejected),
+        "strangers": _strangers(event),
+        "unclear": int(meta.get("unclear_face_sightings") or 0),
+        "possible": [p.get("display_name") for p in meta.get("possible_identities") or [] if isinstance(p, dict)],
+        "summary": meta.get("summary"),
+        "has_photo": bool(event.raw_s3_key),
+        "ignored": bool((correction or {}).get("ignored")),
+        # Kept for the older table: the first person, or None.
+        "display_name": name,
+        "confidence": float(event.confidence) if event.confidence is not None else None,
+    }
+
+
+def list_events(session: Session, filters: Filters, *, limit: int, offset: int = 0) -> list[dict[str, Any]]:
+    rows = session.execute(
+        select(Event, Identity.display_name)
+        .outerjoin(Identity, Identity.id == Event.matched_identity_id)
+        .where(*_conditions(filters))
+        .order_by(Event.observed_at.desc(), Event.created_at.desc(), Event.id)
+        .offset(offset)
+        .limit(limit)
+    ).all()
+    corrections = _corrections(session, [event.id for event, _ in rows])
+    return with_groups(session, [_row(event, name, corrections.get(event.id)) for event, name in rows])
+
+
+def with_groups(session: Session, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Add each person's current group (blocked, vip, staff or None) to the rows."""
+    groups = live_settings.groups_of(session, {p["identity_id"] for row in rows for p in row["people"]})
+    for row in rows:
+        for person in row["people"]:
+            person["group"] = groups.get(person["identity_id"])
+    return rows
+
+
+def get_event(session: Session, event_id: uuid.UUID) -> tuple[Event, dict[str, Any]] | None:
+    row = session.execute(
+        select(Event, Identity.display_name)
+        .outerjoin(Identity, Identity.id == Event.matched_identity_id)
+        .where(Event.id == event_id)
+    ).first()
+    if row is None:
+        return None
+    event, name = row
+    return event, with_groups(session, [_row(event, name, _corrections(session, [event.id]).get(event.id))])[0]
+
+
+# Each name once, from the index: one step a camera instead of reading every event.
+_CAMERAS = text("""
+WITH RECURSIVE names AS (
+    SELECT min(camera_name) AS name FROM events
+    UNION ALL
+    SELECT (SELECT min(camera_name) FROM events WHERE camera_name > names.name) FROM names WHERE names.name IS NOT NULL
+)
+SELECT name FROM names WHERE name IS NOT NULL
+""")
+
+
+def cameras(session: Session) -> list[str]:
+    return list(session.scalars(_CAMERAS))
+
+
+# Counted in the database, by the same rules as ``_row``: a visit counts once, as a visit with strangers if
+# anybody unknown was in it, or else as a visit of known people if somebody not marked "not this person" was.
+_COUNTS = text("""
+WITH e AS (
+    -- The summary the database keeps of each event (migration 20261223_0010): about 60 bytes, not the event.
+    SELECT event_id AS id, observed_at, strangers, named
+    FROM event_summary WHERE observed_at >= :since AND observed_at < :until
+), named AS (
+    SELECT e.id, p.pid
+    FROM e CROSS JOIN LATERAL unnest(e.named) AS p(pid)
+    WHERE NOT EXISTS (
+        SELECT 1 FROM feedback f
+        WHERE f.event_id = e.id AND f.actor = :actor AND f.feedback_type = 'reject_match' AND f.identity_id::text = p.pid
+    )
+), known AS (
+    SELECT DISTINCT id FROM named
+), per AS (
+    -- A join, not EXISTS for each event: that would read all of "named" once an event.
+    SELECT e.id,
+           least(:hours - 1, floor(extract(epoch FROM e.observed_at - :since) / 3600))::int AS hour,
+           e.strangers,
+           k.id IS NOT NULL AS known
+    FROM e LEFT JOIN known k ON k.id = e.id
+)
+SELECT hour, count(*) AS visits,
+       count(*) FILTER (WHERE strangers > 0) AS stranger_visits,
+       coalesce(sum(strangers) FILTER (WHERE strangers > 0), 0) AS strangers,
+       count(*) FILTER (WHERE strangers = 0 AND known) AS known_visits,
+       (SELECT count(DISTINCT pid) FROM named) AS people_seen
+FROM per GROUP BY hour
+""")
+
+
+def overview(session: Session, since: datetime, hours: int, *, latest: int = 8) -> dict[str, Any]:
+    """Counts for ``hours`` hours from ``since``, per hour, and the latest events."""
+    since = aware(since)
+    until = since + timedelta(hours=hours)
+    buckets = [{"start": (since + timedelta(hours=h)).isoformat(), "known": 0, "strangers": 0} for h in range(hours)]
+    totals = {"visits": 0, "known_visits": 0, "stranger_visits": 0, "strangers": 0}
+    people_seen = 0
+    for row in session.execute(_COUNTS, {"since": since, "until": until, "hours": hours, "actor": ACTOR}):
+        totals["visits"] += row.visits
+        totals["stranger_visits"] += row.stranger_visits
+        totals["strangers"] += row.strangers
+        totals["known_visits"] += row.known_visits
+        buckets[row.hour]["strangers"] = row.stranger_visits
+        buckets[row.hour]["known"] = row.known_visits
+        people_seen = row.people_seen
+    registered = session.scalar(
+        select(func.count()).select_from(Identity).where(Identity.status == IdentityStatus.ACTIVE)
+    ) or 0
+    return {
+        "since": since.isoformat(),
+        "until": until.isoformat(),
+        "totals": {**totals, "people_seen": people_seen, "people_registered": registered},
+        "hours": buckets,
+        "latest": list_events(session, Filters(), limit=latest),
+    }
+
+
+# Visits a person was seen at (event_people), less those marked "not this person".
+_SEEN = text("""
+SELECT s.identity_id::text AS identity_id, count(*) AS visits, min(s.observed_at) AS first_seen,
+       max(s.observed_at) AS last_seen
+FROM event_people s
+WHERE NOT EXISTS (
+    SELECT 1 FROM feedback f
+    WHERE f.event_id = s.event_id AND f.identity_id = s.identity_id AND f.feedback_type = 'reject_match'
+)
+GROUP BY s.identity_id
+""")
+
+
+def people(session: Session, *, model_name: str) -> list[dict[str, Any]]:
+    """Registered people with their number of photos, visits, and when they were seen first and last."""
+    from fr_core.db.models import IdentityEmbedding
+
+    photos = dict(session.execute(
+        select(IdentityEmbedding.identity_id, func.count())
+        .where(IdentityEmbedding.model_name == model_name)
+        .group_by(IdentityEmbedding.identity_id)
+    ).all())
+    seen = {row.identity_id: row for row in session.execute(_SEEN)}
+    consents = latest_consents(session)
+    result = []
+    for identity in session.scalars(
+        select(Identity).where(Identity.status == IdentityStatus.ACTIVE).order_by(func.lower(Identity.display_name))
+    ):
+        visit = seen.get(str(identity.id))
+        result.append({
+            "identity_id": str(identity.id),
+            "display_name": identity.display_name,
+            "photos": photos.get(identity.id, 0),
+            "registered_at": identity.created_at.isoformat() if identity.created_at else None,
+            "group": live_settings.group_of(identity),
+            "has_photo": bool(identity.primary_s3_key),
+            "consent": consents.get(identity.id),
+            "visits": visit.visits if visit else 0,
+            "first_seen": visit.first_seen.isoformat() if visit else None,
+            "last_seen": visit.last_seen.isoformat() if visit else None,
+        })
+    return result
+
+
+def latest_consents(session: Session) -> dict[uuid.UUID, dict[str, Any]]:
+    """Each person's latest consent entry: given or withdrawn, how and when."""
+    from fr_core.db.models import PersonConsent
+
+    # Oldest first, so that each person's latest entry is the one left.
+    rows = session.scalars(select(PersonConsent).order_by(PersonConsent.recorded_at, PersonConsent.id))
+    return {row.identity_id: consent_row(row) for row in rows}
+
+
+def consent_row(row: Any) -> dict[str, Any]:
+    return {
+        "action": row.action, "method": row.method, "purpose": row.purpose, "notes": row.notes,
+        "recorded_by": row.recorded_by, "recorded_at": row.recorded_at.isoformat() if row.recorded_at else None,
+    }
+
+
+def events_by_id(session: Session, event_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, Any]]:
+    """Rows as ``list_events`` gives them, for these events."""
+    if not event_ids:
+        return {}
+    rows = session.execute(
+        select(Event, Identity.display_name)
+        .outerjoin(Identity, Identity.id == Event.matched_identity_id)
+        .where(Event.id.in_(event_ids))
+    ).all()
+    corrections = _corrections(session, [event.id for event, _ in rows])
+    found = with_groups(session, [_row(event, name, corrections.get(event.id)) for event, name in rows])
+    return {uuid.UUID(row["event_id"]): row for row in found}
+
+
+def alerts(session: Session, since: datetime, *, limit: int = 50) -> list[dict[str, Any]]:
+    """Events saved after ``since`` that the alert rules want a pop-up for, newest first.
+
+    Each says its ``categories`` and whether to play a ``sound``. The categories are those the alert
+    was made with, so a person moved to another group later does not change past alerts. The
+    pop-up rules are read now, so a change applies to the alerts still to be shown.
+    """
+    rules = live_settings.alert_rules(live_settings.stored(session))
+    wanted = [category for category in live_settings.CATEGORIES if rules[category]["popup"]]
+    if not wanted:
+        return []
+    rows = session.execute(
+        select(Event, Identity.display_name)
+        .outerjoin(Identity, Identity.id == Event.matched_identity_id)
+        .where(Event.created_at > aware(since))
+        .order_by(Event.created_at.desc())
+        .limit(500)
+    ).all()
+    groups = live_settings.groups_of(session, {p for event, _ in rows for p in live_settings.people_in(event)})
+    corrections = _corrections(session, [event.id for event, _ in rows])
+    recorded = _recorded_categories(session, [event.id for event, _ in rows])
+    found = []
+    for event, name in rows:
+        row = _row(event, name, corrections.get(event.id))
+        people = [p["identity_id"] for p in row["people"] if not p["rejected"]]
+        kinds = recorded.get(event.id) or live_settings.categories(people, groups, bool(row["strangers"]))
+        decision = live_settings.decide(kinds, rules)
+        if decision["popup"]:
+            found.append({**row, "categories": kinds, "sound": decision["sound"], "saved_at": event.created_at.isoformat()})
+        if len(found) == limit:
+            break
+    return with_groups(session, found)
+
+
+def _recorded_categories(session: Session, event_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
+    """The categories each event's alert was made with, where it has one."""
+    if not event_ids:
+        return {}
+    rows = session.execute(
+        select(Notification.event_id, Notification.payload_json["categories"]).where(Notification.event_id.in_(event_ids))
+    ).all()
+    return {
+        event_id: [c for c in kinds if c in live_settings.CATEGORIES]
+        for event_id, kinds in rows if isinstance(kinds, list)
+    }
+
+
+def set_correction(session: Session, event_id: uuid.UUID, *, kind: FeedbackType, identity_id: uuid.UUID | None,
+                   on: bool) -> None:
+    """Mark (or unmark) a person as wrongly named on an event, or a stranger's event as dealt with."""
+    same = and_(
+        Feedback.event_id == event_id, Feedback.feedback_type == kind, Feedback.actor == ACTOR,
+        Feedback.identity_id == identity_id if identity_id is not None else Feedback.identity_id.is_(None),
+    )
+    existing = session.scalars(select(Feedback).where(same)).all()
+    if on and not existing:
+        session.add(Feedback(event_id=event_id, identity_id=identity_id, feedback_type=kind, actor=ACTOR))
+    if not on:
+        for row in existing:
+            session.delete(row)
+    session.flush()
+
+
+def _cell(value: Any) -> Any:
+    if isinstance(value, str) and value.startswith(_FORMULA_START):
+        return "'" + value
+    return value
+
+
+def as_csv(rows: list[dict[str, Any]]) -> str:
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["time", "camera", "recognised", "best score", "strangers", "marked wrong", "event id"])
+    for row in rows:
+        right = [p for p in row["people"] if not p["rejected"]]
+        scores = [p["similarity"] for p in right if isinstance(p.get("similarity"), (int, float))]
+        writer.writerow([_cell(v) for v in (
+            row["observed_at"], row["camera_name"], "; ".join(p["display_name"] or "" for p in right),
+            f"{max(scores):.2f}" if scores else "", row["strangers"],
+            "; ".join(p["display_name"] or "" for p in row["people"] if p["rejected"]), row["event_id"],
+        )])
+    return out.getvalue()

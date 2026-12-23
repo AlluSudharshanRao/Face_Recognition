@@ -11,12 +11,12 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError
 from confluent_kafka import Consumer, KafkaException, Message, Producer
 
+from fr_core import event_faces, live_settings, retention, strangers
 from fr_core.db.locks import lock_history_for_saving
 from fr_core.db.models import AuditStatus
-from fr_core.embeddings import get_embedder, search_matches
+from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import Embedder, FaceEmbedding, FaceNotFoundError
-from fr_core.embeddings.match import MatchResult
-from fr_core.embeddings.quality import is_clear
+from fr_core.embeddings.matching import match_faces
 from fr_core.heartbeat import Heartbeat
 from fr_core.retention import apply_frame_retention
 from fr_core.schemas import FrameIncomingMessage
@@ -59,6 +59,11 @@ STAGE_NOTIFY = "stage7.notify"
 STAGE_FAILED = "worker.failed"
 
 VISIT_SWEEP_INTERVAL_S = 5.0
+# Old unknown visitors and audit rows are looked for this often (and soon after the worker starts).
+STRANGER_SWEEP_INTERVAL_S = 3600.0
+# Deleting stops after this long, so that recognising faces waits no longer; then again after this.
+SWEEP_BUDGET_S = 5.0
+SWEEP_AGAIN_S = 60.0
 
 
 def _fetch_frame_body(
@@ -135,42 +140,6 @@ def _write_no_face_match(
             "reason": reason,
         },
     )
-
-
-def _face_row(face: FaceEmbedding, match: MatchResult | None) -> dict[str, Any]:
-    row: dict[str, Any] = {
-        "bbox": list(face.bbox),
-        "quality": float(face.quality),
-        "clear": is_clear(face),
-        "matched": match is not None,
-    }
-    if face.sharpness is not None:
-        row["sharpness"] = round(face.sharpness, 1)
-    if match is not None:
-        row["identity_id"] = str(match.identity_id)
-        row["display_name"] = match.display_name
-        row["similarity"] = match.similarity
-    return row
-
-
-def _match_faces(
-    session: Any, faces: list[FaceEmbedding], *, model_name: str, min_similarity: float,
-) -> list[dict[str, Any]]:
-    """One row per face, best matches first: nobody can be in a frame twice.
-
-    A face whose closest person is already taken gets the next one it matches, which keeps
-    relatives who look alike apart.
-    """
-    found = [
-        (match, i)
-        for i, face in enumerate(faces)
-        for match in search_matches(session, face.embedding, model_name=model_name, min_similarity=min_similarity)
-    ]
-    names: dict[int, MatchResult] = {}
-    for match, i in sorted(found, key=lambda pair: pair[0].similarity, reverse=True):
-        if i not in names and all(match.identity_id != taken.identity_id for taken in names.values()):
-            names[i] = match
-    return [_face_row(face, names.get(i)) for i, face in enumerate(faces)]
 
 
 def _write_match(
@@ -335,6 +304,8 @@ def _persist_visit(
 ) -> dict[str, Any]:
     """Write the visit's one event and notification; return audit detail."""
     event_id, created = persist_visit_event(session, incoming, aggregate=agg)
+    if created:
+        event_faces.save_for_visit(session, event_id, agg, model_name=settings.embedding_model_name)
     _dispatch_notification(
         incoming.model_copy(update={"request_id": agg.event_request_id}),
         settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
@@ -427,6 +398,8 @@ def _apply_temporal_voting(
     events: list[dict[str, Any]] = []
     for decision in (d for d in decisions if d.commits):
         event_id, created = persist_committed_event(session, incoming, decision=decision)
+        if created:
+            event_faces.save_for_vote(session, event_id, decision, faces, model_name=settings.embedding_model_name)
         events.append(
             {
                 "event_id": str(event_id),
@@ -522,6 +495,7 @@ def process_incoming(
     held during CPU-heavy work. When ``visit_id`` is set, skip per-frame voting and
     aggregate faces until ``visit_end`` (or max frames), then notify once.
     """
+    settings = live_settings.effective(settings, db.session_scope)  # as changed on the dashboard
     embedder = embedder or get_embedder(settings)
     voter = voter or build_voter(settings)
     visit_store = visit_store or build_visit_store(settings)
@@ -558,7 +532,7 @@ def process_incoming(
                     message="embedding search started",
                     detail_json={"s3_key": incoming.s3_key, "face_count": len(faces)},
                 )
-            rows = _match_faces(
+            rows = match_faces(
                 session, faces, model_name=model_name, min_similarity=settings.match_min_similarity,
             )
             if rows:
@@ -717,6 +691,35 @@ def _sweep_idle_visits(
         logger.warning("could not close idle visits (%s); will retry", describe_error(exc))
 
 
+def _delete_old_strangers(settings: AppSettings, s3: Any, *, budget_s: float = SWEEP_BUDGET_S) -> bool:
+    """Delete unknown visitors and audit rows kept longer than the settings allow, for ``budget_s`` at most.
+
+    Returns whether more is left, to come back sooner. Problems wait for the next hour.
+    """
+    ends = time.monotonic() + budget_s
+    current = live_settings.effective(settings, db.session_scope)
+    try:
+        while True:
+            with db.session_scope() as session:
+                done = strangers.delete_old(session, days=current.unknown_retention_days, s3=s3, bucket=settings.s3_bucket_raw)
+            if done["events"] < strangers.BATCH:
+                break
+            if time.monotonic() > ends:
+                return True
+        days = retention.audit_days(audit_retention_days=settings.audit_retention_days,
+                                    frame_retention_days=current.frame_retention_days)
+        while True:
+            with db.session_scope() as session:
+                deleted = retention.delete_old_audit(session, days=days)
+            if deleted < retention.BATCH:
+                return False
+            if time.monotonic() > ends:
+                return True
+    except Exception:  # noqa: BLE001 - recognising faces matters more; this is tried again
+        logger.warning("could not delete old unknown visitors or audit rows; will try again", exc_info=True)
+        return False
+
+
 def run(
     *,
     max_messages: int | None = None,
@@ -749,7 +752,7 @@ def run(
     auto_offset_reset = auto_offset_reset or os.getenv("WORKER_AUTO_OFFSET_RESET") or "earliest"
     s3 = get_s3_client(settings)
     try:
-        apply_frame_retention(s3, settings)
+        apply_frame_retention(s3, live_settings.effective(settings, db.session_scope))
     except (BotoCoreError, ClientError):
         logger.warning("could not apply FRAME_RETENTION_DAYS; will try at the next start", exc_info=True)
     embedder = get_embedder(settings)
@@ -760,6 +763,7 @@ def run(
 
     processed = 0
     next_sweep = time.monotonic() + VISIT_SWEEP_INTERVAL_S
+    next_stranger_sweep = time.monotonic() + 60.0
     deadline = time.time() + idle_timeout_s if idle_timeout_s is not None else None
 
     # Last, because loading the model takes seconds and cameras assigned to this worker wait for it.
@@ -776,6 +780,9 @@ def run(
                     consumer, settings=settings, visit_store=visit_store, dispatcher=dispatcher,
                 )
                 next_sweep = time.monotonic() + VISIT_SWEEP_INTERVAL_S
+            if request_id_filter is None and time.monotonic() >= next_stranger_sweep:
+                more = _delete_old_strangers(settings, s3)
+                next_stranger_sweep = time.monotonic() + (SWEEP_AGAIN_S if more else STRANGER_SWEEP_INTERVAL_S)
 
             msg = consumer.poll(1.0)
             if msg is None:

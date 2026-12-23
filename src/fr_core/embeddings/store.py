@@ -5,15 +5,30 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.orm import Session
 
 from fr_core.db.locks import lock_history_for_erasing, lock_registration
-from fr_core.db.models import Identity, IdentityEmbedding, IdentityStatus
+from fr_core.db.models import EventFace, Identity, IdentityEmbedding, IdentityStatus
 from fr_core.embeddings.embedder import Embedder
 from fr_core.embeddings.match import MatchResult
 
 _SAME_PHOTO_DISTANCE = 1e-6
+# Matching looks at this many of the closest registered photos: at most 10 a person, so 10 or more people.
+NEAREST_PHOTOS = 100
+# How widely the vector index searches, at least. With 20,000 registered people it named the right one
+# 98 times in 100 at 100, 99 at 200, and 100 from 400 on, in 7 ms (load test, loadtest/REPORT.md).
+SEARCH_WIDTH = 400
+
+
+def nearest_first(session: Session, count: int) -> None:
+    """Let the vector index find ``count`` closest faces, also when a filter removes some on the way.
+
+    Without this, an index search returns at most ``hnsw.ef_search`` (40) rows before filters, and a
+    filter can leave fewer than asked for. It applies until the end of the transaction.
+    """
+    session.execute(text(f"SET LOCAL hnsw.ef_search = {max(SEARCH_WIDTH, min(1000, int(count)))}"))
+    session.execute(text("SET LOCAL hnsw.iterative_scan = relaxed_order"))
 
 
 def clean_name(name: str) -> str:
@@ -63,6 +78,8 @@ def deactivate_identity(session: Session, identity_id: uuid.UUID) -> Identity | 
         return None
     identity.status = IdentityStatus.INACTIVE
     session.execute(delete(IdentityEmbedding).where(IdentityEmbedding.identity_id == identity_id))
+    # Their faces seen by cameras too: kept for search by photo, they are face data of theirs.
+    session.execute(delete(EventFace).where(EventFace.identity_id == identity_id))
     session.flush()
     return identity
 
@@ -121,14 +138,26 @@ def enroll_identity(
 def search_matches(
     session: Session, query: list[float], *, model_name: str, min_similarity: float,
 ) -> list[MatchResult]:
-    """Return every active person with a photo that is similar enough, closest first."""
-    distance = func.min(IdentityEmbedding.embedding.cosine_distance(query)).label("distance")
+    """Return the active people with a photo that is similar enough, closest first.
+
+    The closest ``NEAREST_PHOTOS`` photos come from the vector index (HNSW), so that the time does not grow
+    with the number of people; only then are they grouped by person.
+    """
+    nearest_first(session, NEAREST_PHOTOS)
+    gap = IdentityEmbedding.embedding.cosine_distance(query)
+    nearest = (
+        select(IdentityEmbedding.identity_id, gap.label("distance"))
+        .where(IdentityEmbedding.model_name == model_name)
+        .order_by(gap)
+        .limit(NEAREST_PHOTOS)
+        .subquery()
+    )
+    distance = func.min(nearest.c.distance).label("distance")
     stmt = (
         select(Identity.id, Identity.display_name, distance)
-        .join(IdentityEmbedding, Identity.id == IdentityEmbedding.identity_id)
-        .where(IdentityEmbedding.model_name == model_name, Identity.status == IdentityStatus.ACTIVE)
+        .join(nearest, Identity.id == nearest.c.identity_id)
+        .where(Identity.status == IdentityStatus.ACTIVE, nearest.c.distance <= 1.0 - min_similarity)
         .group_by(Identity.id, Identity.display_name)
-        .having(distance <= 1.0 - min_similarity)
         .order_by(distance)
     )
     return [

@@ -36,6 +36,7 @@ def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
         "similarity": detail.get("similarity"),
         "no_face": no_face,
         "model_name": detail.get("model_name"),
+        "min_similarity": detail.get("min_similarity"),
         "face_count": int(face_count),
         "unknown_count": detail.get("unknown_count"),
         "unclear_count": detail.get("unclear_count"),

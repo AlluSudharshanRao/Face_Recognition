@@ -127,6 +127,7 @@ def get_embedder(settings: AppSettings) -> Embedder:
             model_name=model_name,
             det_size=settings.embedding_det_size,
             embedding_dim=settings.embedding_dim,
+            threads=settings.embedding_threads,
         )
     raise ValueError(
         f"Unknown EMBEDDING_BACKEND={settings.embedding_backend!r}; "
@@ -141,6 +142,7 @@ def _insightface_embedder(
     model_name: str,
     det_size: int,
     embedding_dim: int,
+    threads: int = 0,
 ):
     from fr_core.embeddings.insightface_embedder import (
         INSIGHTFACE_EMBEDDING_DIM,
@@ -156,6 +158,7 @@ def _insightface_embedder(
         model_pack=model_pack,
         model_name=model_name,
         det_size=det_size,
+        threads=threads,
     )
 
 

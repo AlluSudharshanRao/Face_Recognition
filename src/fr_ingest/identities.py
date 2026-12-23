@@ -10,14 +10,16 @@ from typing import Any
 
 import redis
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from redis.exceptions import RedisError
 
+from fr_core.db.models import Identity
 from fr_core.embeddings import FaceNotFoundError, get_embedder
 from fr_core.embeddings.erasure import erase_person
 from fr_core.embeddings.ledger import record_removal
-from fr_core.embeddings.quality import PhotoNotUsableError, embed_reference_photo
+from fr_core.embeddings.embedder import FaceEmbedding
+from fr_core.embeddings.quality import PhotoNotUsableError, reference_face
 from fr_core.embeddings.registration import RegistrationConflict, add_photo, register_face
 from fr_core.embeddings.store import (
     create_identity,
@@ -27,14 +29,17 @@ from fr_core.embeddings.store import (
 )
 from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings
-from fr_ingest.admin_auth import require_admin
+from fr_ingest.accounts import allow, note
+from fr_ingest import face_photos
 from fr_ingest.deps import get_app_settings, get_s3_client
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
 from fr_worker.db import session_scope
 
 logger = logging.getLogger("fr_ingest.identities")
 
-router = APIRouter(prefix="/identities", tags=["identities"], dependencies=[Depends(require_admin)])
+# Programs use the access key, which counts as an administrator; people sign in with an account.
+router = APIRouter(prefix="/identities", tags=["identities"])
+_VIEWER, _OPERATOR, _ADMIN = [Depends(allow("viewer"))], [Depends(allow("operator"))], [Depends(allow("admin"))]
 
 
 class CreateIdentityBody(BaseModel):
@@ -55,7 +60,7 @@ def _to_out(identity: Any) -> IdentityOut:
     )
 
 
-@router.post("", status_code=201, response_model=IdentityOut)
+@router.post("", status_code=201, response_model=IdentityOut, dependencies=_OPERATOR)
 def create_person(body: CreateIdentityBody) -> IdentityOut:
     name = body.display_name.strip()
     if not name:
@@ -65,14 +70,14 @@ def create_person(body: CreateIdentityBody) -> IdentityOut:
         return _to_out(identity)
 
 
-@router.get("", response_model=list[IdentityOut])
+@router.get("", response_model=list[IdentityOut], dependencies=_VIEWER)
 def list_people(include_inactive: bool = False) -> list[IdentityOut]:
     with session_scope() as session:
         rows = list_identities(session, include_inactive=include_inactive)
         return [_to_out(row) for row in rows]
 
 
-@router.post("/register", status_code=201)
+@router.post("/register", status_code=201, dependencies=_OPERATOR)
 def register_person(
     display_name: str = Form(..., min_length=1, max_length=200, pattern=NO_NUL_PATTERN),
     frame: UploadFile = File(...),
@@ -80,14 +85,16 @@ def register_person(
         default=False, description="Register somebody new even if the name or the face is already known.",
     ),
     settings: AppSettings = Depends(get_app_settings),
+    s3: Any = Depends(get_s3_client),
 ) -> dict[str, Any]:
     """One-shot: create a person from a photo, or add a photo if name and face are already theirs."""
     name = display_name.strip()
     if not name:
         raise HTTPException(status_code=422, detail="display_name is required")
 
-    vector, model_name = _embed_upload(frame, settings)
-    with _conflicts_as_http(), session_scope() as session:
+    face, model_name, photo = _embed_upload(frame, settings)
+    vector = face.embedding
+    with conflicts_as_http(), session_scope() as session:
         result = register_face(
             session,
             display_name=name,
@@ -97,6 +104,7 @@ def register_person(
             max_photos=settings.identity_max_photos,
             separate_person=separate_person,
         )
+    face_photos.keep(s3, settings, result["identity_id"], photo, face.bbox)
 
     logger.info(
         "identity registered",
@@ -109,7 +117,7 @@ def register_person(
     return {"ok": True, "status": "active", **result}
 
 
-@router.get("/{identity_id}", response_model=IdentityOut)
+@router.get("/{identity_id}", response_model=IdentityOut, dependencies=_VIEWER)
 def get_person(identity_id: uuid.UUID) -> IdentityOut:
     with session_scope() as session:
         identity = get_identity(session, identity_id)
@@ -118,8 +126,9 @@ def get_person(identity_id: uuid.UUID) -> IdentityOut:
         return _to_out(identity)
 
 
-@router.delete("/{identity_id}", response_model=IdentityOut)
+@router.delete("/{identity_id}", response_model=IdentityOut, dependencies=_ADMIN)
 def delete_person(
+    request: Request,
     identity_id: uuid.UUID,
     erase: bool = Query(
         default=False, description="Also delete their photos and remove their name from the history.",
@@ -128,12 +137,26 @@ def delete_person(
     s3: Any = Depends(get_s3_client),
 ) -> IdentityOut:
     """Stop recognising a person and delete their face data. This cannot be undone."""
+    note(request, erase=erase)
     # Committed first, so that no new photos of them are recognised while the old ones go.
     with session_scope() as session:
         identity = deactivate_identity(session, identity_id)
         if identity is None:
             raise HTTPException(status_code=404, detail="identity not found")
         removed = _to_out(identity)
+        face_photo = identity.primary_s3_key
+    # Their face photo is face data too. Its key is forgotten only once it is gone, so a retry finds it.
+    if face_photo:
+        try:
+            face_photos.delete(s3, settings, face_photo)
+        except (BotoCoreError, ClientError) as exc:
+            raise HTTPException(
+                status_code=502, detail="the person is no longer recognised, but their photo was not deleted; try again",
+            ) from exc
+        with session_scope() as session:
+            gone = session.get(Identity, identity_id)
+            if gone is not None and gone.primary_s3_key == face_photo:
+                gone.primary_s3_key = None
     try:
         record_removal(settings.erasure_ledger_file, identity_id, erase=erase)
     except OSError as exc:
@@ -164,18 +187,20 @@ def _redis(settings: AppSettings) -> redis.Redis:
     )
 
 
-@router.post("/{identity_id}/enroll")
+@router.post("/{identity_id}/enroll", dependencies=_OPERATOR)
 def enroll_photo(
     identity_id: uuid.UUID,
     frame: UploadFile = File(...),
     replace: bool = Form(default=False, description="Remove this person's other photos."),
     allow_mismatch: bool = Form(default=False, description="Accept a photo that does not look like this person."),
     settings: AppSettings = Depends(get_app_settings),
+    s3: Any = Depends(get_s3_client),
 ) -> dict[str, Any]:
     """Add a reference photo, for example with glasses or from another angle."""
-    vector, model_name = _embed_upload(frame, settings)
+    face, model_name, photo = _embed_upload(frame, settings)
+    vector = face.embedding
     try:
-        with _conflicts_as_http(), session_scope() as session:
+        with conflicts_as_http(), session_scope() as session:
             result = add_photo(
                 session,
                 identity_id=identity_id,
@@ -188,6 +213,7 @@ def enroll_photo(
             )
     except KeyError:
         raise HTTPException(status_code=404, detail="identity not found") from None
+    face_photos.keep(s3, settings, identity_id, photo, face.bbox)
 
     logger.info(
         "identity enrolled",
@@ -196,7 +222,7 @@ def enroll_photo(
     return {"ok": True, **result}
 
 
-def _embed_upload(frame: UploadFile, settings: AppSettings) -> tuple[list[float], str]:
+def _embed_upload(frame: UploadFile, settings: AppSettings) -> tuple[FaceEmbedding, str, bytes]:
     """Validate and embed a reference photo, outside any DB transaction because it is slow."""
     try:
         validated = read_and_validate_jpeg(frame.file, max_bytes=settings.ingest_max_upload_bytes)
@@ -204,7 +230,7 @@ def _embed_upload(frame: UploadFile, settings: AppSettings) -> tuple[list[float]
         raise HTTPException(status_code=415, detail=str(e)) from e
     embedder = get_embedder(settings)
     try:
-        return embed_reference_photo(embedder, validated.data), embedder.model_name
+        return reference_face(embedder, validated.data), embedder.model_name, validated.data
     except FaceNotFoundError as e:
         raise HTTPException(status_code=422, detail=f"no face detected: {e}") from e
     except PhotoNotUsableError as e:
@@ -212,7 +238,7 @@ def _embed_upload(frame: UploadFile, settings: AppSettings) -> tuple[list[float]
 
 
 @contextmanager
-def _conflicts_as_http() -> Iterator[None]:
+def conflicts_as_http() -> Iterator[None]:
     try:
         yield
     except RegistrationConflict as e:

@@ -91,7 +91,7 @@ class Pipeline:
             db, "successful_audit_detail", lambda s, *, request_id, stage: rows(s, request_id, stage)[-1]["detail_json"],
         )
         monkeypatch.setattr(db, "write_audit", lambda s, **row: s.audit.append(row))
-        monkeypatch.setattr(worker, "search_matches", search)
+        monkeypatch.setattr("fr_core.embeddings.matching.search_matches", search)
         monkeypatch.setattr(worker, "persist_and_dispatch_notification", notify)
         monkeypatch.setattr(worker, "build_dispatcher", lambda _s: None)
         monkeypatch.setattr(worker, "record_worker_event_committed", lambda result, _s: self.metrics.append(result))
@@ -103,6 +103,12 @@ class Pipeline:
             worker, "persist_visit_event",
             lambda s, _incoming, *, aggregate: save(s, aggregate.event_request_id, who=worker.primary_identity(aggregate)[2]),
         )
+        # The faces kept for search by photo, by event.
+        self.kept: list[tuple[Any, int]] = []
+        monkeypatch.setattr(worker.event_faces, "save_for_vote",
+                            lambda s, event_id, decision, faces, **_k: self.kept.append((event_id, len(faces))))
+        monkeypatch.setattr(worker.event_faces, "save_for_visit",
+                            lambda s, event_id, visit, **_k: self.kept.append((event_id, len(visit.tracks))))
 
     def frame(self, request_id: str, *faces: FaceEmbedding, **fields: Any) -> dict[str, Any]:
         worker.process_incoming(

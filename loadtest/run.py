@@ -99,15 +99,17 @@ class Copy:
         )
         if done.returncode:
             raise RuntimeError(done.stderr[-600:])
-        self.start("api", "fr_ingest")
+        self.start("api", "fr_ingest", EMBEDDING_THREADS="2")  # as the production installation
         self.start_worker()
         wait_until(lambda: httpx.get(f"{API}/healthz", timeout=5).status_code == 200, 60)
 
-    def down(self) -> None:
+    def down(self, *, keep: bool = False) -> None:
+        """Stops the API and the workers; removes the services and their data unless ``keep``."""
         for name in list(self.processes):
             with contextlib.suppress(Exception):
                 self.stop(name)
-        self.compose("down", "-v")
+        if not keep:
+            self.compose("down", "-v")
 
 
 def wait_until(check, seconds: float, every: float = 0.5) -> float:
@@ -131,11 +133,12 @@ def percentile(values: list[float], share: float) -> float | None:
 
 
 class Sampler(threading.Thread):
-    """Memory (MB) and processor use (% of one core) of the API and the worker every few seconds."""
+    """Memory (MB) and processor use (% of one core) of the API, the worker and the database every few seconds."""
 
     def __init__(self, copy: Copy, every: float) -> None:
         super().__init__(daemon=True)
         self.copy, self.every, self.done = copy, every, threading.Event()
+        self.started = time.time()
         self.rows: list[dict[str, Any]] = []
 
     @staticmethod
@@ -146,7 +149,7 @@ class Sampler(threading.Thread):
         return total
 
     def run(self) -> None:
-        before: dict[int, tuple[float, float]] = {}
+        before: dict[int | str, tuple[float, float]] = {}
         while not self.done.wait(self.every):
             row: dict[str, Any] = {"at": time.time()}
             for name, process in list(self.copy.processes.items()):
@@ -161,8 +164,19 @@ class Sampler(threading.Thread):
                     then, earlier = before[process.pid]
                     row[f"{name}_cpu"] = round(100 * (used - earlier) / (now - then))
                 before[process.pid] = (now, used)
+            # The database's container: microseconds of processor time so far.
+            stat = subprocess.run(["docker", "exec", "fr-loadtest-postgres-1", "cat", "/sys/fs/cgroup/cpu.stat"],
+                                  capture_output=True, text=True).stdout.split()
+            if len(stat) >= 2 and stat[0] == "usage_usec":
+                now, used = time.time(), int(stat[1]) / 1e6
+                if "database" in before:
+                    then, earlier = before["database"]
+                    row["database_cpu"] = round(100 * (used - earlier) / (now - then))
+                before["database"] = (now, used)
             with contextlib.suppress(psycopg.Error):
-                row["done"] = query("SELECT count(*) FROM audit_log WHERE stage='stage5.match' AND status='succeeded'")[0][0]
+                # Since the start only, by the index on created_at: the audit log can have millions of rows.
+                row["done"] = query("SELECT count(*) FROM audit_log WHERE created_at >= to_timestamp(%s)"
+                                    " AND stage='stage5.match' AND status='succeeded'", self.started)[0][0]
             self.rows.append(row)
 
 
@@ -197,10 +211,16 @@ class LoadTest:
             headers={"X-Admin-Token": ENV["ADMIN_API_TOKEN"]},
         )
 
-    def load(self, name: str, users: dict[str, int], seconds: float, during=None, sample: float = 2, **config: Any):
-        """Run Locust, wait until the worker is done with everything, and compare with what was sent."""
+    def load(self, name: str, users: dict[str, int], seconds: float, during=None, sample: float = 2, *,
+             keep: bool = False, keep_audit: bool = False, **config: Any):
+        """Run Locust, wait until the worker is done with everything, and compare with what was sent.
+
+        ``keep`` keeps the events of earlier tests, such as the made-up history; otherwise each test starts empty.
+        ``keep_audit`` keeps the audit log as well.
+        """
         with psycopg.connect(DATABASE, autocommit=True) as conn:
-            conn.execute("TRUNCATE audit_log, notifications, events CASCADE")
+            if not keep_audit:
+                conn.execute("TRUNCATE audit_log" if keep else "TRUNCATE audit_log, notifications, events CASCADE")
             skew = conn.execute("SELECT clock_timestamp()").fetchone()[0].timestamp() - time.time()
         redis.from_url(ENV["REDIS_URL"]).flushdb()
         folder = self.out / name
@@ -216,7 +236,7 @@ class LoadTest:
             self.locust, "-f", str(REPO / "loadtest/locustfile.py"), *users, "--headless", "--host", API,
             "-u", str(sum(users.values())), "-r", "100", "-t", f"{int(seconds) + 60}s", "--only-summary",
             "--config-users", json.dumps([{"user_class_name": k, "fixed_count": n} for k, n in users.items()]),
-            "--csv", str(folder / "locust"), "--html", str(folder / "report.html"), "--exit-code-on-error", "0",
+            "--csv", str(folder / "locust"), "--csv-full-history", "--html", str(folder / "report.html"), "--exit-code-on-error", "0",
         ]
         sampler = Sampler(self.copy, sample)
         sampler.start()
@@ -232,9 +252,9 @@ class LoadTest:
         waiting = {r["request_id"] for r in rows if r.get("request_id")}
         waiting |= {i for r in rows for i in r.get("request_ids", [])}
         try:
-            wait_until(lambda: waiting <= self._finished(), 420, every=1)
+            wait_until(lambda: waiting <= self._finished(started + skew), 420, every=1)
         except TimeoutError:
-            notes["not_finished"] = len(waiting - self._finished())
+            notes["not_finished"] = len(waiting - self._finished(started + skew))
         sampler.done.set()
         result = self._compare(name, rows, waiting, started, load_ended, skew)
         result.update(users=users, web=self._web(folder), notes=notes, use=self._use(sampler.rows), samples=sampler.rows)
@@ -244,11 +264,13 @@ class LoadTest:
         return result
 
     @staticmethod
-    def _finished() -> set[str]:
+    def _finished(since: float) -> set[str]:
+        # Rows of this test only (from ``since`` on the database's clock, less a margin), by the index on
+        # created_at: the audit log can hold millions of rows from before (``keep_audit``).
         return {
             r[0] for r in query(
-                "SELECT request_id FROM audit_log WHERE (stage='stage6.voting' AND status='succeeded') "
-                "OR stage='worker.failed'"
+                "SELECT request_id FROM audit_log WHERE created_at >= to_timestamp(%s) "
+                "AND ((stage='stage6.voting' AND status='succeeded') OR stage='worker.failed')", since - 5,
             )
         }
 
@@ -276,12 +298,15 @@ class LoadTest:
     @staticmethod
     def _compare(name: str, rows: list[dict], ids: set[str], started: float, ended: float, skew: float) -> dict[str, Any]:
         answers: dict[str, list] = defaultdict(list)
+        since = started + skew - 5  # this test's rows only, as in _finished
         for rid, at, detail in query(
-            "SELECT request_id, created_at, detail_json FROM audit_log WHERE stage='stage5.match' AND status='succeeded'"
+            "SELECT request_id, created_at, detail_json FROM audit_log WHERE created_at >= to_timestamp(%s) "
+            "AND stage='stage5.match' AND status='succeeded'", since,
         ):
             answers[rid].append((at.timestamp() - skew, detail))
         votes = Counter(
-            r[0] for r in query("SELECT request_id FROM audit_log WHERE stage='stage6.voting' AND status='succeeded'")
+            r[0] for r in query("SELECT request_id FROM audit_log WHERE created_at >= to_timestamp(%s) "
+                                "AND stage='stage6.voting' AND status='succeeded'", since)
         )
         delays, wrong, checked = defaultdict(list), [], 0
         for row in rows:
@@ -298,7 +323,9 @@ class LoadTest:
         done = sorted(a[0][0] for a in answers.values())
         everything = [d for values in delays.values() for d in values]
         events, notified = query(
-            "SELECT (SELECT count(*) FROM events), (SELECT count(*) FROM notifications WHERE status='sent')"
+            "SELECT (SELECT count(*) FROM events WHERE request_id NOT LIKE 'history:%%'), "
+            "(SELECT count(*) FROM notifications n JOIN events e ON e.id = n.event_id "
+            " WHERE n.status='sent' AND e.request_id NOT LIKE 'history:%%')"
         )[0]
         return {
             "test": name, "seconds": round(ended - started, 1),
@@ -481,10 +508,353 @@ def steady(t: LoadTest) -> None:
     t.load("steady", {"Camera": 2, "Reader": 1}, 600, sample=10, reads=2)
 
 
+# --- the dashboard, with a month of a busy site -----------------------------------------------------------
+
+# 20 cameras for 30 days: a million events, each with a face; 20,000 registered people, 100,000 strangers.
+HISTORY = {"events": 1_000_000, "people": 20_000, "strangers": 100_000, "days": 30, "cameras": 20}
+PASSWORD = "Load-test-password-1"
+
+
+def admin(method: str, path: str, **kwargs: Any) -> Any:
+    answer = httpx.request(method, API + path, headers={"X-Admin-Token": ENV["ADMIN_API_TOKEN"]}, timeout=900, **kwargs)
+    if answer.status_code >= 400:
+        raise RuntimeError(f"{method} {path}: {answer.status_code} {answer.text[:300]}")
+    return answer.json() if answer.content else None
+
+
+def dashboard_config() -> dict[str, Any]:
+    """What the pretend analysts look at: people, visits and cameras of the history."""
+    return {
+        "people_ids": [str(r[0]) for r in query("SELECT matched_identity_id FROM events WHERE matched_identity_id IS NOT NULL "
+                                                 "ORDER BY random() LIMIT 300")],
+        "event_ids": [str(r[0]) for r in query("SELECT id FROM events ORDER BY random() LIMIT 300")],
+        "cameras": [r[0] for r in query("SELECT DISTINCT camera_name FROM events LIMIT 50")],
+    }
+
+
+def big_history(t: LoadTest) -> None:
+    people = {p["display_name"]: p["identity_id"] for p in admin("GET", "/dashboard/api/people")}
+    admin("PUT", f"/dashboard/api/people/{people['Bob']}/group", json={"group": "blocked"})
+    admin("PUT", f"/dashboard/api/people/{people['Carol']}/group", json={"group": "vip"})
+    t.load("history-real", {"Visitor": 30, "Camera": 2}, 20, kinds=["single", "six"])
+    sys.path.insert(0, str(REPO / "loadtest"))
+    from history import seed
+
+    took = seed(DATABASE, model=ENV["EMBEDDING_MODEL_NAME"], **HISTORY)
+    t.results.append({"test": "big-history", **HISTORY, **took})
+    (t.out / "results.json").write_text(json.dumps(t.results, indent=1, default=str))
+    print("\n[big-history]", took, flush=True)
+
+
+def _timed(call, times: int) -> dict[str, Any]:
+    spent, codes, size = [], Counter(), 0
+    for _ in range(times):
+        started = time.perf_counter()
+        answer = call()
+        spent.append(1000 * (time.perf_counter() - started))
+        codes[answer.status_code] += 1
+        size = len(answer.content)
+    return {"p50_ms": percentile(spent, 0.5), "p95_ms": percentile(spent, 0.95), "max_ms": round(max(spent)),
+            "codes": dict(codes), "bytes": size}
+
+
+def dashboard_alone(t: LoadTest) -> None:
+    """Each request of the dashboard on its own, ten times, with nothing else running: the time a person waits."""
+    import numpy as np
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session
+
+    from fr_core import event_faces
+    from fr_core.embeddings.store import nearest_first, search_matches
+
+    config = dashboard_config()
+    headers = {"X-Admin-Token": ENV["ADMIN_API_TOKEN"]}
+    now = time.time()
+    stamp = lambda seconds: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - seconds))  # noqa: E731
+    asks = {
+        "alerts (screen, every 4 s)": ("/dashboard/api/alerts", {"since": stamp(10)}),
+        "overview today (home, every 15 s)": ("/dashboard/api/overview", {"since": time.strftime("%Y-%m-%dT00:00:00Z", time.gmtime(now)), "hours": 24}),
+        "overview 7 days": ("/dashboard/api/overview", {"since": stamp(7 * 86400), "hours": 168}),
+        "overview 30 days": ("/dashboard/api/overview", {"since": stamp(30 * 86400), "hours": 720}),
+        "activity: newest": ("/dashboard/api/events", {"limit": 50}),
+        "activity: page 10": ("/dashboard/api/events", {"limit": 50, "offset": 450}),
+        "activity: one camera": ("/dashboard/api/events", {"limit": 50, "camera": config["cameras"][0]}),
+        "activity: one person": ("/dashboard/api/events", {"limit": 50, "identity_id": config["people_ids"][0]}),
+        "activity: strangers this week": ("/dashboard/api/events", {"limit": 50, "who": "strangers", "since": stamp(7 * 86400)}),
+        "activity: blocked group": ("/dashboard/api/events", {"limit": 50, "group": "blocked"}),
+        "activity: not dealt with": ("/dashboard/api/events", {"limit": 50, "new_only": "true"}),
+        "activity: cameras list": ("/dashboard/api/cameras", {}),
+        "a visit": ("/dashboard/api/events/" + config["event_ids"][0], {}),
+        "people page": ("/dashboard/api/people", {}),
+        "consent missing": ("/dashboard/api/people/consent-missing", {}),
+        "download: last day": ("/dashboard/api/events.csv", {"since": stamp(86400)}),
+        "download: everything (newest 10,000)": ("/dashboard/api/events.csv", {}),
+        "access record": ("/dashboard/api/access-log", {"limit": 100}),
+    }
+    found: dict[str, Any] = {}
+    for name, (path, params) in asks.items():
+        found[name] = _timed(lambda path=path, params=params: httpx.get(API + path, params=params, headers=headers, timeout=300), 10)
+        print(f"    {name}: {found[name]}", flush=True)
+    photo = (t.photos / next(n for n, a in t.manifest.items() if a["kind"] == "reference")).read_bytes()
+    found["search by photo (API, with the face model)"] = _timed(lambda: httpx.post(
+        API + "/dashboard/api/search", headers=headers, files={"frame": ("p.jpg", photo, "image/jpeg")}, timeout=300), 10)
+    print(f"    search by photo: {found['search by photo (API, with the face model)']}", flush=True)
+
+    # The face searches alone, with the index and without it (exact), and whether they find the same.
+    sys.path.insert(0, str(REPO / "loadtest"))
+    from history import a_face
+
+    rnd = np.random.default_rng(5)
+    model = ENV["EMBEDDING_MODEL_NAME"]
+    engine = create_engine(ENV["DATABASE_URL"])
+    queries = [("person", int(n)) for n in rnd.integers(0, HISTORY["people"], 50)]
+    queries += [("stranger", int(n)) for n in rnd.integers(0, HISTORY["strangers"], 50)]
+    people_ids = {r[1]: r[0] for r in query("SELECT id, (regexp_match(display_name, '[0-9]+'))[1]::int FROM identities "
+                                            "WHERE display_name LIKE 'Made-up %%'")}
+    faces = [(kind, number, a_face(kind, number, rnd)) for kind, number in queries]
+
+    match = float(ENV["MATCH_MIN_SIMILARITY"])
+
+    def run(exact: bool) -> tuple[list, list, list, list, list]:
+        people_found, events_found, people_ms, events_ms, as_dashboard = [], [], [], [], []
+        with Session(engine) as session:
+            if exact:
+                session.execute(text("SET LOCAL enable_indexscan = off"))
+                session.execute(text("SET LOCAL enable_bitmapscan = off"))
+            for _kind, _number, face in faces:
+                started = time.perf_counter()
+                matches = search_matches(session, face, model_name=model, min_similarity=0.4)
+                people_found.append([m.identity_id for m in matches])
+                people_ms.append(1000 * (time.perf_counter() - started))
+                started = time.perf_counter()
+                if exact:  # every face compared: the closest 1,000 faces, then their visits
+                    events_found.append([r[0] for r in session.execute(text(
+                        "SELECT event_id FROM (SELECT event_id, embedding <=> CAST(:q AS vector) AS d FROM event_faces"
+                        " WHERE model_name = :m ORDER BY d LIMIT 1000) x WHERE d <= 0.7"
+                        " GROUP BY event_id ORDER BY min(d) LIMIT 50"), {"q": str(face), "m": model})])
+                else:
+                    events_found.append([f.event_id for f in event_faces.search(session, face, model_name=model, min_similarity=0.3, limit=50)])
+                events_ms.append(1000 * (time.perf_counter() - started))
+                # As search by photo does: the faces of the people it looks like are compared as well.
+                likely = [m.identity_id for m in matches[:5] if m.similarity >= match]
+                as_dashboard.append([f.event_id for f in event_faces.search(
+                    session, face, model_name=model, min_similarity=0.3, limit=50, people=likely)])
+        return people_found, events_found, people_ms, events_ms, as_dashboard
+
+    fast = run(exact=False)
+    slow = run(exact=True)
+    with Session(engine) as session:  # with this many people, matching must use the vector index
+        nearest_first(session, 100)
+        plan = "\n".join(session.execute(text(
+            "EXPLAIN SELECT identity_id FROM identity_embeddings WHERE model_name = :m"
+            " ORDER BY embedding <=> CAST(:q AS vector) LIMIT 100"), {"m": model, "q": str(faces[0][2])}).scalars())
+    named = sum(1 for (kind, number, _), got in zip(faces, fast[0], strict=True)
+                if kind == "person" and got[:1] == [people_ids[number]])
+    same_people = sum(1 for a, b in zip(fast[0], slow[0], strict=True) if a[:1] == b[:1])
+    def recall(found: list, kind: str) -> float | None:
+        shares = [len(set(a) & set(b)) / len(b) for (k, _, _), a, b in zip(faces, found, slow[1], strict=True) if b and k == kind]
+        return round(statistics.mean(shares), 4) if shares else None
+
+    found["face search"] = {
+        "matching a face, 20,000 people": {"index_p50_ms": percentile(fast[2], 0.5), "index_p95_ms": percentile(fast[2], 0.95),
+                                           "exact_p50_ms": percentile(slow[2], 0.5), "exact_p95_ms": percentile(slow[2], 0.95),
+                                           "right_person": f"{named} of 50", "same_as_exact": f"{same_people} of 100",
+                                           "uses_vector_index": "ix_identity_embeddings_embedding_hnsw" in plan},
+        "visits like a face, 1M faces": {"fingerprints_p50_ms": percentile(fast[3], 0.5), "fingerprints_p95_ms": percentile(fast[3], 0.95),
+                                         "exact_p50_ms": percentile(slow[3], 0.5), "exact_p95_ms": percentile(slow[3], 0.95),
+                                         "found_fingerprints_only": {k: recall(fast[1], k) for k in ("person", "stranger")},
+                                         "found_as_dashboard": {k: recall(fast[4], k) for k in ("person", "stranger")},
+                                         "visits_found_p50": percentile([len(x) for x in fast[1]], 0.5)},
+    }
+    print("    face search:", found["face search"], flush=True)
+    t.results.append({"test": "dashboard-alone", "requests": found})
+    (t.out / "results.json").write_text(json.dumps(t.results, indent=1, default=str))
+
+
+def screens(t: LoadTest) -> None:
+    t.load("screens-50", {"Screen": 50, "Camera": 2}, 120, keep=True)
+
+
+def analysts(t: LoadTest) -> None:
+    t.load("analysts-10", {"Analyst": 10, "Screen": 20, "Camera": 2}, 120, keep=True, **dashboard_config())
+
+
+def sign_in(t: LoadTest) -> None:
+    names = [f"loadtest-{n}" for n in range(100)]
+    have = {u["username"] for u in admin("GET", "/dashboard/api/users")}
+    for name in names:
+        if name not in have:
+            admin("POST", "/dashboard/api/users", json={"username": name, "display_name": name, "role": "viewer", "password": PASSWORD})
+    t.load("sign-in-100", {"SignIn": 100, "Camera": 2}, 30, keep=True, accounts=names, password=PASSWORD)
+
+
+def live_view(t: LoadTest) -> None:
+    result = t.load("live-view-5", {"LiveViewer": 5, "Camera": 2}, 40, keep=True)
+    rows = [json.loads(line) for line in (t.out / "live-view-5/sent.jsonl").read_text().splitlines()]
+    result["notes"]["busy_answers"] = sum(1 for r in rows if r["kind"] == "live busy")
+    print("    live view:", result["notes"], flush=True)
+
+
+def zip_import(t: LoadTest) -> None:
+    """500 photos in 50 folders while two cameras run. The test has only the four registered people's faces, so
+    folders under other names are refused as somebody else; every photo is still looked at by the face model,
+    which is what costs the time. Strangers' photos are left out: one would be registered under a new name,
+    and the cameras' photos of them named so."""
+    import io
+    import zipfile
+
+    singles = sorted(n for n, a in t.manifest.items() if a["kind"] == "single" and a["names"])
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as z:
+        for folder in range(50):
+            for i in range(10):
+                z.writestr(f"Import {folder}/{i}.jpg", (t.photos / singles[(folder * 10 + i) % len(singles)]).read_bytes())
+
+    def during() -> dict[str, Any]:
+        time.sleep(10)
+        started = time.time()
+        answer = admin("POST", "/dashboard/api/people/import", data={"consent_method": "written", "consent_confirmed": "true"},
+                       files={"archive": ("people.zip", archive.getvalue(), "application/zip")})
+        return {"import_seconds": round(time.time() - started, 1), "zip_mb": round(len(archive.getvalue()) / 1e6, 1),
+                "totals": answer["totals"]}
+
+    result = t.load("zip-import-500", {"Camera": 2}, 60, during, keep=True)
+    for person in admin("GET", "/dashboard/api/people"):
+        if person["display_name"].startswith("Import "):
+            admin("DELETE", f"/identities/{person['identity_id']}", params={"erase": "true"})
+    print("    import:", result["notes"], flush=True)
+
+
+def delete_strangers(t: LoadTest) -> None:
+    """Unknown visitors older than 20 days, deleted by the worker itself while two cameras run.
+
+    The worker deletes for 5 s at a time, a minute apart, while there is more: this shows what the cameras
+    notice and how many visits go a minute. It starts a minute after the worker does.
+    """
+    old = "observed_at < now() - interval '20 days'"
+    count = f"SELECT count(*) FILTER (WHERE recognition_status='unknown' AND {old}), count(*) FILTER (WHERE recognition_status<>'unknown') FROM events"
+    before = query(count)[0]
+    admin("PUT", "/dashboard/api/settings", json={"unknown_retention_days": 20})
+
+    def during() -> dict[str, Any]:
+        time.sleep(10)
+        t.copy.stop("worker1")
+        t.copy.start_worker()
+        return {"worker_restarted": True}
+
+    result = t.load("delete-strangers", {"Camera": 2}, 200, during, keep=True)
+    after = query(count)[0]
+    admin("DELETE", "/dashboard/api/settings")
+    result["notes"].update(
+        old_unknown_before=before[0], deleted=before[0] - after[0], known_before=before[1], known_after=after[1],
+        visits_a_minute=round((before[0] - after[0]) / ((200 - 70) / 60)),
+        faces_of_deleted_left=query("SELECT count(*) FROM event_faces f LEFT JOIN events e ON e.id=f.event_id WHERE e.id IS NULL")[0][0],
+    )
+    print("    delete strangers:", result["notes"], flush=True)
+
+
+# The history lock of src/fr_core/db/locks.py: erasing holds it alone, and results wait for it.
+HISTORY_LOCK = 0x46525246
+
+
+def erase_at_scale(t: LoadTest) -> None:
+    """Erasing a person (with their camera photos) when the audit log holds 10 million rows: about 13 hours
+    of 20 cameras. Erasing looks through it for the photos that show them."""
+    rows = query("SELECT count(*) FROM audit_log")[0][0]
+    with psycopg.connect(DATABASE, autocommit=True) as conn:
+        real = conn.execute("SELECT count(*) FROM audit_log").fetchone()[0]
+        if not real:
+            raise RuntimeError("no audit rows to copy: run some load first")
+        started = time.time()
+        conn.execute(
+            """INSERT INTO audit_log (request_id, event_id, stage, status, message, detail_json, created_at)
+               SELECT 'history:' || g || ':' || a.request_id, NULL, a.stage, a.status, a.message, a.detail_json,
+                      now() - random() * interval '1 day'
+               FROM generate_series(1, %(times)s) g CROSS JOIN audit_log a""",
+            {"times": max(1, 10_000_000 // real)},
+        )
+        conn.execute("VACUUM ANALYZE audit_log")
+        copied = round(time.time() - started, 1)
+        size = conn.execute("SELECT pg_size_pretty(pg_total_relation_size('audit_log')), count(*) FROM audit_log").fetchone()
+    person = query("SELECT id FROM identities WHERE display_name = 'Made-up 7'")[0][0]
+
+    def erase() -> dict[str, Any]:
+        time.sleep(10)
+        held, watching = [], threading.Event()
+
+        def watch() -> None:  # how long cameras could not save their results
+            with psycopg.connect(DATABASE, autocommit=True) as conn:
+                since = None
+                while not watching.is_set():
+                    locked = conn.execute(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND mode = 'ExclusiveLock'"
+                        " AND granted AND classid = 0 AND objid = %s", (HISTORY_LOCK,),
+                    ).fetchone()[0]
+                    now = time.time()
+                    if locked and since is None:
+                        since = now
+                    elif not locked and since is not None:
+                        held.append(now - since)
+                        since = None
+                    time.sleep(0.05)
+
+        watcher = threading.Thread(target=watch)
+        watcher.start()
+        started = time.time()
+        admin("DELETE", f"/identities/{person}", params={"erase": "true"})
+        seconds = time.time() - started
+        time.sleep(0.5)
+        watching.set()
+        watcher.join()
+        return {"erase_seconds": round(seconds, 1), "lock_held_seconds": [round(h, 2) for h in held]}
+
+    # Everything kept: the history and the 10 million audit rows are what erasing has to search.
+    loaded = t.load("erase-at-scale", {"Camera": 2}, 60, erase, keep=True, keep_audit=True)
+    result = {"test": "erase-at-scale", "audit_rows": size[1], "audit_size": size[0], "copy_seconds": copied,
+              "rows_before": rows, **loaded["notes"],
+              "camera_delay_p95": loaded["delay_p95"], "camera_delay_max": loaded["delay_max"]}
+    with psycopg.connect(DATABASE, autocommit=True) as conn:
+        conn.execute("DELETE FROM audit_log WHERE request_id LIKE 'history:%%'")
+    t.results.append(result)
+    (t.out / "results.json").write_text(json.dumps(t.results, indent=1, default=str))
+    print("\n[erase-at-scale]", result, flush=True)
+
+
+def more_failures(t: LoadTest) -> None:
+    def service(name: str):
+        return outage(lambda: t.copy.compose("kill", name), lambda: t.copy.compose("up", "-d", "--wait", name))
+
+    t.load("crash-redis", {"Camera": 2}, 40, service("redis"))
+    t.load("crash-storage", {"Camera": 2}, 40, service("minio"))
+
+
+def database_size() -> dict[str, int]:
+    return dict(query("SELECT relname, pg_total_relation_size(oid) FROM pg_class WHERE relkind = 'r' AND relnamespace = "
+                      "'public'::regnamespace"))
+
+
+def soak(t: LoadTest) -> None:
+    """An hour of two cameras, ten screens and two analysts: memory, and how fast the database grows."""
+    before = database_size()
+    result = t.load("soak", {"Camera": 2, "Screen": 10, "Analyst": 2}, 3600, sample=30, keep=True, **dashboard_config())
+    after = database_size()
+    photos = result["accepted"] or 1
+    grew = {k: after[k] - before.get(k, 0) for k in after if after[k] - before.get(k, 0) > 0}
+    audit_rows = query("SELECT count(*) FROM audit_log")[0][0]
+    result["notes"].update(
+        bytes_per_photo={k: round(v / photos) for k, v in sorted(grew.items(), key=lambda kv: -kv[1])[:8]},
+        audit_rows_per_photo=round(audit_rows / photos, 2),
+        gb_a_day_per_camera=round(sum(grew.values()) / photos * 2 * 86400 / 1e9, 2),
+    )
+    print("    soak:", result["notes"], flush=True)
+
+
 TESTS = {
     f.__name__.replace("_", "-"): f
     for f in (smoke, normal, cameras, rush, two_workers, groups, visits, many_people, register_and_erase, pages,
-              bad_input, restart_worker, crash_worker, failures, steady)
+              bad_input, restart_worker, crash_worker, failures, steady,
+              big_history, dashboard_alone, screens, analysts, sign_in, live_view, zip_import, delete_strangers,
+              erase_at_scale, more_failures, soak)
 }
 
 
@@ -493,6 +863,10 @@ def main() -> None:
     parser.add_argument("tests", nargs="*", metavar="test", help="one or more of: " + ", ".join(TESTS))
     parser.add_argument("--out", type=Path, default=REPO / "loadtest/results", help="where to write the results")
     parser.add_argument("--locust", default=shutil.which("locust"), help="path of the locust command")
+    parser.add_argument("--keep", action="store_true",
+                        help="leave the services and their data (Compose project fr-loadtest) for the next run: "
+                             "a large history then needs to be made only once. Remove them with "
+                             "'docker compose -p fr-loadtest down -v'")
     args = parser.parse_args()
     if unknown := set(args.tests) - set(TESTS):
         parser.error("unknown test: " + ", ".join(sorted(unknown)))
@@ -512,7 +886,7 @@ def main() -> None:
                 except Exception as exc:  # the other tests can still tell something
                     print(f"\n[{name}] could not be completed: {exc!r}", flush=True)
         finally:
-            copy.down()
+            copy.down(keep=args.keep)
             for log in Path(folder).glob("*.log"):
                 shutil.copy(log, args.out)
 

@@ -23,6 +23,7 @@ class InsightFaceEmbedder:
         model_name: str = "insightface-buffalo_l",
         det_size: int = 640,
         providers: list[str] | None = None,
+        threads: int = 0,
     ) -> None:
         try:
             import cv2  # noqa: F401
@@ -40,15 +41,25 @@ class InsightFaceEmbedder:
         self._model_pack = model_pack
         self._model_name = model_name
         self._dim = INSIGHTFACE_EMBEDDING_DIM
+        options: dict[str, Any] = {}
+        if threads > 0:
+            import onnxruntime
+
+            # At most this many cores for each of the model's parts, however many photos come at once.
+            session = onnxruntime.SessionOptions()
+            session.intra_op_num_threads = threads
+            session.inter_op_num_threads = 1
+            options["sess_options"] = session
         self._app: Any = FaceAnalysis(
             name=model_pack,
             providers=providers or ["CPUExecutionProvider"],
+            **options,
         )
         # ctx_id=-1 → CPU
         self._app.prepare(ctx_id=-1, det_size=(det_size, det_size))
         logger.info(
             "InsightFace embedder ready",
-            extra={"model_pack": model_pack, "model_name": model_name, "det_size": det_size},
+            extra={"model_pack": model_pack, "model_name": model_name, "det_size": det_size, "threads": threads or "all"},
         )
 
     @property

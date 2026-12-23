@@ -40,16 +40,26 @@ def is_clear(face: FaceEmbedding) -> bool:
 
 def embed_reference_photo(embedder: Embedder, image_bytes: bytes) -> list[float]:
     """Embed the one person in a registration photo, or explain why it cannot be used."""
+    return reference_face(embedder, image_bytes).embedding
+
+
+def reference_face(embedder: Embedder, image_bytes: bytes) -> FaceEmbedding:
+    """The one person in a registration photo, or explain why it cannot be used."""
     faces = sorted(embedder.embed_all(image_bytes, max_faces=20), key=lambda f: f.size, reverse=True)
     face = faces[0]
     if len(faces) > 1 and faces[1].size >= PHOTO_OTHER_FACE_RATIO * face.size:
         raise PhotoNotUsableError("more than one face in the photo; use a photo of one person")
-    if face.sharpness is None:
-        return face.embedding
+    check_reference_face(face)
+    return face
+
+
+def check_reference_face(face: FaceEmbedding) -> None:
+    """Raise PhotoNotUsableError if this one face would make a poor reference."""
+    if face.sharpness is None:  # this embedder does not measure quality
+        return
     if face.size < PHOTO_MIN_SIZE_PX:
         raise PhotoNotUsableError("the face is too small; move closer to the camera")
     if face.quality < PHOTO_MIN_DETECTION or face.sharpness < PHOTO_MIN_SHARPNESS:
         raise PhotoNotUsableError("the face is blurry or badly lit; hold still in good light")
     if max(abs(face.yaw or 0.0), abs(face.pitch or 0.0)) > PHOTO_MAX_TURN_DEGREES:
         raise PhotoNotUsableError("the face is turned away; look at the camera")
-    return face.embedding

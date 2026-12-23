@@ -66,7 +66,7 @@ def test_notify_runs_even_when_event_already_existed(monkeypatch: pytest.MonkeyP
         "fr_worker.worker._dispatch_notification",
         lambda incoming, *, settings, session, event_id, dispatcher=None: notify_calls.append(event_id),
     )
-    monkeypatch.setattr("fr_worker.worker.search_matches", lambda *_a, **_k: [])
+    monkeypatch.setattr("fr_core.embeddings.matching.search_matches", lambda *_a, **_k: [])
 
     voter = MagicMock(spec=TemporalVoter)
     voter.record.return_value = [

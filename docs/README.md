@@ -54,6 +54,7 @@ Reference PDFs and Word sources live under [references/](references/README.md).
 | [Run worker](how-to/run-worker.md) | 4–7 |
 | [Enroll and match](how-to/enroll-and-match.md) | 5 |
 | [Register identities (HTTP)](how-to/register-identities.md) | 5+ |
+| [**Use the dashboard**](how-to/use-the-dashboard.md) | — |
 | [**Run in production**](how-to/run-in-production.md) | — |
 | [Observability](how-to/observability.md) | — |
 | [Temporal voting](how-to/temporal-voting.md) | 6 |
