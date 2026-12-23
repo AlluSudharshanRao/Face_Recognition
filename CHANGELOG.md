@@ -66,6 +66,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config:** `APP_ENV=prod` refuses to start with sign-in off, published or missing passwords, a short admin token, the open registration page or the stand-in face model. Otherwise the API warns when other devices can reach it with such settings
 - **Ingest:** request limits per address, per device and for wrong admin tokens, answered with `429` and `Retry-After` (`RATE_LIMIT_*`)
 - **CI:** known security problems in packages and code are looked for on every push and every week; actions are pinned by commit
+- **Dashboard:** its files are served only from the folder's own listing, and a ZIP import shows only its own messages about a photo; other errors go to the log (found by GitHub's code scanning)
 
 ### Added
 

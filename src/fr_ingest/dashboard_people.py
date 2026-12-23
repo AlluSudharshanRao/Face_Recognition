@@ -75,20 +75,28 @@ def _add_consent(session: Any, identity_id: uuid.UUID, *, action: str, method: s
 # ---- Search by photo ----
 
 
+class PhotoProblem(ValueError):
+    """What is wrong with an uploaded photo, in words meant for the person who sent it."""
+
+
+# Shown when a photo fails for a reason not meant for the sender; the details go to the log.
+UNREADABLE = "the photo could not be read"
+
+
 def _photo_bytes(name: str, data: bytes, max_bytes: int) -> bytes:
-    """A JPEG of the photo: JPEGs are checked, PNGs turned into one. ValueError says what is wrong."""
+    """A JPEG of the photo: JPEGs are checked, PNGs turned into one. PhotoProblem says what is wrong."""
     if PurePosixPath(name.lower()).suffix == ".png":
         image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
         if image is None:
-            raise ValueError("the file is not a readable PNG")
+            raise PhotoProblem("the file is not a readable PNG")
         ok, encoded = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 95])
         if not ok:
-            raise ValueError("the file could not be read")
+            raise PhotoProblem(UNREADABLE)
         data = encoded.tobytes()
     try:
         return read_and_validate_jpeg(io.BytesIO(data), max_bytes=max_bytes).data
     except JpegValidationError as exc:
-        raise ValueError(str(exc)) from exc
+        raise PhotoProblem(str(exc)) from exc
 
 
 def search_by_photo(photo: bytes, settings: AppSettings) -> dict[str, Any]:
@@ -209,9 +217,16 @@ def import_people(
             try:
                 photo = _photo_bytes(filename, content, settings.ingest_max_upload_bytes)
                 face = reference_face(embedder, photo)
-            except (ValueError, FaceNotFoundError, PhotoNotUsableError) as exc:
-                problem = "no face found" if isinstance(exc, FaceNotFoundError) else str(exc)
-                entry["problems"].append({"file": filename, "problem": problem})
+            except FaceNotFoundError:
+                entry["problems"].append({"file": filename, "problem": "no face found"})
+                continue
+            except (PhotoProblem, PhotoNotUsableError) as exc:  # our own words, meant for the sender
+                entry["problems"].append({"file": filename, "problem": str(exc)})
+                continue
+            except ValueError:  # from a library: its words stay in the log
+                logger.warning("a photo of a ZIP could not be used", exc_info=True,
+                               extra={"request_id": "-", "photo_file": filename[:200]})
+                entry["problems"].append({"file": filename, "problem": UNREADABLE})
                 continue
             try:
                 with session_scope() as session:
@@ -290,7 +305,7 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
         try:
             photo = _photo_bytes(frame.filename or "photo.jpg", frame.file.read(settings.ingest_max_upload_bytes + 1),
                                  settings.ingest_max_upload_bytes)
-        except ValueError as exc:
+        except PhotoProblem as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
         answer = search_by_photo(photo, settings)
         note(request, people_found=len(answer["people"]), visits_found=len(answer["events"]))

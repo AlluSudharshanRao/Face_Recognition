@@ -58,7 +58,8 @@ def test_the_page_only_loads_its_own_files() -> None:
         assert answer.status_code == 200 and answer.headers["content-type"].startswith(kind)
     home = client.get("/", follow_redirects=False)
     assert (home.status_code, home.headers["location"]) == (307, "/dashboard")
-    for name in ("missing.js", "..%2Fdashboard.py", "%2E%2E", "index.html%00.js"):
+    for name in ("missing.js", "..%2Fdashboard.py", "%2E%2E", "index.html%00.js", "APP.JS", "%2Fetc%2Fpasswd",
+                 "..%5Cdashboard.py"):
         assert client.get(f"/dashboard/{name}").status_code == 404, name
 
 

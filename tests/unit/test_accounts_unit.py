@@ -154,3 +154,40 @@ def test_the_faces_kept_for_search_are_the_reported_ones() -> None:
     added.clear()
     assert event_faces.save_for_vote(session, event, VoteDecision(VoteResult.COMMIT_UNKNOWN), faces, model_name="m") == 1
     assert (added[0].identity_id, added[0].embedding) == (None, [3.0])  # the unclear face is not kept
+
+
+@pytest.mark.unit
+def test_a_zip_photo_that_fails_shows_only_words_meant_for_the_sender(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from collections import OrderedDict
+
+    from fr_core.embeddings.embedder import FaceNotFoundError
+    from fr_core.embeddings.quality import PhotoNotUsableError
+
+    raised = {
+        "library.jpg": ValueError("internal detail: /srv/models/buffalo_l/w600k_r50.onnx shape (1, 3, 112, 112)"),
+        "noface.jpg": FaceNotFoundError("no face"),
+        "small.jpg": PhotoNotUsableError("the face is too small; move closer to the camera"),
+    }
+    names = iter(["library.jpg", "noface.jpg", "small.jpg"])
+
+    def face(_embedder: Any, _photo: bytes) -> Any:
+        raise raised[next(names)]
+
+    monkeypatch.setattr(dashboard_people, "get_embedder", lambda _s: SimpleNamespace(model_name="m"))
+    monkeypatch.setattr(dashboard_people, "_photo_bytes", lambda name, data, _max: (
+        (_ for _ in ()).throw(dashboard_people.PhotoProblem("the file is not a JPEG")) if name == "broken.jpg" else data))
+    monkeypatch.setattr(dashboard_people, "reference_face", face)
+    settings = SimpleNamespace(match_min_similarity=0.4, identity_max_photos=5, ingest_max_upload_bytes=100)
+    people = OrderedDict(Ana=[("broken.jpg", b"x"), ("library.jpg", b"x"), ("noface.jpg", b"x"), ("small.jpg", b"x")])
+    with caplog.at_level("WARNING", logger="fr_ingest.dashboard_people"):
+        report = dashboard_people.import_people(people, settings=settings, s3=None, actor="a", method="written",
+                                                group=None, source="z.zip")
+    assert [p["problem"] for p in report[0]["problems"]] == [
+        "the file is not a JPEG", "the photo could not be read", "no face found",
+        "the face is too small; move closer to the camera",
+    ]
+    assert report[0]["identity_id"] is None
+    logged = [r for r in caplog.records if r.getMessage() == "a photo of a ZIP could not be used"]
+    assert len(logged) == 1 and "internal detail" in str(logged[0].exc_info[1])  # the details are in the log only

@@ -358,8 +358,9 @@ def add_dashboard(
 
     @app.get("/dashboard/{name}", include_in_schema=False)
     def asset(name: str, _: AppSettings = Depends(_enabled)) -> FileResponse:
-        path = _FILES / name
-        if name not in {p.name for p in _FILES.iterdir()} or path.suffix not in _TYPES:
+        # The path comes from the folder's own listing, never from the name asked for.
+        path = {p.name: p for p in _FILES.iterdir() if p.is_file() and p.suffix in _TYPES}.get(name)
+        if path is None:
             raise HTTPException(status_code=404, detail="not found")
         return FileResponse(path, media_type=_TYPES[path.suffix], headers=_SECURITY_HEADERS)
 
