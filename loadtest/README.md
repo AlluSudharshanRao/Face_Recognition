@@ -22,12 +22,13 @@ The camera tests take about 35 minutes. The tests of a large history need about 
 
 | Test | What it does |
 |---|---|
-| `big-history` | Fills the database with a million visits over 30 days from 20 cameras, 20,000 people and 100,000 unknown visitors (`history.py`). Run it first; the tests below use it |
+| `big-history` | Fills the database with a million visits over 30 days from 20 cameras, 20,000 people and 100,000 unknown visitors (`history.py`). Run it first; the tests below use it. The camera tests above start with an empty history: run them before it, or in another run |
 | `dashboard-alone` | Each dashboard request 10 times on its own; naming people with the vector index, and search by photo with fingerprints, each against an exact search |
 | `screens`, `analysts` | 50 control-room screens; 10 people looking into the history, with 20 screens. Cameras send meanwhile |
+| `cold-start` | `analysts` right after the database restarted with its memory emptied: once without warming up, once as installed |
 | `sign-in` | 100 people signing in at once |
-| `live-view`, `zip-import` | 5 browsers on the live view; a ZIP of 500 photos |
-| `delete-strangers` | The worker deletes old unknown visitors while cameras send |
+| `live-view`, `zip-import` | 1, then 5 browsers on the live view, sending as the page does; a ZIP of 500 photos |
+| `delete-strangers` | The worker deletes the unknown visitors older than 20 days (a third of them) while cameras send |
 | `erase-at-scale` | Erasing a person with 10 million audit rows, while cameras send; how long results had to wait |
 | `more-failures` | Redis and the photo storage stop for 16 s |
 | `soak` | An hour of 2 cameras, 10 screens and 2 analysts: memory, and how fast the database grows |

@@ -267,33 +267,50 @@ def overview(session: Session, since: datetime, hours: int, *, latest: int = 8) 
 
 
 # Visits a person was seen at (event_people), less those marked "not this person".
-_SEEN = text("""
+_SEEN = """
 SELECT s.identity_id::text AS identity_id, count(*) AS visits, min(s.observed_at) AS first_seen,
        max(s.observed_at) AS last_seen
 FROM event_people s
-WHERE NOT EXISTS (
+WHERE {only} NOT EXISTS (
     SELECT 1 FROM feedback f
     WHERE f.event_id = s.event_id AND f.identity_id = s.identity_id AND f.feedback_type = 'reject_match'
 )
 GROUP BY s.identity_id
-""")
+"""
 
 
-def people(session: Session, *, model_name: str) -> list[dict[str, Any]]:
-    """Registered people with their number of photos, visits, and when they were seen first and last."""
+def people(
+    session: Session, *, model_name: str, search: str | None = None, limit: int | None = None, offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Registered people with their number of photos, visits, and when they were seen first and last.
+
+    By name; ``search`` keeps those whose name holds it. With ``limit``, one page: only its people are
+    counted, so that a page costs the same with 20 people as with 20,000. Also returns how many there are.
+    """
     from fr_core.db.models import IdentityEmbedding
 
-    photos = dict(session.execute(
-        select(IdentityEmbedding.identity_id, func.count())
-        .where(IdentityEmbedding.model_name == model_name)
-        .group_by(IdentityEmbedding.identity_id)
-    ).all())
-    seen = {row.identity_id: row for row in session.execute(_SEEN)}
-    consents = latest_consents(session)
+    wanted = select(Identity).where(Identity.status == IdentityStatus.ACTIVE)
+    if search and search.strip():
+        pattern = "%" + search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        wanted = wanted.where(func.lower(Identity.display_name).like(pattern, escape="\\"))
+    total = session.scalar(select(func.count()).select_from(wanted.subquery())) or 0
+    wanted = wanted.order_by(func.lower(Identity.display_name), Identity.id)
+    if limit is not None:
+        wanted = wanted.limit(limit).offset(offset)
+    identities = list(session.scalars(wanted))
+    if not identities:
+        return [], total
+    ids = [identity.id for identity in identities]
+    page = limit is not None
+    counted = select(IdentityEmbedding.identity_id, func.count()).where(IdentityEmbedding.model_name == model_name)
+    if page:
+        counted = counted.where(IdentityEmbedding.identity_id.in_(ids))
+    photos = dict(session.execute(counted.group_by(IdentityEmbedding.identity_id)).all())
+    seen_sql = text(_SEEN.format(only="s.identity_id = ANY(:ids) AND" if page else ""))
+    seen = {row.identity_id: row for row in session.execute(seen_sql, {"ids": ids} if page else {})}
+    consents = latest_consents(session, ids if page else None)
     result = []
-    for identity in session.scalars(
-        select(Identity).where(Identity.status == IdentityStatus.ACTIVE).order_by(func.lower(Identity.display_name))
-    ):
+    for identity in identities:
         visit = seen.get(str(identity.id))
         result.append({
             "identity_id": str(identity.id),
@@ -307,15 +324,18 @@ def people(session: Session, *, model_name: str) -> list[dict[str, Any]]:
             "first_seen": visit.first_seen.isoformat() if visit else None,
             "last_seen": visit.last_seen.isoformat() if visit else None,
         })
-    return result
+    return result, total
 
 
-def latest_consents(session: Session) -> dict[uuid.UUID, dict[str, Any]]:
-    """Each person's latest consent entry: given or withdrawn, how and when."""
+def latest_consents(session: Session, ids: list[uuid.UUID] | None = None) -> dict[uuid.UUID, dict[str, Any]]:
+    """Each person's latest consent entry: given or withdrawn, how and when. Of these people only, if given."""
     from fr_core.db.models import PersonConsent
 
     # Oldest first, so that each person's latest entry is the one left.
-    rows = session.scalars(select(PersonConsent).order_by(PersonConsent.recorded_at, PersonConsent.id))
+    wanted = select(PersonConsent).order_by(PersonConsent.recorded_at, PersonConsent.id)
+    if ids is not None:
+        wanted = wanted.where(PersonConsent.identity_id.in_(ids))
+    rows = session.scalars(wanted)
     return {row.identity_id: consent_row(row) for row in rows}
 
 

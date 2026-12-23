@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from pgvector.sqlalchemy import BIT, Vector
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -152,6 +152,8 @@ class Event(Base):
         Index("ix_events_created_at", "created_at"),
         Index("ix_events_camera_name_observed_at", "camera_name", "observed_at"),
         Index("ix_events_matched_identity_id", "matched_identity_id"),
+        # Old unknown visitors, to delete them (migration 0011).
+        Index("ix_events_unknown_observed_at", "observed_at", postgresql_where=text("recognition_status = 'unknown'")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -378,6 +380,10 @@ class EventFace(Base):
 
     __tablename__ = "event_faces"
     # Searched by the fingerprints in ``event_face_bits``: see migration 20261223_0010.
+    __table_args__ = (
+        # Old unknown faces, to delete them (migration 0011).
+        Index("ix_event_faces_unknown_created_at", "created_at", postgresql_where=text("identity_id IS NULL")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))

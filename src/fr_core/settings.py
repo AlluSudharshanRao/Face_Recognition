@@ -95,6 +95,27 @@ class AppSettings(DatabaseSettings):
         validation_alias="DASHBOARD_ENABLED",
         description="The page /dashboard for trying out recognition. Everything on it needs ADMIN_API_TOKEN.",
     )
+    worker_warm_up: bool = Field(
+        default=True,
+        validation_alias="WORKER_WARM_UP",
+        description="A starting worker reads into the database's memory what the cameras' photos need "
+        "(about 0.5 GB with a million visits), so that the first photos do not wait for the disk.",
+    )
+    live_view_pictures_per_second: float = Field(
+        default=3.0,
+        gt=0,
+        le=50,
+        validation_alias="LIVE_VIEW_PICTURES_PER_SECOND",
+        description="Pictures a second the live view may have recognised, for all browsers together: each gets "
+        "its share. The face model runs in the API for them, beside the workers.",
+    )
+    live_view_camera_delay_seconds: float = Field(
+        default=2.0,
+        gt=0,
+        le=600,
+        validation_alias="LIVE_VIEW_CAMERA_DELAY_SECONDS",
+        description="When the cameras' photos wait longer than this, the live view pauses until they are on time.",
+    )
     tools_register_enabled: bool | None = Field(
         default=None,
         validation_alias="TOOLS_REGISTER_ENABLED",
@@ -442,6 +463,9 @@ class AppSettings(DatabaseSettings):
             "auth_mode": self.auth_mode,
             "tools_register_enabled": str(self.is_tools_register_enabled()),
             "dashboard_enabled": str(self.dashboard_enabled),
+            "worker_warm_up": str(self.worker_warm_up),
+            "live_view_pictures_per_second": str(self.live_view_pictures_per_second),
+            "live_view_camera_delay_seconds": str(self.live_view_camera_delay_seconds),
             "trusted_hosts": self.trusted_hosts,
             "https": str(bool(self.ingest_tls_cert_file)),
             "kafka_sign_in": str(bool(self.kafka_username)),

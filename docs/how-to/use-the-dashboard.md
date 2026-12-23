@@ -73,7 +73,7 @@ Everything the cameras saw, newest first by the camera's time. There is one line
 Narrow the list down with:
 
 - **Who:** everyone, known people only, or visits with unknown people;
-- **Person:** one known person;
+- **Person:** one known person. Type a few letters of the name to find them: the list shows the first 50 by name;
 - **Camera:** one camera;
 - **From** and **Until:** a range of days.
 
@@ -152,7 +152,7 @@ Good to know:
 - Nothing from the live view is saved, put in Activity or sent as an alert, unless *Record to Activity* is on (see below). Only a face you add is kept, as a reference photo.
 - Recognition runs in the API, not in the worker, so it is quicker than *Check a photo*: about 0.1 to 0.5 seconds on a laptop, longer with many faces.
 - The boxes come from a picture taken a moment earlier, so they trail a little behind somebody who moves fast. Boxes older than 1.5 seconds disappear.
-- At most two live pictures are recognised at once, so that the cameras are not slowed down. A third tab with the live view waits its turn.
+- The cameras come first. All browsers with the live view open share 3 pictures a second (`LIVE_VIEW_PICTURES_PER_SECOND`): one browser gets about 3 updates a second, five get one every second or two each. While the cameras' photos are more than 2 seconds late, the live view says *Paused while the cameras catch up* and goes on by itself when they are on time.
 - The camera stops when you go to another page of the dashboard, sign out or close it. If the computer has several cameras, choose one in the list next to *Stop*.
 - Browsers only allow the camera on `https://` addresses and on this computer (`localhost`, `127.0.0.1`).
 
@@ -189,7 +189,7 @@ A clip the browser cannot play is still checked; only its preview is hidden.
 
 ## People
 
-The list shows every known person with the number of reference photos, their visits, when they were last and first seen, and when they were added. *Search by name* narrows it down.
+The list shows the known people by name, 100 at a time, with the number of reference photos, their visits, when they were last and first seen, and when they were added. *Show more* loads the next 100; next to the title is how many there are. *Search by name* looks through all of them, also those not shown yet.
 
 - **Add a person:** a name and one or more photos with only that person on them. The first adds them, the others are added to them. If the face or the name is known already, the page says so; tick *A different person* to add a second person with that name.
 - **History:** their visits in Activity.

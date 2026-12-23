@@ -585,7 +585,10 @@ def dashboard_alone(t: LoadTest) -> None:
         "activity: not dealt with": ("/dashboard/api/events", {"limit": 50, "new_only": "true"}),
         "activity: cameras list": ("/dashboard/api/cameras", {}),
         "a visit": ("/dashboard/api/events/" + config["event_ids"][0], {}),
-        "people page": ("/dashboard/api/people", {}),
+        "people page (first 100, as the page asks)": ("/dashboard/api/people", {"limit": 100}),
+        "people page 100": ("/dashboard/api/people", {"limit": 100, "offset": 9900}),
+        "people: search a name": ("/dashboard/api/people", {"limit": 100, "search": "made-up 12"}),
+        "people: everybody at once (API)": ("/dashboard/api/people", {}),
         "consent missing": ("/dashboard/api/people/consent-missing", {}),
         "download: last day": ("/dashboard/api/events.csv", {"since": stamp(86400)}),
         "download: everything (newest 10,000)": ("/dashboard/api/events.csv", {}),
@@ -635,6 +638,8 @@ def dashboard_alone(t: LoadTest) -> None:
                 else:
                     events_found.append([f.event_id for f in event_faces.search(session, face, model_name=model, min_similarity=0.3, limit=50)])
                 events_ms.append(1000 * (time.perf_counter() - started))
+                if exact:  # without indexes it would read every face: not needed for the comparison
+                    continue
                 # As search by photo does: the faces of the people it looks like are compared as well.
                 likely = [m.identity_id for m in matches[:5] if m.similarity >= match]
                 as_dashboard.append([f.event_id for f in event_faces.search(
@@ -679,6 +684,34 @@ def analysts(t: LoadTest) -> None:
     t.load("analysts-10", {"Analyst": 10, "Screen": 20, "Camera": 2}, 120, keep=True, **dashboard_config())
 
 
+def cold_start(t: LoadTest) -> None:
+    """Ten analysts and two cameras right after the database started with its memory empty: first without
+    any warming up, then as installed (the worker warms up; the database reads in again what it had).
+
+    Empty: the database stops, which empties its own memory, and Docker's file cache is emptied too
+    (``drop_caches``, in a container of its own that may do so), as after a reboot of the server.
+    """
+    config = dashboard_config()  # before: it reads the visits itself
+    found = {}
+    for name, warm in (("cold-start-not-warmed", False), ("cold-start-warmed", True)):
+        for process in ("api", "worker1"):
+            t.copy.stop(process)
+        with psycopg.connect(DATABASE, autocommit=True) as conn:
+            conn.execute("ALTER SYSTEM RESET pg_prewarm.autoprewarm" if warm else "ALTER SYSTEM SET pg_prewarm.autoprewarm = off")
+        t.copy.compose("stop", "postgres")
+        subprocess.run(["docker", "run", "--rm", "--privileged", "redis:7-alpine", "sh", "-c",
+                        "sync && echo 3 > /proc/sys/vm/drop_caches"], check=True, capture_output=True)
+        t.copy.compose("up", "-d", "--wait", "postgres")
+        t.copy.start("api", "fr_ingest", EMBEDDING_THREADS="2")
+        t.copy.start("worker1", "fr_worker", WORKER_METRICS_PORT="9131", WORKER_WARM_UP=str(warm).lower())
+        wait_until(lambda: httpx.get(f"{API}/healthz", timeout=5).status_code == 200, 120)
+        result = t.load(name, {"Analyst": 10, "Screen": 20, "Camera": 2}, 120, keep=True, **config)
+        found[name] = {"delay_p50": result["delay_p50"], "delay_p95": result["delay_p95"], "delay_max": result["delay_max"]}
+    with psycopg.connect(DATABASE, autocommit=True) as conn:
+        conn.execute("ALTER SYSTEM RESET pg_prewarm.autoprewarm")
+    print("    cold start:", found, flush=True)
+
+
 def sign_in(t: LoadTest) -> None:
     names = [f"loadtest-{n}" for n in range(100)]
     have = {u["username"] for u in admin("GET", "/dashboard/api/users")}
@@ -689,10 +722,19 @@ def sign_in(t: LoadTest) -> None:
 
 
 def live_view(t: LoadTest) -> None:
-    result = t.load("live-view-5", {"LiveViewer": 5, "Camera": 2}, 40, keep=True)
-    rows = [json.loads(line) for line in (t.out / "live-view-5/sent.jsonl").read_text().splitlines()]
-    result["notes"]["busy_answers"] = sum(1 for r in rows if r["kind"] == "live busy")
-    print("    live view:", result["notes"], flush=True)
+    """One browser on the live view, then five, while two cameras send: how many pictures each browser gets
+    answered a second, and how late the cameras are."""
+    for browsers in (1, 5):
+        name = f"live-view-{browsers}"
+        result = t.load(name, {"LiveViewer": browsers, "Camera": 2}, 40, keep=True)
+        rows = [json.loads(line) for line in (t.out / f"{name}/sent.jsonl").read_text().splitlines()]
+        answered = sum(1 for r in rows if r["kind"] == "live answered")
+        result["notes"].update(
+            answered=answered, answered_a_second_each=round(answered / 40 / browsers, 2),
+            busy_answers=sum(1 for r in rows if r["kind"] == "live busy"),
+            paused_for_cameras=sum(1 for r in rows if r["kind"] == "live paused"),
+        )
+        print("    live view:", result["notes"], flush=True)
 
 
 def zip_import(t: LoadTest) -> None:
@@ -728,8 +770,9 @@ def zip_import(t: LoadTest) -> None:
 def delete_strangers(t: LoadTest) -> None:
     """Unknown visitors older than 20 days, deleted by the worker itself while two cameras run.
 
-    The worker deletes for 5 s at a time, a minute apart, while there is more: this shows what the cameras
-    notice and how many visits go a minute. It starts a minute after the worker does.
+    The worker deletes in a thread of its own, beside the cameras' photos: for 20 s at a time, 10 s apart,
+    while there is more. This shows what the cameras notice and how many visits go a minute. It starts a
+    minute after the worker does.
     """
     old = "observed_at < now() - interval '20 days'"
     count = f"SELECT count(*) FILTER (WHERE recognition_status='unknown' AND {old}), count(*) FILTER (WHERE recognition_status<>'unknown') FROM events"
@@ -853,7 +896,7 @@ TESTS = {
     f.__name__.replace("_", "-"): f
     for f in (smoke, normal, cameras, rush, two_workers, groups, visits, many_people, register_and_erase, pages,
               bad_input, restart_worker, crash_worker, failures, steady,
-              big_history, dashboard_alone, screens, analysts, sign_in, live_view, zip_import, delete_strangers,
+              big_history, dashboard_alone, screens, analysts, cold_start, sign_in, live_view, zip_import, delete_strangers,
               erase_at_scale, more_failures, soak)
 }
 

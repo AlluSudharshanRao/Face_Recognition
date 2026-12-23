@@ -27,7 +27,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from redis.exceptions import RedisError
 
-from fr_core import live_settings
+from fr_core import camera_lag, live_settings
 from fr_core.db.models import Event, FeedbackType, Identity, IdentityStatus
 from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError
@@ -63,6 +63,8 @@ DEVICE = "dashboard"
 _SAME_FACE_OVERLAP = 0.3
 # Live pictures share the computer with the worker; more at once would slow the cameras down.
 _LIVE_AT_ONCE = threading.BoundedSemaphore(2)
+# A browser that has sent no live picture for this long has closed the live view.
+_VIEWER_GONE_SECONDS = 5.0
 # Every open home page asks for the overview every 15 s; they share one answer for this long.
 OVERVIEW_SECONDS = 10.0
 _overviews: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
@@ -186,6 +188,55 @@ def _smaller(photo: bytes) -> bytes:
         picture = cv2.resize(picture, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
     ok, encoded = cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, 80])
     return encoded.tobytes() if ok else photo
+
+
+class LiveShare:
+    """The live view's pictures a second, shared between the browsers that have it open; none while the
+    cameras are behind.
+
+    Each answer says when that browser may send its next picture. A browser that sends sooner, or sends
+    while the cameras are behind, is told to wait (503 with Retry-After), as is one that finds all of the
+    second's pictures taken.
+    """
+
+    def __init__(self, cameras: camera_lag.Watch | None = None) -> None:
+        self._lock = threading.Lock()
+        self._viewers: dict[str, float] = {}
+        self._tokens = 0.0
+        self._filled_at = float("-inf")
+        self.cameras = cameras
+
+    def take(self, viewer: str, settings: AppSettings, *, now: float | None = None) -> float:
+        """Make room for one picture of ``viewer``; returns how many browsers share the live view."""
+        now = time.monotonic() if now is None else now
+        if self.cameras is None:
+            self.cameras = camera_lag.Watch(settings)
+        late = self.cameras.late_seconds()
+        if late > settings.live_view_camera_delay_seconds:
+            raise HTTPException(
+                status_code=503, headers={"Retry-After": "2"},
+                detail=f"the cameras' photos are {late:.1f} s behind; the live view waits until they are on time",
+            )
+        rate = settings.live_view_pictures_per_second
+        with self._lock:
+            self._viewers = {who: at for who, at in self._viewers.items() if now - at < _VIEWER_GONE_SECONDS}
+            self._viewers[viewer] = now
+            # Up to one second's pictures may be taken at once, after a pause.
+            self._tokens = min(max(1.0, rate), self._tokens + (now - self._filled_at) * rate)
+            self._filled_at = now
+            if self._tokens < 1:
+                wait = (1 - self._tokens) / rate
+                raise HTTPException(status_code=503, detail="busy with other live pictures",
+                                    headers={"Retry-After": str(max(1, round(wait + 0.49)))})
+            self._tokens -= 1
+            return len(self._viewers)
+
+    def next_in_ms(self, viewers: int, settings: AppSettings, *, spent_s: float) -> int:
+        """How long the browser waits, after this answer, before its next picture: its share of the second."""
+        return max(0, round((viewers / settings.live_view_pictures_per_second - spent_s) * 1000))
+
+
+_live_share = LiveShare()
 
 
 def _recognise(photo: bytes, settings: AppSettings) -> dict[str, Any]:
@@ -386,9 +437,24 @@ def add_dashboard(
         return outcome
 
     @app.post("/dashboard/api/live", dependencies=viewer)
-    def live(frame: UploadFile = File(...), settings: AppSettings = Depends(get_app_settings)) -> dict[str, Any]:
-        """Who is in this picture, right now. Nothing is stored and nobody is notified."""
-        return _recognise(_read_photo(frame, settings), settings)
+    def live(
+        request: Request,
+        frame: UploadFile = File(...),
+        viewer: str | None = Form(default=None, max_length=64, description="The same for each picture of one live view."),
+        settings: AppSettings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        """Who is in this picture, right now. Nothing is stored and nobody is notified.
+
+        ``next_in_ms`` is when to send the next picture: the browsers on the live view share
+        LIVE_VIEW_PICTURES_PER_SECOND, and none is recognised while the cameras are behind.
+        """
+        started = time.monotonic()
+        photo = _read_photo(frame, settings)
+        actor = getattr(request.state, "actor", None)
+        who = f"{getattr(actor, 'name', None) or (request.client.host if request.client else '-')}:{viewer or ''}"
+        viewers = _live_share.take(who, settings)
+        answer = _recognise(photo, settings)
+        return {**answer, "next_in_ms": _live_share.next_in_ms(viewers, settings, spent_s=time.monotonic() - started)}
 
     @app.post("/dashboard/api/live/record", dependencies=operator, status_code=202)
     async def record_live(
@@ -475,10 +541,23 @@ def add_dashboard(
             return history.cameras(session)
 
     @app.get("/dashboard/api/people", dependencies=viewer)
-    def people(settings: AppSettings = Depends(get_app_settings)) -> list[dict[str, Any]]:
-        """Registered people with photos, visits, and when they were seen first and last."""
+    def people(
+        response: Response,
+        search: str | None = Query(default=None, max_length=100, pattern=NO_NUL_PATTERN,
+                                    description="Only people whose name holds this."),
+        limit: int | None = Query(default=None, ge=1, le=500, description="One page of this many; all if left out."),
+        offset: int = Query(default=0, ge=0, description="People to skip, for the next page."),
+        settings: AppSettings = Depends(get_app_settings),
+    ) -> list[dict[str, Any]]:
+        """Registered people with photos, visits, and when they were seen first and last, by name.
+
+        ``X-Total-Count`` says how many people there are (who match ``search``), for pages.
+        """
         with session_scope() as session:
-            return history.people(session, model_name=get_embedder(settings).model_name)
+            rows, total = history.people(session, model_name=get_embedder(settings).model_name, search=search,
+                                         limit=limit, offset=offset)
+        response.headers["X-Total-Count"] = str(total)
+        return rows
 
     @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
     def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:

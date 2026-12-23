@@ -22,12 +22,18 @@ from fr_core.embeddings.erasure import delete_photos
 logger = logging.getLogger("fr_core.strangers")
 
 BATCH = 500
+FACE_BATCH = 2000
 # A number of our own for pg_try_advisory_xact_lock; nothing else uses it.
 _LOCK = 7_310_021
 
 
+def more_left(done: dict[str, int]) -> bool:
+    """Whether a batch of ``delete_old`` was full, so that there may be more."""
+    return done["events"] >= BATCH or done["faces"] >= FACE_BATCH
+
+
 def delete_old(session: Session, *, days: int, s3: Any, bucket: str, now: datetime | None = None) -> dict[str, int]:
-    """Delete one batch of old unknown visits; call again while ``events`` comes back as ``BATCH``."""
+    """Delete one batch of old unknown visits and faces; call again while ``more_left`` says so."""
     if days <= 0:
         return {"events": 0, "photos": 0, "faces": 0}
     if not session.scalar(text("SELECT pg_try_advisory_xact_lock(:key)"), {"key": _LOCK}):
@@ -51,9 +57,12 @@ def delete_old(session: Session, *, days: int, s3: Any, bucket: str, now: dateti
     delete_photos(s3, bucket, {key for key in keys if key})
     # In the database, not one by one: its rules delete notifications, feedback and faces with them.
     session.execute(delete(Event).where(Event.id.in_([event.id for event in events])))
-    faces = session.execute(
-        delete(EventFace).where(EventFace.identity_id.is_(None), EventFace.created_at < before)
-    ).rowcount or 0
+    # Unknown faces in visits that stay; found by the index of migration 0011, a batch at a time.
+    old_faces = (
+        select(EventFace.id).where(EventFace.identity_id.is_(None), EventFace.created_at < before)
+        .order_by(EventFace.created_at).limit(FACE_BATCH)
+    )
+    faces = session.execute(delete(EventFace).where(EventFace.id.in_(old_faces))).rowcount or 0
     session.flush()
     if events or faces:
         logger.info("old unknown visitors deleted", extra={"events": len(events), "photos": len(keys), "faces": faces})

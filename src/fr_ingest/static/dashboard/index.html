@@ -222,7 +222,7 @@
       </details>
       <div class="card">
         <div class="result-head">
-          <h2>Known people</h2>
+          <h2>Known people <span id="people-count" class="muted"></span></h2>
           <div class="row">
             <input id="people-search" type="search" placeholder="Search by name" aria-label="Search by name">
             <button id="people-refresh" class="quiet">Refresh</button>
@@ -234,6 +234,7 @@
           <thead><tr><th>Name</th><th>Group</th><th>Consent</th><th>Photos</th><th>Visits</th><th>Last seen</th><th>First seen</th><th>Added</th><th></th></tr></thead>
           <tbody id="people"></tbody>
         </table>
+        <button id="people-more" class="quiet" hidden>Show more</button>
       </div>
     </section>
 
@@ -252,7 +253,8 @@
             <option value="known">Known people</option>
             <option value="strangers">With unknown people</option>
           </select></label>
-          <label>Person <select id="filter-person"><option value="">Anybody</option></select></label>
+          <label>Person <input id="filter-person-search" type="search" placeholder="Find by name" aria-label="Find a person by name">
+            <select id="filter-person"><option value="">Anybody</option></select></label>
           <label>Group <select id="filter-group">
             <option value="">Any group</option>
             <option value="blocked">Blocked</option>
@@ -430,6 +432,7 @@
       <input id="live-name" maxlength="200" autocomplete="off">
       <label class="check"><input id="live-separate" type="checkbox"> A different person, even if the name or face is already known</label>
       <label class="check"><input type="radio" name="live-who" value="known"> Another photo of a known person</label>
+      <input id="live-person-search" type="search" placeholder="Find by name" aria-label="Find the person by name" autocomplete="off">
       <select id="live-person" aria-label="Who this is"></select>
       <p id="live-dialog-message" role="status"></p>
       <div class="row">

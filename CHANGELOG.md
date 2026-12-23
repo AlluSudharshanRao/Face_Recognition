@@ -9,13 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Dashboard:** with a million visits, the alerts check (every 4 s on every open screen) takes 2 ms instead of 190 ms, one person's visits 6 ms instead of 2.2 s, and the 30-day overview 5 s instead of 32 s or more. Open home pages share one overview for 10 seconds ([load test report](loadtest/REPORT.md#a-million-visits-december-2026))
+- **Dashboard:** with a million visits, the alerts check (every 4 s on every open screen) takes 2 ms instead of 190 ms, one person's visits 6 ms instead of 2.2 s, and the 30-day overview 1.7 s instead of 32 s or more. Open home pages share one overview for 10 seconds. Ten people using the dashboard at once no longer make the cameras' results late (51 s before, 0.4 s now): the overview reads a short summary of each visit instead of all its data ([load test report](loadtest/REPORT.md#a-million-visits-december-2026))
 - **Recognition:** with 20,000 registered people the vector index sometimes missed the right person (47 of 50 in one load test, 98 of 100 in another). It now searches more widely and named the right one 100 times in 100, in 7 ms
 - **Dashboard:** search by photo found 92% of a registered person's visits and 59% of an unknown visitor's in a million. It now compares fingerprints of all faces, then the closest exactly, and found all of them; the faces of the people the photo looks like are compared exactly as well
 - **Privacy:** erasing a person no longer stops recognition on all cameras while the history is searched. The search runs first, and only what was saved meanwhile is looked at under the lock
 - **Database:** the audit log is no longer kept for ever: rows older than `AUDIT_RETENTION_DAYS` are deleted, a little at a time, so that results are not held up
-- **Worker:** deleting old unknown visitors and audit rows works in rounds of at most 5 seconds instead of one long pause
-- **Dashboard:** importing a ZIP of photos no longer makes cameras late (13 s before, 1.5 s now): the API uses 2 cores for faces (`API_EMBEDDING_THREADS`). Five browsers on the live view still do (about 14 s)
+- **Worker:** deleting old unknown visitors and audit rows no longer holds up recognition. It runs in its own thread, a little at a time, rests as long as each batch took, and waits while photos are more than 1 s late. Old unknown faces are found by two new indexes (migration 0011) and deleted 2,000 at a time; before, one statement deleted all of them, 100,000 faces in 9.4 s. With a million visits the cameras were up to 12 s late while deleting, now 3.5 s ([load test report](loadtest/REPORT.md#fixed-afterwards-live-view-deleting-people-page-cold-start))
+- **Dashboard:** five browsers on the live view no longer make the cameras late (14.5 s before, 2.8 s now). All browsers share `LIVE_VIEW_PICTURES_PER_SECOND` pictures a second, and the live view pauses while the cameras' photos are more than `LIVE_VIEW_CAMERA_DELAY_SECONDS` late
+- **Dashboard:** the People page shows 100 people at a time with *Show more* and searches by name on the server: 30 KB instead of 6 MB with 20,000 people. The person lists of Activity and of adding a face from the live view find people by name too
+- **Dashboard:** *History* of a person sometimes showed an empty Activity list, because two loads of it overlapped
+- **Database:** after a restart the cameras were up to 13 s late for two minutes, now at most 4 s: the database reads in again what it had in memory (`pg_prewarm`, migration 0012), and a starting worker reads in the registered faces and the indexes each new visit is added to (`WORKER_WARM_UP`)
+- **Dashboard:** importing a ZIP of photos no longer makes cameras late (13 s before, 1.5 s now): the API uses 2 cores for faces (`API_EMBEDDING_THREADS`)
 - **Infra:** building a large index no longer fails with `could not resize shared memory segment`: the database container has 2 GB of shared memory (`POSTGRES_SHM_SIZE`)
 - **Registration:** `POST /identities/register` and `/tools/register` no longer return 500 after saving the person
 - **Worker:** one unprocessable frame no longer stops the worker for good; it is copied to `frames.failed` and skipped. Outages are retried (`WORKER_RETRY_SECONDS`)
@@ -66,6 +70,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Settings:** `AUDIT_RETENTION_DAYS` (default 30, at least as long as photos are kept) and `EMBEDDING_THREADS`
+- **Settings:** `LIVE_VIEW_PICTURES_PER_SECOND` (default 3), `LIVE_VIEW_CAMERA_DELAY_SECONDS` (default 2) and `WORKER_WARM_UP` (default true)
+- **API:** `GET /dashboard/api/people` takes `search`, `limit` and `offset` and returns the number found in `X-Total-Count`; without `limit` it still returns everybody. `POST /dashboard/api/live` takes `viewer` and returns `next_in_ms`
+- **Database:** migration 0011 (two small indexes to find old unknown visits and faces) and 0012 (the `pg_prewarm` extension; the Compose files load it with `shared_preload_libraries`). Without the extension the warm-up is skipped and a warning logged
+- **Load test:** `cold-start`, a restart with an empty database cache, without and with warming up; the live view test runs 1 and then 5 browsers
 - **Load test:** tests for a million visits: dashboard screens, analysts, sign-in, live view, ZIP import, deleting old unknown visitors, erasing a person, Redis and storage outages, and an hour's run
 - **Dashboard:** `/dashboard` with a live camera view (green box and name for registered people, red for strangers, click a face to register it), and to try photos and videos with boxes around the faces and the time taken, register and remove people, and read the history ([use the dashboard](docs/how-to/use-the-dashboard.md)). Needs `ADMIN_API_TOKEN`; `DASHBOARD_ENABLED=false` switches it off
 - **Dashboard:** an overview of today (visits, known people seen, unknown visitors, visits by hour, latest activity); Activity with photos, filters by person, camera, known or unknown and dates, and download as a spreadsheet; a list of unknown visitors to review, where a face can be added from the photo; *Not this person* to correct a wrong identification; people with their visits, first seen and last seen. A dark theme and plain wording throughout

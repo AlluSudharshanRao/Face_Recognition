@@ -80,6 +80,9 @@ services:
       - work_mem=16MB
       - -c
       - max_parallel_maintenance_workers=2
+      # What was in the database's memory is read in again when it starts; see docs/configuration.md.
+      - -c
+      - shared_preload_libraries=pg_prewarm
     # Larger than maintenance_work_mem: a parallel index build keeps its work there, or it fails.
     shm_size: ${POSTGRES_SHM_SIZE:-2g}
     stop_grace_period: 60s

@@ -730,7 +730,7 @@ All of this is solved by the [installation for production](how-to/run-in-product
 
 Stopping a worker held up recognition for about 45 seconds. The problem, its cause, the fix and the measurements are in the [load test report](../loadtest/REPORT.md#problem-found-and-fixed-recognition-stopped-for-45-seconds-when-a-worker-stopped).
 
-With a million visits in the database, the dashboard was slow in many places, the audit log grew without end, building the vector index failed, and erasing a person stopped all cameras while it searched. Each problem, its cause, the fix and the measurements are in the [load test report](../loadtest/REPORT.md#a-million-visits-december-2026).
+With a million visits in the database, the dashboard was slow in many places, the audit log grew without end, building the vector index failed, erasing a person stopped all cameras while it searched, matching sometimes named the wrong one of 20,000 people, search by photo missed visits, and ten people using the dashboard made the cameras' results up to a minute late. Each problem, its cause, the fix and the measurements are in the [load test report](../loadtest/REPORT.md#a-million-visits-december-2026).
 
 Found on the way, not by measuring:
 
@@ -738,6 +738,17 @@ Found on the way, not by measuring:
 | ------- | -------- | --- | ---- |
 | An update with new indexes would have stopped the cameras for as long as they take to build: 11 to 23 minutes with a million visits for the vector index that was planned first | The API and the workers start only after `migrate` has finished | Update in two steps: `docker compose run --rm migrate` while the old version works, then `docker compose up -d` ([run in production](how-to/run-in-production.md#keep-it-running)) | Documented; migrations 0008 and 0009 do not lock out the old version, except while `event_people` is filled |
 | The audit log was also how erasure finds a person's photos, so deleting it sooner than the photos would leave photos nobody can find | Two retention settings that depend on each other | Audit rows are kept at least a day longer than photos, whatever `AUDIT_RETENTION_DAYS` says | `tests/unit/test_audit_retention.py` |
+
+Then the live view with five browsers, deleting old unknown visitors, the 6 MB People page and a cold database after a restart: problems 12 to 15 in the [load test report](../loadtest/REPORT.md#fixed-afterwards-live-view-deleting-people-page-cold-start).
+
+Found while fixing those:
+
+| Problem | Root cause | Fix | Test |
+| ------- | -------- | --- | ---- |
+| *History* of a person in the People list sometimes showed an empty Activity list | Clearing the filters and opening the tab each loaded the list at the same time; the second asked for the rows after the first one's | Only the newest load is shown | Checked in a browser with 20,000 people |
+| The person lists of Activity and of adding a face from the live view held all 20,000 people | They were filled from the same full list as the People page | Search by name, 50 at a time; the chosen person stays in the list | Checked in a browser with 20,000 people |
+| Deleting in its own thread made the cameras later than before (25 s instead of 12 s) | It deleted as fast as it could, beside a worker that is close to its limit | It rests as long as each batch took, and deletes nothing while photos are more than 1 s late | `tests/unit/test_audit_retention.py`, load test `delete-strangers` |
+| The Security check failed: Pillow 13.0.0 has a problem reported on 22 December 2026 ([GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)), with no fixed version yet | Its `ImageMath` divide and modulo crash on a crafted image. Pillow only comes with the face model's libraries; neither they nor this project use `ImageMath` | The check skips this one problem, with the reason in `.github/workflows/security.yml`. Remove the skip once a fixed Pillow is out and pinned in `constraints.txt` | `pip-audit` passes with the skip and still finds the problem without it |
 
 ---
 
@@ -802,11 +813,16 @@ Found on the way, not by measuring:
 | 1 | Confirmed photos lost in a power cut | No development mode in production |
 | * | `SIGKILL` in a test broke CI on Windows | Looked up by name, skipped there |
 | * | Dashboard slow with a million visits | Indexes, `event_people`, `event_summary`, shared overview |
+| * | Ten analysts made cameras a minute late | Overview from `event_summary`, not from the events' data |
 | * | Audit log never deleted (0.45 GB a day per camera) | `AUDIT_RETENTION_DAYS`, deleted in rounds |
 | 5 | No vector index; then it missed people and visits | HNSW 400 wide for naming; fingerprints for search by photo |
 | * | Building the index failed: `could not resize shared memory segment` | `shm_size` above `maintenance_work_mem` |
 | 5 | Erasing stopped all cameras while it searched | Searched before the lock |
 | * | An update would stop cameras while indexes are built | `migrate` first, while the old version works |
+| * | Live view with 5 browsers made cameras 14 s late | Shared pictures a second, pause while cameras are late |
+| * | Deleting old unknown visitors made cameras 12 s late | Own thread, small batches by new indexes, waits for the cameras |
+| * | People page sent 6 MB | 100 at a time, search on the server |
+| * | Cameras 13 s late after a restart | `pg_prewarm` and the worker's warm-up |
 
 ---
 

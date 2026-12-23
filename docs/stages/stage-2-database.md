@@ -70,6 +70,8 @@ erDiagram
 | `20261223_0008` | `vector_indexes.py` | A vector index (HNSW) on `identity_embeddings`; indexes for alerts, cameras and deleting old audit rows. Built without blocking (`CONCURRENTLY`) |
 | `20261223_0009` | `event_people.py` | `event_people`, kept up to date by a trigger on `events`, and filled from the events there are |
 | `20261223_0010` | `face_fingerprints_and_visit_counts.py` | `event_face_bits` (a 512-bit fingerprint of each face seen, for search by photo) and `event_summary` (what the overview counts of each event), both kept up to date by triggers and filled from the rows there are; drops the vector index on `event_faces` of an earlier 0008 |
+| `20261223_0011` | `old_unknown_indexes.py` | Two small indexes of unknown visits and faces only, so that deleting them after `UNKNOWN_RETENTION_DAYS` finds the oldest without reading every visit and face. 3 s with a million visits |
+| `20261223_0012` | `warm_up.py` | The extension `pg_prewarm`, with which a starting worker reads what photos need into the database's memory. Skipped with a warning where the database does not allow it |
 
 ```powershell
 .\.venv\Scripts\python -m alembic upgrade head

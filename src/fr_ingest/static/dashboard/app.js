@@ -58,7 +58,7 @@ function detailText(detail) {
   return "";
 }
 
-async function api(path, { method = "GET", body, signingIn = false } = {}) {
+async function api(path, { method = "GET", body, signingIn = false, onHeaders } = {}) {
   const headers = {};
   const token = sessionStorage.getItem(TOKEN_KEY);
   if (token) headers["X-Admin-Token"] = token;
@@ -79,6 +79,7 @@ async function api(path, { method = "GET", body, signingIn = false } = {}) {
     if (answer.status === 403 && detail === "choose a new password first") askNewPassword();
     throw error;
   }
+  if (onHeaders) onHeaders(answer.headers);
   return data;
 }
 
@@ -522,7 +523,7 @@ async function startLive(deviceId) {
   } catch {
     return say("live-status", "The camera could not be opened. Allow it in the browser, and close other programs that use it.", "error");
   }
-  const session = { stream, last: null, timer: 0, rate: 0 };
+  const session = { stream, last: null, timer: 0, rate: 0, id: crypto.randomUUID() };
   live = session;
   $("live-video").srcObject = stream;
   $("live-stage").hidden = false;
@@ -580,15 +581,20 @@ async function liveLoop(session) {
     }
     const form = new FormData();
     form.append("frame", frame.blob, "live.jpg");
+    form.append("viewer", session.id);
     let result;
     try {
       result = await api("/dashboard/api/live", { method: "POST", body: form });
     } catch (error) {
       if (live !== session) return;
       if (error.status === 401) return stopLive();
+      // The cameras come first: while their photos wait, the live view does.
+      const cameras = error.status === 503 && /cameras/.test(error.message);
       const busy = error.status === 503 && /busy/.test(error.message);
-      say("live-status", busy ? "The server is busy; retrying…" : explain(error), busy ? "" : "error");
-      await sleep(busy ? 1000 : 3000);
+      const wait = (Number(error.retryAfter) || (busy || cameras ? 1 : 3)) * 1000;
+      say("live-status", cameras ? "Paused while the cameras catch up; it goes on by itself…"
+        : busy ? "The server is busy; retrying…" : explain(error), busy || cameras ? "" : "error");
+      await sleep(wait);
       continue;
     }
     if (live !== session) return;
@@ -597,7 +603,8 @@ async function liveLoop(session) {
     session.last = { ...frame, faces: result.faces || [] };
     showLive(session, result, took);
     recordLive(session, frame.blob, session.last.faces);
-    await sleep(Math.max(0, LIVE_MIN_GAP_MS - (performance.now() - began)));
+    // Each open live view gets its share of the server's live pictures; the answer says when.
+    await sleep(Math.max(0, LIVE_MIN_GAP_MS - (performance.now() - began), Number(result.next_in_ms) || 0));
   }
 }
 
@@ -705,22 +712,21 @@ async function askToRegister(face, picture = live && live.last) {
   say("live-dialog-message", "");
   const picker = $("live-person");
   picker.replaceChildren(el("option", { value: "" }, "Loading…"));
+  $("live-person-search").value = "";
   document.querySelector(`input[name=live-who][value=${face.matched ? "known" : "new"}]`).checked = true;
   $("live-dialog").showModal();
   (face.matched ? picker : $("live-name")).focus();
   try {
-    const people = await peopleList();
-    picker.replaceChildren(...people.map((person) => {
-      const option = el("option", { value: person.identity_id }, person.display_name);
-      option.selected = person.identity_id === face.identity_id;
-      return option;
-    }));
-    if (!people.length) picker.replaceChildren(el("option", { value: "" }, "No people added yet"));
+    picker.replaceChildren();
+    const found = await fillLivePerson(face.matched ? { identity_id: face.identity_id, display_name: face.display_name } : null);
+    if (found && !found.length && !face.matched) picker.replaceChildren(el("option", { value: "" }, "No people added yet"));
   } catch (error) {
     say("live-dialog-message", explain(error), "error");
   }
 }
 
+const fillLivePerson = personPicker($("live-person"), $("live-person-search"));
+$("live-person-search").addEventListener("input", () => { document.querySelector("input[name=live-who][value=known]").checked = true; });
 $("live-name").addEventListener("input", () => { document.querySelector("input[name=live-who][value=new]").checked = true; });
 $("live-person").addEventListener("change", () => { document.querySelector("input[name=live-who][value=known]").checked = true; });
 $("live-cancel").addEventListener("click", () => $("live-dialog").close());
@@ -751,7 +757,6 @@ $("live-form").addEventListener("submit", async (event) => {
     const result = await api(path, { method: "POST", body: form });
     const who = isNew ? name : picked.textContent;
     $("live-dialog").close();
-    people = null;
     const done = isNew && result.created ? `${who} was added` : `A photo was added to ${who}`;
     if (chosen.eventId) {
       say("event-message", `${done}. They will be identified from now on.`, "success");
@@ -875,62 +880,122 @@ async function uploadPhoto(path, file, fields = {}) {
   return api(path, { method: "POST", body: form });
 }
 
-// Registered people, with their visits; kept until somebody is added or removed.
-let people = null;
+// ---- People ----
 
-async function peopleList() {
-  if (!people) people = await api("/dashboard/api/people");
-  return people;
+// The People table loads this many at a time; lists to choose a person from show this many, and typing
+// a few letters of the name finds the others. With 20,000 people, all of them at once were 6 MB.
+const PEOPLE_PAGE = 100;
+const PICK_MAX = 50;
+
+async function findPeople(search, { limit = PICK_MAX, offset = 0, onHeaders } = {}) {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (search) query.set("search", search);
+  return api(`/dashboard/api/people?${query}`, { onHeaders });
 }
 
-async function loadPeople({ keepMessage = false } = {}) {
-  people = null;
+function later(action, ms = 250) {
+  let timer = 0;
+  return (...args) => { clearTimeout(timer); timer = setTimeout(() => action(...args), ms); };
+}
+
+// A list to choose a person from, narrowed by the text typed in `input`. `first` are options that always
+// come first (such as "Anybody"). What is chosen stays chosen while the list is narrowed.
+function personPicker(select, input, first = []) {
+  let asked = 0;
+  let wanted = null;  // asked for, and not shown yet: a later fill must not lose it
+  async function fill(chosen) {
+    if (chosen) wanted = chosen;
+    const mine = ++asked;
+    const current = select.selectedOptions[0];
+    chosen = wanted || (current && current.value ? { identity_id: current.value, display_name: current.textContent } : null);
+    const found = await findPeople(input.value.trim());
+    if (mine !== asked) return null;
+    wanted = null;
+    const options = found.map((person) => el("option", { value: person.identity_id }, person.display_name));
+    if (chosen && !found.some((person) => person.identity_id === chosen.identity_id)) {
+      options.unshift(el("option", { value: chosen.identity_id }, chosen.display_name));
+    }
+    select.replaceChildren(...first.map(([value, label]) => el("option", { value }, label)), ...options);
+    select.value = chosen ? chosen.identity_id : (first.length ? first[0][0] : (options[0]?.value ?? ""));
+    return found;
+  }
+  input.addEventListener("input", later(() => fill().catch(() => {})));
+  return fill;
+}
+
+let peopleShown = 0;
+let peopleAsked = 0;
+
+async function loadPeople({ keepMessage = false, more = false } = {}) {
+  const mine = ++peopleAsked;
+  const search = $("people-search").value.trim();
   let list;
+  let total = 0;
   try {
-    list = await peopleList();
+    list = await findPeople(search, { limit: PEOPLE_PAGE, offset: more ? peopleShown : 0,
+      onHeaders: (headers) => { total = Number(headers.get("X-Total-Count")) || 0; } });
   } catch (error) {
     return say("people-message", explain(error), "error");
   }
-  if (!list.length) say("people-message", "No people added yet.");
+  if (mine !== peopleAsked) return;  // a newer search answered first
+  const rows = list.map(personRow);
+  if (more) $("people").append(...rows);
+  else $("people").replaceChildren(...rows);
+  peopleShown = (more ? peopleShown : 0) + list.length;
+  const left = total - peopleShown;
+  $("people-more").hidden = left <= 0;
+  $("people-more").textContent = `Show ${Math.min(left, PEOPLE_PAGE)} more`;
+  if (!total) say("people-message", search ? `Nobody's name has “${search}” in it.` : "No people added yet.");
   else if (!keepMessage) say("people-message", "");
-  $("people").replaceChildren(...list.map((person) => {
-    const picker = el("input", { type: "file", accept: "image/*", hidden: "" });
-    picker.addEventListener("change", async () => {
-      const file = picker.files[0];
-      picker.value = "";
-      if (!file) return;
-      say("people-message", `Adding a photo of ${person.display_name}…`);
-      try {
-        const result = await uploadPhoto(`/identities/${person.identity_id}/enroll`, file);
-        say("people-message", `Photo added. ${person.display_name} now has ${result.photo_count ?? "more"} photo${result.photo_count === 1 ? "" : "s"}.`, "success");
-        loadPeople({ keepMessage: true });
-      } catch (error) {
-        say("people-message", explain(error), "error");
-      }
-    });
-    const row = el("tr", { "data-name": person.display_name.toLowerCase() },
-      el("td", {}, el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name))),
-      el("td", {}, groupPicker(person)),
-      el("td", {}, consentChip(person)),
-      el("td", {}, String(person.photos)),
-      el("td", {}, String(person.visits)),
-      timeCell(person.last_seen),
-      timeCell(person.first_seen),
-      timeCell(person.registered_at),
-      el("td", { class: "actions" },
-        el("button", { class: "quiet", onclick: () => showPersonHistory(person) }, "History"),
-        el("button", { class: "quiet", "data-needs": "operator", onclick: () => openConsent(person) }, "Consent"),
-        el("button", { class: "quiet", "data-needs": "operator", onclick: () => picker.click() }, "Add photo"),
-        el("button", { class: "quiet", "data-needs": "admin", onclick: () => askToRemove(person) }, "Remove"),
-        picker));
-    return row;
-  }));
-  filterPeople();
-  const missing = list.filter((person) => !person.consent || person.consent.action !== "given").length;
-  $("consent-missing").hidden = !missing || !can("operator");
-  $("consent-missing").textContent = missing === 1
+  $("people-count").textContent = total ? `${peopleShown.toLocaleString()} of ${total.toLocaleString()}` : "";
+  if (!more) showConsentMissing();
+}
+
+async function showConsentMissing() {
+  const note = $("consent-missing");
+  if (!can("operator")) return void (note.hidden = true);
+  let missing = 0;
+  try {
+    missing = (await api("/dashboard/api/people/consent-missing")).missing;
+  } catch {
+    return;
+  }
+  note.hidden = !missing;
+  note.textContent = missing === 1
     ? "1 person has no consent recorded. Record it with Consent in their row."
-    : `${missing} people have no consent recorded. Record it with Consent in their row.`;
+    : `${missing.toLocaleString()} people have no consent recorded. Record it with Consent in their row.`;
+}
+
+function personRow(person) {
+  const picker = el("input", { type: "file", accept: "image/*", hidden: "" });
+  picker.addEventListener("change", async () => {
+    const file = picker.files[0];
+    picker.value = "";
+    if (!file) return;
+    say("people-message", `Adding a photo of ${person.display_name}…`);
+    try {
+      const result = await uploadPhoto(`/identities/${person.identity_id}/enroll`, file);
+      say("people-message", `Photo added. ${person.display_name} now has ${result.photo_count ?? "more"} photo${result.photo_count === 1 ? "" : "s"}.`, "success");
+      loadPeople({ keepMessage: true });
+    } catch (error) {
+      say("people-message", explain(error), "error");
+    }
+  });
+  return el("tr", {},
+    el("td", {}, el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name))),
+    el("td", {}, groupPicker(person)),
+    el("td", {}, consentChip(person)),
+    el("td", {}, String(person.photos)),
+    el("td", {}, String(person.visits)),
+    timeCell(person.last_seen),
+    timeCell(person.first_seen),
+    timeCell(person.registered_at),
+    el("td", { class: "actions" },
+      el("button", { class: "quiet", onclick: () => showPersonHistory(person) }, "History"),
+      el("button", { class: "quiet", "data-needs": "operator", onclick: () => openConsent(person) }, "Consent"),
+      el("button", { class: "quiet", "data-needs": "operator", onclick: () => picker.click() }, "Add photo"),
+      el("button", { class: "quiet", "data-needs": "admin", onclick: () => askToRemove(person) }, "Remove"),
+      picker));
 }
 
 const CONSENT_METHODS = { written: "Signed a form", digital: "Agreed online", verbal: "Said so", other: "Another way" };
@@ -1044,19 +1109,12 @@ $("import-form").addEventListener("submit", async (event) => {
   }
 });
 
-function filterPeople() {
-  const wanted = $("people-search").value.trim().toLowerCase();
-  for (const row of $("people").children) row.hidden = Boolean(wanted) && !row.dataset.name.includes(wanted);
-}
-
-$("people-search").addEventListener("input", filterPeople);
+$("people-search").addEventListener("input", later(() => loadPeople()));
+$("people-more").addEventListener("click", () => loadPeople({ more: true }));
 
 function showPersonHistory(person) {
   $("history-filters").reset();
-  fillFilterChoices().then(() => {
-    $("filter-person").value = person.identity_id;
-    openTab("history");
-  });
+  fillFilterPeople(person).then(() => openTab("history"), (error) => say("people-message", explain(error), "error"));
 }
 
 function askToRemove(person) {
@@ -1323,7 +1381,6 @@ async function markWrong(row, person) {
   try {
     const changed = await api(`/dashboard/api/events/${row.event_id}/wrong/${person.identity_id}`, { method });
     Object.assign(row, changed);
-    people = null;
     showEventText(row);
     say("event-message", person.rejected ? `Undone.` : `Corrected. This visit no longer counts for ${person.display_name}.`, "success");
     listsChanged = true;
@@ -1479,15 +1536,14 @@ window.addEventListener("resize", () => { if (currentTab === "home" && lastHours
 const PAGE = 50;
 let historyShown = 0;
 
+const fillFilterPeople = personPicker($("filter-person"), $("filter-person-search"), [["", "Anybody"]]);
+
 async function fillFilterChoices() {
-  const [list, cameras] = await Promise.all([peopleList(), api("/dashboard/api/cameras")]);
-  const keep = (select, options) => {
-    const before = select.value;
-    select.replaceChildren(select.options[0], ...options);
-    select.value = [...select.options].some((o) => o.value === before) ? before : "";
-  };
-  keep($("filter-person"), list.map((p) => el("option", { value: p.identity_id }, p.display_name)));
-  keep($("filter-camera"), cameras.map((name) => el("option", { value: name }, name)));
+  const [, cameras] = await Promise.all([fillFilterPeople(), api("/dashboard/api/cameras")]);
+  const select = $("filter-camera");
+  const before = select.value;
+  select.replaceChildren(select.options[0], ...cameras.map((name) => el("option", { value: name }, name)));
+  select.value = [...select.options].some((o) => o.value === before) ? before : "";
 }
 
 function historyQuery() {
@@ -1506,33 +1562,42 @@ function historyQuery() {
   return query;
 }
 
+// Several loads can overlap (clearing the filters and opening the tab both load): only the newest is shown.
+let historyAsked = 0;
+
 async function loadHistory({ more = false } = {}) {
+  const mine = ++historyAsked;
   if (!more) {
-    historyShown = 0;
     try {
       await fillFilterChoices();
     } catch (error) {
-      return say("history-message", explain(error), "error");
+      if (mine === historyAsked) say("history-message", explain(error), "error");
+      return;
     }
   }
+  if (mine !== historyAsked) return;
+  const offset = more ? historyShown : 0;
   const query = historyQuery();
   query.set("limit", String(PAGE));
-  query.set("offset", String(historyShown));
+  query.set("offset", String(offset));
   let rows;
   try {
     rows = await api(`/dashboard/api/events?${query}`);
   } catch (error) {
-    return say("history-message", explain(error), "error");
+    if (mine === historyAsked) say("history-message", explain(error), "error");
+    return;
   }
+  if (mine !== historyAsked) return;
   const cards = rows.map(eventCard);
   if (more) $("history").append(...cards);
   else $("history").replaceChildren(...cards);
-  historyShown += rows.length;
+  historyShown = offset + rows.length;
   say("history-message", historyShown ? "" : "Nothing found.");
   $("history-more").hidden = rows.length < PAGE;
 }
 
-$("history-filters").addEventListener("change", () => loadHistory());
+// Typing a name only narrows the list of people; choosing one of them changes what is shown.
+$("history-filters").addEventListener("change", (event) => { if (event.target.id !== "filter-person-search") loadHistory(); });
 $("history-filters").addEventListener("reset", () => setTimeout(() => loadHistory()));
 $("history-refresh").addEventListener("click", () => loadHistory());
 $("history-more").addEventListener("click", () => loadHistory({ more: true }));

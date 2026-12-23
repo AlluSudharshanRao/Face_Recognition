@@ -300,7 +300,8 @@ class Analyst(Client):
             ("activity: cameras list", lambda: self.get("/dashboard/api/cameras")),
             ("a visit", lambda: self.get(f"/dashboard/api/events/{random.choice(events)}")),
             ("overview: 7 days", lambda: self.get("/dashboard/api/overview", since=week, hours=168)),
-            ("people page", lambda: self.get("/dashboard/api/people")),
+            ("people page", lambda: self.get("/dashboard/api/people", limit=100)),
+            ("people: search a name", lambda: self.get("/dashboard/api/people", limit=50, search=f"made-up {random.randint(1, 20000)}")),
             ("download: last day", lambda: self.get("/dashboard/api/events.csv", since=day)),
             ("access record", lambda: self.get("/dashboard/api/access-log", limit=100)),
             ("search by photo", lambda: self.client.post("/dashboard/api/search", headers=ADMIN, name="search by photo",
@@ -333,16 +334,25 @@ class SignIn(Client):
 
 
 class LiveViewer(Client):
-    """A browser on the live view: the next picture 120 ms after each answer, as the page sends them."""
+    """A browser on the live view, as the page sends pictures: the next one when the answer says (its share of
+    the live pictures a second, at least 120 ms later), or after Retry-After when it is told to wait."""
 
     def work(self) -> None:
         pool = photos("single")
+        viewer = uuid.uuid4().hex
         while time.time() < self.until:
+            began = time.time()
+            wait = 0.12
             with self.client.post("/dashboard/api/live", headers=ADMIN, name="live picture", catch_response=True,
+                                  data={"viewer": viewer},
                                   files={"frame": ("p.jpg", DATA[random.choice(pool)], "image/jpeg")}) as answer:
                 if answer.status_code == 503:
-                    answer.success()  # the page shows "busy" and sends the next one
-                    self.note(kind="live busy")
+                    answer.success()  # the page says so and sends the next one later
+                    self.note(kind="live paused" if "cameras" in answer.text else "live busy")
+                    wait = float(answer.headers.get("Retry-After") or 1)
                 elif answer.status_code != 200:
                     answer.failure(f"HTTP {answer.status_code}")
-            gevent.sleep(0.12)
+                else:
+                    self.note(kind="live answered")
+                    wait = max(0.12 - (time.time() - began), answer.json().get("next_in_ms", 0) / 1000)
+            gevent.sleep(max(0.0, wait))
