@@ -136,7 +136,8 @@ def test_old_unknown_faces_of_visits_that_stay_go_a_batch_at_a_time(monkeypatch:
 
 def test_a_starting_worker_warms_up_the_database() -> None:
     done = warm_up(session_scope)
-    assert done["warmed"] is True and done["mb"] > 0
+    # Pages of 8 kB: a small test database can be well under 1 MB, but every index has some.
+    assert done["warmed"] is True and done["pages"] > 0 and done["mb"] == round(done["pages"] * 8192 / 1e6)
     with session_scope() as session:
         # Every name on the list is one the schema has: a renamed index would silently not be warmed.
         missing = [name for name, _mode in RELATIONS

@@ -60,5 +60,5 @@ def warm_up(session_scope: Any, relations: tuple[tuple[str, str], ...] = RELATIO
         return {"warmed": False}
     seconds = round(time.monotonic() - started, 2)
     megabytes = round(pages * 8192 / 1e6)
-    logger.info("database warmed up", extra={"warm_up_mb": megabytes, "warm_up_seconds": seconds})
-    return {"warmed": True, "mb": megabytes, "seconds": seconds}
+    logger.info("database warmed up", extra={"warm_up_pages": pages, "warm_up_mb": megabytes, "warm_up_seconds": seconds})
+    return {"warmed": True, "pages": pages, "mb": megabytes, "seconds": seconds}
