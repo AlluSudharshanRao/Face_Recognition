@@ -75,6 +75,13 @@ Full specification: **[Feedback and retraining (planned)](future/feedback-and-re
 
 Full specification: **[Multi-identity video](future/multi-identity-video.md)**.
 
+### Next to do: times on screen
+
+| To do | Detail |
+| ----- | ------ |
+| Check a correction made from Search by photo | Fixed by reading the code, not yet tried in the browser: the test visits have no known person to correct. With a visit that names a known person, search by a photo of them, open the visit from the result, mark *Not …*, close it: the result must still show the times and faces of the face searched for, and its frames must say *frame n of N*. |
+| Visits open while upgrading to the times | A visit still in progress when the worker first runs with the times kept (migration 20261224_0013) has no sightings for its earlier frames, so its times count from its first frame after the restart. One-off. Better: mark such a visit's times as partial (for example `times_from_frame` in the event) and say so on the page, instead of showing times that start late. |
+
 ## Liveness detection (planned)
 
 A photo of a registered person is recognised as that person, so a match must not unlock anything. Detecting this needs an extra model, which has not been downloaded.

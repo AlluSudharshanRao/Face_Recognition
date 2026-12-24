@@ -782,21 +782,202 @@ function personLine(entry, possible) {
   return el("li", { class: possible ? "unknown" : "known" }, ...parts);
 }
 
+// A time into a clip: 0:03.5, 1:12.0.
+function clock(ms) {
+  const tenths = Math.round(Math.max(0, ms) / 100);
+  const minutes = Math.floor(tenths / 600);
+  return `${minutes}:${((tenths - minutes * 600) / 10).toFixed(1).padStart(4, "0")}`;
+}
+
+// 6: a face of a list is fetched when it comes near the screen, not all at once: a search can list hundreds.
+const faceLoader = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    faceLoader.unobserve(entry.target);
+    entry.target.loadFace?.();
+  }
+}, { rootMargin: "300px" }) : null;
+
+// Puts the face at ``path`` in place of ``holder`` once it is near the screen, if ``current()`` still says so.
+function loadFace(holder, path, alt, current, urls) {
+  holder.loadFace = () => apiBlob(path).then((blob) => {
+    if (!current()) return;
+    const url = URL.createObjectURL(blob);
+    urls().push(url);
+    holder.replaceWith(el("img", { src: url, alt }));
+  }, (error) => { holder.textContent = error.status === 404 ? "Photo deleted" : "Not shown"; });
+  if (faceLoader) faceLoader.observe(holder); else holder.loadFace();
+}
+
+function stretchText(segment) {
+  return segment.end_ms > segment.start_ms ? `${clock(segment.start_ms)}–${clock(segment.end_ms)}` : clock(segment.start_ms);
+}
+
+// The faces of the video's result, cut out of its frames; dropped with the result.
+let videoUrls = [];
+let videoShown = null;
+
+function forgetVideoPictures() {
+  for (const url of videoUrls) URL.revokeObjectURL(url);
+  videoUrls = [];
+}
+
+// The people of a video, from their tracks: each known person once (they may have left and come back),
+// each unknown person on their own, numbered in the order they appeared.
+function videoPeople(visit) {
+  const tracks = visit.appearances || [];
+  const people = [];
+  for (const entry of visit.identities || []) {
+    const own = tracks.filter((t) => t.confirmed && t.identity_id === entry.identity_id);
+    if (own.length) people.push({ kind: "known", name: entry.display_name || "Known person", entry, tracks: own });
+  }
+  const strangers = tracks.filter((t) => !t.confirmed).sort((a, b) => a.first_ms - b.first_ms);
+  strangers.forEach((track, i) => people.push({
+    kind: "unknown",
+    name: strangers.length === 1 ? "Unknown person" : `Unknown person ${i + 1}`,
+    possibly: track.identity_id ? track.display_name || "a known person" : null,
+    tracks: [track],
+  }));
+  for (const person of people) {
+    person.sightings = person.tracks.flatMap((t) => t.sightings.map((s) => ({ ...s, track_id: t.track_id })))
+      .sort((a, b) => a.offset_ms - b.offset_ms);
+    person.segments = person.tracks.flatMap((t) => t.segments.map((g) => ({ ...g, track_id: t.track_id })))
+      .sort((a, b) => a.start_ms - b.start_ms);
+  }
+  return people;
+}
+
+// The sighting to show for a stretch: the best match, else a clear face, else its middle.
+function bestSighting(person, segment) {
+  const within = person.sightings.filter((s) => s.track_id === segment.track_id &&
+    s.frame >= segment.first_frame && s.frame <= segment.last_frame);
+  const scored = within.filter((s) => typeof s.similarity === "number");
+  if (scored.length) return scored.reduce((a, b) => (b.similarity > a.similarity ? b : a));
+  const clear = within.filter((s) => s.clear);
+  const pool = clear.length ? clear : within;
+  return pool[Math.floor(pool.length / 2)];
+}
+
+const MAX_SNAPSHOTS = 8;
+
+function seenLine(visit, clip, person, people) {
+  const length = Math.max(clip.duration_seconds * 1000, ...person.sightings.map((s) => s.offset_ms), 1);
+  const show = (sighting, button) => showMoment(visit, people, person, sighting, button);
+
+  const head = el("div", { class: "seen-head" }, el("strong", {}, person.name));
+  if (person.entry?.max_similarity != null) head.append(el("span", { class: "detail" }, `best match ${percent(person.entry.max_similarity)}`));
+  if (person.possibly) head.append(el("span", { class: "detail" }, `possibly ${person.possibly}`));
+  head.append(el("span", { class: "detail" }, `in ${person.sightings.length} frame${person.sightings.length === 1 ? "" : "s"}, ` +
+    `first at ${clock(person.sightings[0].offset_ms)}, last at ${clock(person.sightings.at(-1).offset_ms)}`));
+
+  const timeline = el("div", { class: "timeline", role: "group", "aria-label": `When ${person.name} is on screen` });
+  const moments = el("div", { class: "moments" });
+  const snaps = el("div", { class: "snaps" });
+  // Each frame stands for the time until the next one was taken.
+  const step = (clip.sampled_every_seconds || 0.5) * 1000;
+  person.segments.forEach((segment, i) => {
+    const best = bestSighting(person, segment);
+    if (!best) return;
+    const left = (segment.start_ms / length) * 100;
+    const width = Math.min(100 - left, ((segment.end_ms - segment.start_ms + step) / length) * 100);
+    const words = `${person.name} at ${stretchText(segment)}`;
+    const bar = el("button", { title: words, "aria-label": words, onclick: (event) => show(best, event.currentTarget) });
+    // Through the style object: the page's security policy refuses style attributes.
+    bar.style.left = `${left}%`;
+    bar.style.width = `${width}%`;
+    timeline.append(bar);
+    moments.append(el("button", { class: "quiet", "aria-label": `Show ${words}`, onclick: (event) => show(best, event.currentTarget) },
+      stretchText(segment)));
+    if (i < MAX_SNAPSHOTS) snaps.append(snapshot(visit, person, best, show));
+  });
+  const times = person.segments.length;
+  const parts = [head, timeline, el("div", { class: "detail" }, `On screen ${times} time${times === 1 ? "" : "s"}:`), moments, snaps];
+  if (times > MAX_SNAPSHOTS) {
+    parts.push(el("span", { class: "detail" }, `Faces of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
+  }
+  return el("li", { class: `${person.kind} seen`, "data-tracks": person.tracks.map((t) => t.track_id).join(" ") }, ...parts);
+}
+
+function snapshot(visit, person, sighting, show) {
+  const holder = el("span", { class: "missing" }, "…");
+  const button = el("button", { title: `${person.name} at ${clock(sighting.offset_ms)}`, onclick: () => show(sighting, button) },
+    holder, el("span", { class: "when" }, clock(sighting.offset_ms)));
+  const shownFor = videoShown;
+  loadFace(holder, `/dashboard/api/events/${visit.event_id}/frames/${sighting.frame}/photo?track=${encodeURIComponent(sighting.track_id)}`,
+    `${person.name} at ${clock(sighting.offset_ms)}`, () => videoShown === shownFor, () => videoUrls);
+  return button;
+}
+
+// One moment of the video: the frame with a box on everybody in it, and the video moved there.
+let momentClicks = 0;  // the frame of the latest click is the one shown, whichever arrives first
+
+async function showMoment(visit, people, person, sighting, button) {
+  const click = ++momentClicks;
+  for (const chosen of document.querySelectorAll("#video-people .chosen, #video-found .chosen")) chosen.classList.remove("chosen");
+  button?.classList.add("chosen");
+  const preview = $("video-preview");
+  if (!preview.hidden && Number.isFinite(preview.duration)) {
+    preview.pause();
+    preview.currentTime = Math.min(preview.duration, sighting.offset_ms / 1000);
+  }
+  const figure = $("video-moment");
+  const caption = $("video-moment-caption");
+  figure.hidden = false;
+  const match = typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "";
+  const words = `${clock(sighting.offset_ms)} into the video · frame ${sighting.frame + 1} of ${visit.frame_count} · ${person.name}${match}`;
+  caption.textContent = "Loading the frame…";
+  const shownFor = videoShown;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${visit.event_id}/frames/${sighting.frame}/photo`));
+  } catch (error) {
+    if (click === momentClicks) caption.textContent = `${words}. ${error instanceof ApiError ? explain(error) : "This frame cannot be shown."}`;
+    return;
+  }
+  if (videoShown !== shownFor || click !== momentClicks) return;
+  const faces = people.flatMap((someone) => someone.sightings.filter((s) => s.frame === sighting.frame).map((s) => ({
+    bbox: s.bbox, matched: someone.kind === "known", clear: s.clear,
+    display_name: someone.name, similarity: someone.kind === "known" ? s.similarity : null, label: someone.name,
+  })));
+  const canvas = $("video-moment-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  drawBoxes(g, bitmap.width, bitmap.height, faces, (face) => face.label);
+  caption.textContent = words;
+  figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// The video last checked, for comparing it with the reference photos again.
+let lastVideo = null;
+
 function showVideoResult(visit, clip, started) {
-  const people = [
-    ...(visit.identities || []).map((entry) => personLine(entry, false)),
-    ...(visit.possible_identities || []).map((entry) => personLine(entry, true)),
-  ];
+  const people = videoPeople(visit);
+  lastVideo = { visit, clip, people };
+  $("video-found-box").hidden = true;
+  updateRefButtons();
+  const lines = people.map((person) => seenLine(visit, clip, person, people));
+  if (!people.length) {
+    // A visit saved before the times were kept: only who, and how often.
+    lines.push(...(visit.identities || []).map((entry) => personLine(entry, false)));
+  }
+  const shownTracks = new Set(people.flatMap((p) => p.tracks.map((t) => t.identity_id)));
+  lines.push(...(visit.possible_identities || []).filter((e) => !shownTracks.has(e.identity_id)).map((e) => personLine(e, true)));
   const strangers = visit.unknown_track_count || 0;
-  if (strangers) {
-    people.push(el("li", { class: "unknown" }, el("strong", {}, `${strangers} unknown ${strangers === 1 ? "person" : "people"}`),
+  if (strangers && !people.some((p) => p.kind === "unknown")) {
+    lines.push(el("li", { class: "unknown" }, el("strong", {}, `${strangers} unknown ${strangers === 1 ? "person" : "people"}`),
       el("span", { class: "detail" }, `at most ${visit.max_unknowns_in_one_frame || strangers} in one photo`)));
   }
   if (visit.unclear_face_sightings) {
-    people.push(el("li", { class: "unclear" }, el("strong", {}, `${visit.unclear_face_sightings} unclear face${visit.unclear_face_sightings === 1 ? "" : "s"}`),
+    lines.push(el("li", { class: "unclear" }, el("strong", {}, `${visit.unclear_face_sightings} unclear face${visit.unclear_face_sightings === 1 ? "" : "s"}`),
       el("span", { class: "detail" }, "too small, blurred or turned away")));
   }
-  $("video-people").replaceChildren(...people);
+  $("video-people").replaceChildren(...lines);
+  const hint = $("video-hint");
+  hint.hidden = !people.length;
+  hint.textContent = `The bars show when each person is on screen. Click a bar, a time or a face to see that frame and move the video there. ` +
+    `One frame was checked every ${clip.sampled_every_seconds} s, so times are to within ${clip.sampled_every_seconds} s.`;
   const found = (visit.identities || []).length;
   say("video-status", visit.summary ? "Seen: " + visit.summary.replace(/\bunknowns\b/g, "unknown people") : (found ? "Done." : "No known person in this video."), found ? "success" : "");
   const timing = $("video-timing");
@@ -804,9 +985,161 @@ function showVideoResult(visit, clip, started) {
     ` (upload ${seconds(clip.timing_ms.upload)}, ${clip.frame_count} frames from ${clip.duration_seconds} s of video)`);
 }
 
+// ---- People to look for in a video ----
+
+const MAX_REF_PHOTOS = 20;
+const refPeople = [];
+
+function refPhotoCount() {
+  return refPeople.reduce((sum, person) => sum + person.photos.length, 0);
+}
+
+function refLabel(person) {
+  return person.name.value.trim() || `Person ${refPeople.indexOf(person) + 1}`;
+}
+
+function updateRefButtons() {
+  const compare = $("video-ref-compare");
+  compare.hidden = !lastVideo || !refPhotoCount();
+  for (const person of refPeople) person.name.placeholder = `Person ${refPeople.indexOf(person) + 1}`;
+}
+
+function addRefPerson() {
+  const person = { photos: [] };
+  person.name = el("input", { type: "text", maxlength: "100", "aria-label": "Name of the person to look for", autocomplete: "off" });
+  person.strip = el("div", { class: "ref-photos" });
+  const input = el("input", { type: "file", accept: "image/jpeg,image/png", multiple: "", hidden: "" });
+  input.addEventListener("change", async () => {
+    const files = [...input.files];
+    input.value = "";
+    await addRefPhotos(person, files);
+  });
+  const remove = el("button", { type: "button", class: "quiet remove" }, "Remove");
+  person.row = el("div", { class: "ref-person" }, person.name,
+    el("label", { class: "button" }, "Add photos", input), person.strip, remove);
+  remove.addEventListener("click", () => {
+    for (const photo of person.photos) URL.revokeObjectURL(photo.url);
+    refPeople.splice(refPeople.indexOf(person), 1);
+    person.row.remove();
+    if (!refPeople.length) addRefPerson();
+    updateRefButtons();
+  });
+  refPeople.push(person);
+  $("video-refs").append(person.row);
+  updateRefButtons();
+  return person;
+}
+
+async function addRefPhotos(person, files) {
+  for (const file of files) {
+    if (refPhotoCount() >= MAX_REF_PHOTOS) {
+      say("video-ref-message", `At most ${MAX_REF_PHOTOS} photos in all.`, "error");
+      break;
+    }
+    let prepared;
+    try {
+      prepared = await toJpeg(file);
+    } catch {
+      say("video-ref-message", `${file.name} cannot be opened as a photo.`, "error");
+      continue;
+    }
+    const photo = { blob: prepared.blob, name: file.name || "photo.jpg", url: URL.createObjectURL(prepared.blob) };
+    const remove = el("button", { type: "button", title: "Take this photo out", "aria-label": `Take ${photo.name} out` }, "×");
+    const figure = el("figure", {}, el("img", { src: photo.url, alt: photo.name }), remove);
+    remove.addEventListener("click", () => {
+      person.photos.splice(person.photos.indexOf(photo), 1);
+      URL.revokeObjectURL(photo.url);
+      figure.remove();
+      updateRefButtons();
+    });
+    person.photos.push(photo);
+    person.strip.append(figure);
+  }
+  updateRefButtons();
+}
+
+$("video-ref-add").addEventListener("click", () => addRefPerson().name.focus());
+$("video-ref-compare").addEventListener("click", () => compareWithRefs());
+addRefPerson();
+
+let comparisons = 0;  // only the answer to the latest comparison is shown
+
+async function compareWithRefs() {
+  const video = lastVideo;
+  if (!video || !video.visit.event_id) return;
+  const mine = ++comparisons;
+  const form = new FormData();
+  for (const person of refPeople) {
+    for (const photo of person.photos) {
+      form.append("photos", photo.blob, photo.name);
+      form.append("labels", refLabel(person));
+    }
+  }
+  say("video-ref-message", "Comparing your photos with the people in the video…");
+  let answer;
+  try {
+    answer = await api(`/dashboard/api/events/${video.visit.event_id}/compare`, { method: "POST", body: form });
+  } catch (error) {
+    if (mine === comparisons && lastVideo === video) say("video-ref-message", explain(error), "error");
+    return;
+  }
+  if (lastVideo !== video || mine !== comparisons) return;  // another video, or newer photos, meanwhile
+  showRefMatches(video, answer);
+  const found = answer.people.filter((p) => p.matches.some((m) => m.likely)).length;
+  say("video-ref-message", `Done: ${found} of ${answer.people.length} ${answer.people.length === 1 ? "person" : "people"} found in the video.`,
+    found ? "success" : "");
+}
+
+// Who in the video each person to look for is: marked on their rows, and listed above them.
+function showRefMatches(video, answer) {
+  const rows = [...document.querySelectorAll("#video-people li.seen")];
+  for (const chip of document.querySelectorAll("#video-people .chip.ref")) chip.remove();
+  const rowOf = (trackId) => rows.find((row) => row.dataset.tracks.split(" ").includes(trackId));
+  const personOf = (trackId) => video.people.find((p) => p.tracks.some((t) => t.track_id === trackId));
+  const lines = answer.people.map((wanted) => {
+    const unused = wanted.photos.filter((photo) => !photo.used);
+    const notes = wanted.photos.filter((photo) => photo.used && photo.problem);
+    const likely = wanted.matches.filter((m) => m.likely);
+    const shown = likely.length ? likely : wanted.matches.slice(0, 1);
+    const parts = [el("div", { class: "seen-head" }, el("strong", {}, wanted.label),
+      el("span", { class: "detail" }, `${wanted.photos.length - unused.length} of ${wanted.photos.length} photo${wanted.photos.length === 1 ? "" : "s"} used`))];
+    if (!shown.length) parts.push(el("span", { class: "detail" }, "Not found in this video."));
+    for (const found of shown) {
+      const person = personOf(found.track_id);
+      const row = rowOf(found.track_id);
+      if (!person) continue;
+      const words = found.likely ? `Matches your photos of ${wanted.label}` : `Possibly ${wanted.label}`;
+      row?.querySelector(".seen-head")?.append(el("span", { class: `chip ref ${found.likely ? "" : "possible"}` },
+        `${words} · ${percent(found.similarity)}`));
+      const moments = el("div", { class: "moments" });
+      for (const segment of person.segments) {
+        const best = bestSighting(person, segment);
+        if (!best) continue;
+        const time = el("button", { class: "quiet", "aria-label": `Show ${wanted.label} at ${stretchText(segment)}` }, stretchText(segment));
+        time.addEventListener("click", () => showMoment(video.visit, video.people, person, best, time));
+        moments.append(time);
+      }
+      parts.push(el("span", { class: "detail" },
+        `${found.likely ? "Found" : "Possibly"}: ${person.name}, ${percent(found.similarity)} alike · on screen ${person.segments.length} time${person.segments.length === 1 ? "" : "s"}:`),
+        moments);
+    }
+    for (const photo of unused) parts.push(el("span", { class: "detail" }, `${photo.file}: ${photo.problem}.`));
+    for (const photo of notes) parts.push(el("span", { class: "detail" }, `${photo.file}: ${photo.problem}.`));
+    return el("li", { class: likely.length ? "known" : (shown.length ? "unclear" : "") }, ...parts);
+  });
+  $("video-found").replaceChildren(...lines);
+  $("video-found-box").hidden = false;
+}
+
 async function tryVideo(file) {
+  const mine = videoShown = {};
+  lastVideo = null;
+  updateRefButtons();
+  forgetVideoPictures();
   $("video-result").hidden = false;
   $("video-people").replaceChildren();
+  $("video-moment").hidden = true;
+  $("video-hint").hidden = true;
   $("video-timing").textContent = "";
   $("video-raw").textContent = "";
   const preview = $("video-preview");
@@ -824,8 +1157,10 @@ async function tryVideo(file) {
   try {
     clip = await api("/dashboard/api/video", { method: "POST", body: form });
   } catch (error) {
-    return say("video-status", explain(error), "error");
+    if (videoShown === mine) say("video-status", explain(error), "error");
+    return;
   }
+  if (videoShown !== mine) return;  // another video was chosen while this one was sent
   progress.hidden = false;
   progress.max = clip.frame_count;
   progress.value = 0;
@@ -837,16 +1172,20 @@ async function tryVideo(file) {
     try {
       visit = await api(`/dashboard/api/video/${encodeURIComponent(clip.visit_id)}?request_id=${encodeURIComponent(clip.request_ids[0])}`);
     } catch (error) {
-      return say("video-status", explain(error), "error");
+      if (videoShown === mine) say("video-status", explain(error), "error");
+      return;
     }
+    if (videoShown !== mine) return;  // another video was chosen meanwhile
     if (visit.status === "finalized") {
       progress.hidden = true;
       $("video-raw").textContent = JSON.stringify({ ...clip, ...visit }, null, 2);
-      return showVideoResult(visit, clip, started);
+      showVideoResult(visit, clip, started);
+      if (refPhotoCount()) compareWithRefs();
+      return;
     }
     progress.value = visit.frames_done || 0;
   }
-  say("video-status", "No result after 10 minutes. Check the system status at the top.", "error");
+  if (videoShown === mine) say("video-status", "No result after 10 minutes. Check the system status at the top.", "error");
 }
 
 $("video-file").addEventListener("change", (event) => {
@@ -1295,6 +1634,18 @@ let shown = null; // the event in the window
 
 async function openEvent(row) {
   shown = row;
+  forgetEventPictures();
+  $("event-seen").hidden = true;
+  $("event-moment").hidden = true;
+  if (Array.isArray(row.visitSeen)) {
+    showEventSeen(row);
+  } else if (row.kind === "visit") {
+    // The list has no times; the visit's own answer has. (A search result's ``seen`` is only the face searched for.)
+    api(`/dashboard/api/events/${row.event_id}`).then((detail) => {
+      row.visitSeen = detail.seen || [];
+      if (shown === row) showEventSeen(row);
+    }, () => { /* the visit still shows without its times */ });
+  }
   const dialog = $("event-dialog");
   $("event-compare").hidden = true;
   $("event-compare").replaceChildren();
@@ -1316,6 +1667,110 @@ async function openEvent(row) {
   canvas.height = bitmap.height;
   canvas.getContext("2d").drawImage(bitmap, 0, 0);
   showEventFaces(row.event_id, bitmap);
+}
+
+// ---- When each person of a visit was seen ----
+
+let eventUrls = [];
+
+function forgetEventPictures() {
+  for (const url of eventUrls) URL.revokeObjectURL(url);
+  eventUrls = [];
+}
+
+// Who a track is, as the visit's people say now: a name corrected with "Not …" is no longer theirs.
+function trackPerson(row, times, strangerNumber) {
+  const person = times.identity_id ? row.people.find((p) => p.identity_id === times.identity_id) : null;
+  if (person && !person.rejected) return { name: person.display_name || "A removed person", known: true };
+  if (person) return { name: `Not ${person.display_name || "a removed person"}`, known: false };
+  return { name: strangerNumber ? `Unknown person ${strangerNumber}` : "Unknown person", known: false };
+}
+
+// Set each time the times are shown: a face still on its way from an earlier showing is dropped.
+let eventSeenShown = null;
+
+function showEventSeen(row) {
+  eventSeenShown = {};
+  const seen = row.visitSeen || [];
+  const box = $("event-seen");
+  // A single photo, or a visit from before times were kept, has nothing to show here.
+  box.hidden = !seen.length || !seen.some((times) => (times.visit_frames || 0) > 1);
+  if (box.hidden) return;
+  const strangers = seen.filter((times) => !times.identity_id);
+  const length = Math.max(1, ...seen.map((times) => times.last_ms));
+  const frames = seen[0].visit_frames;
+  $("event-seen-hint").textContent = `Times from the visit's first photo; the visit has ${frames} photo${frames === 1 ? "" : "s"}, ` +
+    `${clock(length)} from first to last. Click a bar, a time or a face to see that photo.`;
+  $("event-seen-people").replaceChildren(...seen.map((times) => {
+    const number = strangers.length > 1 ? strangers.indexOf(times) + 1 : 0;
+    return eventSeenLine(row, times, trackPerson(row, times, number), length);
+  }));
+}
+
+function eventSeenLine(row, times, person, length) {
+  const segments = times.segments.filter((segment) => segment.best);
+  const head = el("div", { class: "seen-head" }, el("strong", {}, person.name),
+    el("span", { class: "detail" }, `in ${times.frames} photo${times.frames === 1 ? "" : "s"}, ` +
+      `first at ${clock(times.first_ms)}, last at ${clock(times.last_ms)}`));
+  const timeline = el("div", { class: "timeline", role: "group", "aria-label": `When ${person.name} is seen` });
+  const moments = el("div", { class: "moments" });
+  const snaps = el("div", { class: "snaps" });
+  // A stretch of one photo still gets a visible mark.
+  const least = Math.max(length / 100, 1);
+  segments.forEach((segment, i) => {
+    const words = `${person.name} at ${stretchText(segment)}`;
+    const show = (button) => showEventMoment(row, times, person, segment.best, button);
+    const bar = el("button", { title: words, "aria-label": words });
+    bar.style.left = `${(segment.start_ms / (length + least)) * 100}%`;
+    bar.style.width = `${(Math.max(least, segment.end_ms - segment.start_ms) / (length + least)) * 100}%`;
+    bar.addEventListener("click", () => show(bar));
+    timeline.append(bar);
+    const time = el("button", { class: "quiet", "aria-label": `Show ${words}` }, stretchText(segment));
+    time.addEventListener("click", () => show(time));
+    moments.append(time);
+    if (i >= MAX_SNAPSHOTS) return;
+    const holder = el("span", { class: "missing" }, "…");
+    const face = el("button", { title: words }, holder, el("span", { class: "when" }, clock(segment.best.offset_ms)));
+    face.addEventListener("click", () => show(face));
+    snaps.append(face);
+    const mine = eventSeenShown;
+    loadFace(holder, `/dashboard/api/events/${row.event_id}/frames/${segment.best.frame}/photo?track=${encodeURIComponent(times.track_id)}`,
+      words, () => eventSeenShown === mine, () => eventUrls);
+  });
+  const count = segments.length;
+  const parts = [head, timeline, el("div", { class: "detail" }, `Seen ${count} time${count === 1 ? "" : "s"}:`), moments, snaps];
+  if (count > MAX_SNAPSHOTS) parts.push(el("span", { class: "detail" }, `Faces of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
+  return el("li", { class: `${person.known ? "known" : "unknown"} seen` }, ...parts);
+}
+
+async function showEventMoment(row, times, person, sighting, button) {
+  const click = ++momentClicks;
+  for (const chosen of document.querySelectorAll("#event-seen-people .chosen")) chosen.classList.remove("chosen");
+  button.classList.add("chosen");
+  const figure = $("event-moment");
+  const caption = $("event-moment-caption");
+  figure.hidden = false;
+  const words = `${clock(sighting.offset_ms)} after the first photo · photo ${sighting.frame + 1} of ${times.visit_frames} · ` +
+    `${fullTime.format(new Date(sighting.timestamp_ms))} · ${person.name}` +
+    (person.known && typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "");
+  caption.textContent = "Loading the photo…";
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${row.event_id}/frames/${sighting.frame}/photo`));
+  } catch (error) {
+    if (click === momentClicks) caption.textContent = `${words}. ${error instanceof ApiError ? explain(error) : "This photo cannot be shown."}`;
+    return;
+  }
+  if (shown !== row || click !== momentClicks) return;
+  const canvas = $("event-moment-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  drawBoxes(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, matched: person.known, clear: sighting.clear,
+    display_name: person.name, similarity: person.known ? sighting.similarity : null }], () => person.name);
+  caption.textContent = words;
+  figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
 function showEventText(row) {
@@ -1379,9 +1834,10 @@ async function showEventFaces(eventId, bitmap, { keepMessage = false } = {}) {
 async function markWrong(row, person) {
   const method = person.rejected ? "DELETE" : "PUT";
   try {
-    const changed = await api(`/dashboard/api/events/${row.event_id}/wrong/${person.identity_id}`, { method });
-    Object.assign(row, changed);
+    const { seen, ...changed } = await api(`/dashboard/api/events/${row.event_id}/wrong/${person.identity_id}`, { method });
+    Object.assign(row, changed, { visitSeen: seen || [] });
     showEventText(row);
+    showEventSeen(row);
     say("event-message", person.rejected ? `Undone.` : `Corrected. This visit no longer counts for ${person.display_name}.`, "success");
     listsChanged = true;
   } catch (error) {
@@ -1407,6 +1863,7 @@ $("event-close").addEventListener("click", () => $("event-dialog").close());
 let listsChanged = false;
 $("event-dialog").addEventListener("close", () => {
   shown = null;
+  forgetEventPictures();
   if (!listsChanged) return;
   listsChanged = false;
   openTab(currentTab);
@@ -2004,15 +2461,94 @@ $("search-file").addEventListener("change", async (event) => {
   $("search-hint").textContent = result.events.length
     ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the most alike first. ${scale}`
     : `No visit has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
+  searchShown = {};
+  forgetSearchPictures();
+  const moment = $("search-moment");
+  moment.hidden = true;
+  $("search-result").append(moment);  // out of the visits that are about to be replaced
   $("search-events").replaceChildren(...result.events.map((row) => {
     const card = eventCard(row);
     card.querySelector(".chips").append(el("span", { class: `chip ${row.likely ? "known" : ""}` }, likeness(row)));
-    return card;
+    return row.seen ? el("div", { class: "search-hit" }, card, searchSeen(row)) : card;
   }));
   $("search-result").hidden = false;
   const several = result.faces_in_photo > 1 ? ` The photo has ${result.faces_in_photo} faces; the largest was used.` : "";
   say("search-message", (result.events.length || result.people.length ? "Done." : "Nothing alike was found.") + several);
 });
+
+// When the person whose face matched was on screen in a visit, with their face at each time.
+let searchShown = null;
+let searchUrls = [];
+
+function forgetSearchPictures() {
+  for (const url of searchUrls) URL.revokeObjectURL(url);
+  searchUrls = [];
+}
+
+function searchSeen(row) {
+  const seen = row.seen;
+  const who = seen.display_name || "This face";
+  const times = seen.segments.length;
+  const frames = seen.visit_frames ? ` of ${seen.visit_frames}` : "";
+  const moments = el("div", { class: "moments" });
+  const snaps = el("div", { class: "snaps" });
+  const box = el("div", { class: "search-seen" },
+    el("span", {}, `On screen ${times} time${times === 1 ? "" : "s"}, in ${seen.frames} frame${seen.frames === 1 ? "" : "s"}${frames}, ` +
+      `from ${clock(seen.first_ms)} to ${clock(seen.last_ms)} after the visit's first frame:`),
+    moments, snaps);
+  const hit = () => box.parentElement;
+  seen.segments.forEach((segment, i) => {
+    if (!segment.best) return;
+    const open = (button) => showSearchMoment(row, segment.best, button, hit());
+    const time = el("button", { class: "quiet", "aria-label": `Show ${who} at ${stretchText(segment)}` }, stretchText(segment));
+    time.addEventListener("click", () => open(time));
+    moments.append(time);
+    if (i >= MAX_SNAPSHOTS) return;
+    const holder = el("span", { class: "missing" }, "…");
+    const face = el("button", { title: `${who} at ${clock(segment.best.offset_ms)}` }, holder,
+      el("span", { class: "when" }, clock(segment.best.offset_ms)));
+    face.addEventListener("click", () => open(face));
+    snaps.append(face);
+    const mine = searchShown;
+    loadFace(holder, `/dashboard/api/events/${row.event_id}/frames/${segment.best.frame}/photo?track=${encodeURIComponent(seen.track_id)}`,
+      `${who} at ${clock(segment.best.offset_ms)}`, () => searchShown === mine, () => searchUrls);
+  });
+  return box;
+}
+
+async function showSearchMoment(row, sighting, button, hit) {
+  const click = ++momentClicks;
+  for (const chosen of document.querySelectorAll("#search-events .chosen")) chosen.classList.remove("chosen");
+  button.classList.add("chosen");
+  const figure = $("search-moment");
+  const caption = $("search-moment-caption");
+  hit.append(figure);
+  figure.hidden = false;
+  const seen = row.seen;
+  const frames = seen.visit_frames ? ` of ${seen.visit_frames}` : "";
+  const words = `${clock(sighting.offset_ms)} after the visit's first frame · frame ${sighting.frame + 1}${frames} · ` +
+    `${fullTime.format(new Date(sighting.timestamp_ms))} by the camera's clock`;
+  caption.textContent = "Loading the frame…";
+  const mine = searchShown;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${row.event_id}/frames/${sighting.frame}/photo`));
+  } catch (error) {
+    if (click === momentClicks) caption.textContent = `${words}. ${error instanceof ApiError ? explain(error) : "This frame cannot be shown."}`;
+    return;
+  }
+  if (searchShown !== mine || click !== momentClicks) return;
+  const canvas = $("search-moment-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  const name = seen.display_name || "This face";
+  drawBoxes(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, matched: Boolean(seen.identity_id), clear: sighting.clear,
+    display_name: name, similarity: seen.identity_id ? sighting.similarity : null }], () => name);
+  caption.textContent = words;
+  figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
 
 // ---- Accounts ----
 
@@ -2099,6 +2635,7 @@ const ACTIONS = [
   [/^sign out$/, "Signed out"],
   [/^add administrator$/, "Added an administrator on the server"],
   [/^GET \/dashboard\/api\/events\/\{event_id\}\/photo$/, "Looked at a visit's photo"],
+  [/^GET \/dashboard\/api\/events\/\{event_id\}\/frames\/\{frame\}\/photo$/, "Looked at a frame of a visit"],
   [/^GET \/dashboard\/api\/events\.csv$/, "Downloaded activity as a spreadsheet"],
   [/^GET \/dashboard\/api\/events$/, "Looked at the list of visits"],
   [/^GET \/dashboard\/api\/access-log$/, "Looked at the access record"],
@@ -2120,6 +2657,7 @@ const ACTIONS = [
   [/^(PUT|DELETE) \/dashboard\/api\/events\/\{event_id\}\/done$/, "Marked a visit as reviewed, or not"],
   [/^POST \/dashboard\/api\/photo$/, "Checked a photo"],
   [/^POST \/dashboard\/api\/video$/, "Checked a video"],
+  [/^POST \/dashboard\/api\/events\/\{event_id\}\/compare$/, "Compared photos with a video"],
 ];
 
 function actionWords(row) {

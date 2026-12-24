@@ -11,6 +11,7 @@ from fr_worker.db import latest_audit_detail, session_scope
 
 STAGE_MATCH = "stage5.match"
 STAGE_FAILED = "worker.failed"
+STAGE_FETCH = "stage4.worker"  # its rows say where each frame is stored
 
 
 def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:

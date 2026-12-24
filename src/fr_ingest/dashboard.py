@@ -28,7 +28,7 @@ from sqlalchemy import func, select
 from redis.exceptions import RedisError
 
 from fr_core import camera_lag, live_settings
-from fr_core.db.models import Event, FeedbackType, Identity, IdentityStatus
+from fr_core.db.models import AuditLog, Event, FeedbackType, Identity, IdentityStatus
 from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.matching import match_faces
@@ -52,7 +52,7 @@ from fr_ingest.deps import (
 from fr_ingest.identities import conflicts_as_http
 from fr_ingest.idempotency import IdempotencyStore
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
-from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
+from fr_ingest.results import STAGE_FETCH, fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.visits import fetch_visit_outcome
 from fr_worker.db import session_scope
 
@@ -135,6 +135,9 @@ def _box(text: str) -> list[float]:
 
 _CSV_ROWS = 10_000
 _SMALL_SIDE = 480
+# A face cut out of a frame: the face and this much of its size around it, at most _FACE_SIDE pixels.
+_FACE_MARGIN = 0.4
+_FACE_SIDE = 240
 
 
 def _filters(
@@ -162,8 +165,64 @@ def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
 def _stored_photo(event: Event, settings: AppSettings, s3: Any) -> bytes:
     if not event.raw_s3_key:
         raise HTTPException(status_code=404, detail="this event has no photo")
+    return _read_photo_key(event.raw_s3_key, settings, s3)
+
+
+def _frame_photo(event: Event, frame: int, settings: AppSettings, s3: Any) -> bytes:
+    """One frame of a visit, by its number in the visit (0 is the first)."""
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    request_ids = meta.get("request_ids") or []
+    if not meta.get("visit_id") or not 0 <= frame < len(request_ids):
+        raise HTTPException(status_code=404, detail="this visit has no such frame")
+    # Where each frame is stored is in the record of the worker fetching it.
+    with session_scope() as session:
+        key = session.scalar(
+            select(AuditLog.detail_json["s3_key"].astext)
+            .where(AuditLog.request_id == str(request_ids[frame]), AuditLog.stage == STAGE_FETCH)
+            .order_by(AuditLog.id)
+            .limit(1)
+        )
+    if not key:
+        raise HTTPException(
+            status_code=404, detail=f"the photo was deleted: photos are kept {settings.frame_retention_days} days",
+        )
+    return _read_photo_key(key, settings, s3)
+
+
+def _sighting_box(event: Event, frame: int, track_id: str) -> list[float]:
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    for row in (meta.get("sightings") or {}).get(track_id) or []:
+        if len(row) > 3 and row[1] == frame and len(row[3] or []) == 4:
+            return [float(v) for v in row[3]]
+    raise HTTPException(status_code=404, detail="this person was not seen in that frame")
+
+
+def _face_of(photo: bytes, box: list[float]) -> bytes:
+    """The face in ``box`` with some of its surroundings, small enough for a list."""
+    import cv2
+    import numpy as np
+
+    picture = cv2.imdecode(np.frombuffer(photo, np.uint8), cv2.IMREAD_COLOR)
+    if picture is None:
+        return photo
+    height, width = picture.shape[:2]
+    x1, y1, x2, y2 = box
+    margin = _FACE_MARGIN * max(x2 - x1, y2 - y1)
+    left, top = max(0, int(x1 - margin)), max(0, int(y1 - margin))
+    right, bottom = min(width, int(x2 + margin)), min(height, int(y2 + margin))
+    if right <= left or bottom <= top:
+        return _smaller(photo)
+    face = picture[top:bottom, left:right]
+    scale = _FACE_SIDE / max(face.shape[:2])
+    if scale < 1:
+        face = cv2.resize(face, (round(face.shape[1] * scale), round(face.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", face, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return encoded.tobytes() if ok else photo
+
+
+def _read_photo_key(key: str, settings: AppSettings, s3: Any) -> bytes:
     try:
-        return s3.get_object(Bucket=settings.s3_bucket_raw, Key=event.raw_s3_key)["Body"].read()
+        return s3.get_object(Bucket=settings.s3_bucket_raw, Key=key)["Body"].read()
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
             raise HTTPException(
@@ -657,6 +716,25 @@ def add_dashboard(
         """The camera photo of an event, while it is kept (``FRAME_RETENTION_DAYS``)."""
         photo = _stored_photo(_event(event_id)[0], settings, s3)
         if size == "small":
+            photo = _smaller(photo)
+        return Response(photo, media_type="image/jpeg", headers=_SECURITY_HEADERS)
+
+    @app.get("/dashboard/api/events/{event_id}/frames/{frame}/photo", dependencies=viewer)
+    def event_frame_photo(
+        event_id: uuid.UUID,
+        frame: int,
+        size: str = Query(default="full", pattern="^(full|small)$"),
+        track: str | None = Query(default=None, pattern=r"^t[0-9]{1,6}$", description="Cut out this person's face."),
+        settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+    ) -> Response:
+        """One frame of a visit, such as the moment somebody was seen in a video; with ``track``, their face only."""
+        found = _event(event_id)[0]
+        box = _sighting_box(found, frame, track) if track else None
+        photo = _frame_photo(found, frame, settings, s3)
+        if box is not None:
+            photo = _face_of(photo, box)
+        elif size == "small":
             photo = _smaller(photo)
         return Response(photo, media_type="image/jpeg", headers=_SECURITY_HEADERS)
 

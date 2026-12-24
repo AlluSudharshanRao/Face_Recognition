@@ -13,6 +13,7 @@ from typing import Any
 
 from pgvector.sqlalchemy import BIT, Vector
 from sqlalchemy import cast, delete, func, select, union_all
+from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import Session
 
 from fr_core.db.models import EventFace, EventFaceBits
@@ -24,12 +25,12 @@ def save_for_visit(session: Session, event_id: uuid.UUID, visit: VisitAggregate,
     """Keep the looks of every person in a visit, with their name when the visit gave them one."""
     confirmed = {entry["identity_id"] for entry in confirmed_identities(visit)}
     count = 0
-    for track in visit.tracks.values():
+    for track_id, track in visit.tracks.items():
         named, _hits = _named_by(track)
         identity = uuid.UUID(named) if named and named in confirmed else None
         for embedding in track.get("embeddings") or []:
             session.add(EventFace(event_id=event_id, identity_id=identity, model_name=model_name,
-                                  embedding=[float(x) for x in embedding]))
+                                  embedding=[float(x) for x in embedding], track_id=str(track_id)))
             count += 1
     session.flush()
     return count
@@ -62,6 +63,7 @@ DIMENSIONS = 512  # as the column, and the fingerprints of migration 20261223_00
 class Found:
     event_id: uuid.UUID
     similarity: float
+    track_id: str | None = None  # the person of the visit with the closest face, when known
 
 
 # Faces whose fingerprints are closest are compared exactly. With a million faces, the closest 1,000 held
@@ -90,21 +92,23 @@ def search(
         select(EventFaceBits.face_id).where(EventFaceBits.model_name == model_name).order_by(rough).limit(CANDIDATES)
     ).subquery()
     exact = EventFace.embedding.cosine_distance(query).label("distance")
-    candidates: Any = select(EventFace.event_id, exact).join(closest, closest.c.face_id == EventFace.id)
+    candidates: Any = select(EventFace.event_id, EventFace.track_id, exact).join(closest, closest.c.face_id == EventFace.id)
     if people:
-        theirs = select(EventFace.event_id, exact).where(
+        theirs = select(EventFace.event_id, EventFace.track_id, exact).where(
             EventFace.model_name == model_name, EventFace.identity_id.in_(list(people)),
         )
         candidates = union_all(candidates, theirs)
     nearest = candidates.subquery()
     distance = func.min(nearest.c.distance).label("distance")
+    # The track of the closest face of each event.
+    track = func.array_agg(aggregate_order_by(nearest.c.track_id, nearest.c.distance))[1].label("track_id")
     rows = session.execute(
-        select(nearest.c.event_id, distance)
+        select(nearest.c.event_id, distance, track)
         .where(nearest.c.distance <= 1.0 - min_similarity)
         .group_by(nearest.c.event_id)
         .order_by(distance)
         .limit(limit)
     )
-    return [Found(row.event_id, round(1.0 - float(row.distance), 4)) for row in rows]
+    return [Found(row.event_id, round(1.0 - float(row.distance), 4), row.track_id) for row in rows]
 
 

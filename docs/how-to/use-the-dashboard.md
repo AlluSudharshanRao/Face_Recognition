@@ -101,6 +101,16 @@ Photos are deleted after `FRAME_RETENTION_DAYS` (30 by default), and when a pers
 
 *All activity of …* shows every visit of that person.
 
+### When each person was seen
+
+A visit with several photos, such as a video or somebody standing at the door for a while, also shows **when each person was seen** in it, the first seen first:
+
+- a bar from the first photo of the visit to the last, coloured where they are in it: green for a known person, red for somebody unknown;
+- the times, such as `0:03.5–0:09.0`, counted from the visit's first photo, and in how many of its photos they were;
+- their face at each time (the first eight).
+
+Click a bar, a time or a face to see that photo, with a box on them, its number in the visit and the camera's clock time. A name corrected with *Not …* is shown as *Not* that name. Visits recorded before this was added, and single photos, have no times.
+
 ## Alerts
 
 When somebody arrives that the alert rules ask for, a **pop-up** appears in the corner of every open dashboard page, whatever page you are on:
@@ -183,7 +193,31 @@ The page turns the photo into a JPEG of at most 2560 pixels on its longest side 
 
 ## Check a video
 
-Choose a short clip. Frames are taken from it at regular intervals (`VIDEO_SAMPLE_FPS`) and checked as one visit. A bar shows how many are done. The answer lists who was seen, in how many frames, how many unknown people, and the time from pressing send to the answer.
+Choose a short clip. Frames are taken from it at regular intervals (`VIDEO_SAMPLE_FPS`) and checked as one visit. A bar shows how many are done. The answer lists who was seen and how many unknown people, and the time from pressing send to the answer.
+
+For each person, known or unknown, it shows when they are on screen:
+
+- **a bar** as long as the clip, coloured where they are in it: green for a known person, red for somebody unknown;
+- **the times**, such as `0:03.5–0:09.0`: one for each stretch on screen. Somebody who leaves and comes back has several;
+- **their face** at each of those times (the first eight), with the time under it;
+- the best match, how many frames they are in, and the first and last time they were seen.
+
+Click a bar, a time or a face to see that **frame**, with a box on everybody in it, and to move the video there. Under the frame is its time, its number and the match.
+
+### Look for particular people
+
+To find out whether, and when, particular people are in a video, add photos of them under **Look for these people**, before or after choosing the video:
+
+- a name for each person (or leave it empty: *Person 1*, *Person 2*, …) and one or more photos of them, with *Add photos*. *Add another person* adds the next one; at most 20 photos in all;
+- once the video is checked, everybody seen in it is compared with the photos. With several photos of one person, the one most alike counts.
+
+**Your photos**, above the people of the video, then says for each person whether they were found, as whom (*Unknown person 2*, or the name of a known person), how alike, and when they are on screen: click a time to see that frame. Their row below is marked *Matches your photos of …*. *Possibly …* means a little less alike than the [match needed to name somebody](#settings). A photo without a face is named, and left out.
+
+Changed the photos? *Look for them in this video* compares again, without sending the video again.
+
+The photos are only used for this comparison: they are not stored, and nobody is added to People. To recognise somebody on every camera, add them on [People](#people) instead. A person in the video is compared by a few of their looks (the first and the latest ones), so somebody who faced the camera only for a moment in the middle may match a little less well.
+
+Only one frame in every `VIDEO_SAMPLE_FPS` of a second is checked (by default one every half second), so the times are that precise. An unknown person is numbered in the order they appeared; if one of them looked a little like somebody known, it says *possibly* with the name. The frames are kept like every camera photo, for `FRAME_RETENTION_DAYS`; after that the faces say *Photo deleted*.
 
 A clip the browser cannot play is still checked; only its preview is hidden.
 
@@ -233,6 +267,14 @@ Choose a photo of somebody. The largest face in it is compared with:
 - the faces seen at **visits**: where and when somebody like this was seen, the most alike first.
 
 "Probably the same person" means as alike as the [match needed to name somebody](#settings); "possibly" is down to 10 points below that. Each visit keeps the faces it saw for this, until the visit is deleted. Visits from before this was added cannot be searched.
+
+Under a visit with several photos, such as a video, it also says **when that face was on screen**:
+
+- the times, such as `0:03.5–0:09.0`, counted from the visit's first photo: for a video checked on the dashboard, the time into the clip;
+- in how many of the visit's photos the face was;
+- the face at each time (the first eight).
+
+Click a time or a face to see that photo, with a box on the face and the camera's clock time. The times are of the person whose face matched the photo, also when there were others in the visit. Visits recorded before this was added show no times, and the photos are deleted after `FRAME_RETENTION_DAYS` like all others.
 
 ## Add many people from a ZIP file
 

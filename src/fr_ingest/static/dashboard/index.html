@@ -166,6 +166,16 @@
           <label class="button primary">Choose a video<input id="video-file" type="file" accept="video/*" hidden></label>
         </div>
       </div>
+      <div class="card" id="video-refs-card">
+        <h2>Look for these people <span class="muted">(optional)</span></h2>
+        <p>Add photos of the people to look for, before or after choosing the video. Everybody seen in the video is compared with them, and the result says who matches and when they are on screen. The photos are only used for this: they are not kept, and nobody is added to People.</p>
+        <div id="video-refs" class="refs"></div>
+        <div class="row">
+          <button id="video-ref-add" type="button" class="quiet">Add another person</button>
+          <button id="video-ref-compare" type="button" class="primary" hidden>Look for them in this video</button>
+        </div>
+        <p id="video-ref-message" role="status"></p>
+      </div>
       <div class="card" id="video-result" hidden>
         <div class="result-head">
           <h2>Result</h2>
@@ -174,6 +184,15 @@
         <p id="video-status" role="status"></p>
         <progress id="video-progress" max="1" value="0" hidden></progress>
         <video id="video-preview" controls muted playsinline></video>
+        <figure class="picture moment" id="video-moment" hidden>
+          <canvas id="video-moment-canvas"></canvas>
+          <figcaption id="video-moment-caption" class="timing"></figcaption>
+        </figure>
+        <div id="video-found-box" hidden>
+          <h3>Your photos</h3>
+          <ul id="video-found" class="faces"></ul>
+        </div>
+        <p id="video-hint" class="legend" hidden></p>
         <ul id="video-people" class="faces"></ul>
         <details><summary>Technical details</summary><pre id="video-raw"></pre></details>
       </div>
@@ -341,6 +360,10 @@
         <h3>Visits with a face like this</h3>
         <p class="hint" id="search-hint"></p>
         <div id="search-events" class="event-list"></div>
+        <figure class="picture moment" id="search-moment" hidden>
+          <canvas id="search-moment-canvas"></canvas>
+          <figcaption id="search-moment-caption" class="timing"></figcaption>
+        </figure>
       </div>
     </section>
 
@@ -417,6 +440,15 @@
     <div class="picture"><canvas id="event-canvas" width="0" height="0"></canvas></div>
     <p id="event-message" role="status"></p>
     <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown: click to add <span class="key unclear"></span> face not clear enough</p>
+    <div id="event-seen" hidden>
+      <h3>When each person was seen</h3>
+      <p class="legend" id="event-seen-hint"></p>
+      <ul id="event-seen-people" class="faces"></ul>
+      <figure class="picture moment" id="event-moment" hidden>
+        <canvas id="event-moment-canvas"></canvas>
+        <figcaption id="event-moment-caption" class="timing"></figcaption>
+      </figure>
+    </div>
     <div class="row">
       <button id="event-done" class="quiet" data-needs="operator"></button>
       <button id="event-person-history" class="quiet" hidden></button>

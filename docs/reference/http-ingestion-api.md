@@ -230,6 +230,19 @@ A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES` (further frames conti
 
 **Response when finalized:** includes `summary`, `identities`, `possible_identities`, `tracks`, `frame_count`, `unknown_track_count`, `unclear_face_sightings`, `recognition_status`, and primary `matched_identity_id` (the person recognised in the most frames).
 
+`appearances` says when each track (person) was seen, one entry per track:
+
+| Field | Meaning |
+| ----- | ------- |
+| `track_id`, `identity_id`, `display_name`, `confirmed` | As in `tracks` |
+| `first_ms`, `last_ms` | First and last sighting, in milliseconds from the first frame of the visit: for a clip, the time into the clip |
+| `segments` | Stretches on screen: `start_ms`, `end_ms`, `first_frame`, `last_frame`, `frames`. A gap of more than 2 frames starts a new one |
+| `sightings` | Every frame the track was seen in: `offset_ms`, `timestamp_ms` (the frame's own time), `frame` (0 is the visit's first), `similarity` (when the face matched the person, else `null`), `bbox`, `clear` |
+
+Visits saved before this was added have an empty list. The frame itself is `GET /dashboard/api/events/{event_id}/frames/{frame}/photo` (any dashboard role; `?size=small` for a smaller copy, `?track=t1` for that person's face only), while the photo is kept (`FRAME_RETENTION_DAYS`).
+
+`POST /dashboard/api/events/{event_id}/compare` (operator) compares reference photos with the people of a visit: multipart `photos` (JPEG or PNG, at most 20) with one `labels` entry each; photos with the same label are one person. For each label it answers `photos` (`file`, `used`, `problem`) and `matches`: the tracks at least `lowest_shown` alike, most alike first, each with `similarity` and `likely` (at least `match_min_similarity`). Join them to `appearances` by `track_id` for the times. The photos are not stored. A visit that is not one gives 404; a visit with people but no faces kept to compare with (recorded before this was added, or with another face model) gives 409 rather than an empty answer.
+
 `identities` lists people with enough evidence (`VISIT_MIN_MATCHES`). Somebody recognised in too few frames is in `possible_identities` instead, and the summary says so: `1 unknown (possibly Alice) at front`.
 
 ### `POST /ingest/video`

@@ -390,6 +390,8 @@ class EventFace(Base):
     identity_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("identities.id", ondelete="SET NULL"))
     model_name: Mapped[str] = mapped_column(String(100))
     embedding: Mapped[list[float]] = mapped_column(Vector(DEFAULT_EMBEDDING_DIM))
+    # The person of a visit the face belongs to (``t1``, ...), for their times on screen; migration 0013.
+    track_id: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

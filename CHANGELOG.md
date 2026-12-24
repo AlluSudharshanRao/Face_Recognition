@@ -70,6 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Dashboard:** *Check a video* shows when each person is on screen: a bar over the length of the clip, the times of each stretch (`0:03.5–0:09.0`), and their face at each. Clicking one shows that frame with boxes on everybody in it, and moves the video there. Unknown people are listed one by one
+- **API:** a finalized visit (`GET /ingest/visit/{visit_id}`, `GET /dashboard/api/video/{visit_id}`) has `appearances`: every sighting of each person with its time from the first frame, frame number, match and box, and the stretches they make. `GET /dashboard/api/events/{event_id}/frames/{frame}/photo` gives one frame of a visit, or with `?track=` the face of one person in it. Visits saved before have no times
+- **Dashboard:** *Check a video* can look for particular people: add a name and photos for each, and the result says who in the video matches them and when they are on screen. The photos are not stored and nobody is added to People. `POST /dashboard/api/events/{event_id}/compare` takes `photos` with a `labels` entry each (at most 20) and gives the matching tracks of each label
+- **Dashboard:** a visit opened from Activity shows when each person was seen in it: a bar over the visit, the times from its first photo, and their face at each; clicking one shows that photo. `GET /dashboard/api/events/{event_id}` gives this as `seen`
+- **Dashboard:** *Search by photo* says, under each visit found, when the face was on screen in it: the times from the visit's first photo, how many photos, and the face at each time; clicking one shows that photo. `POST /dashboard/api/search` gives this as `seen` for each visit. Migration `20261224_0013` adds `event_faces.track_id`, which person of a visit each kept face belongs to; it adds a column without rewriting the table
 - **Settings:** `AUDIT_RETENTION_DAYS` (default 30, at least as long as photos are kept) and `EMBEDDING_THREADS`
 - **Settings:** `LIVE_VIEW_PICTURES_PER_SECOND` (default 3), `LIVE_VIEW_CAMERA_DELAY_SECONDS` (default 2) and `WORKER_WARM_UP` (default true)
 - **API:** `GET /dashboard/api/people` takes `search`, `limit` and `offset` and returns the number found in `X-Total-Count`; without `limit` it still returns everybody. `POST /dashboard/api/live` takes `viewer` and returns `next_in_ms`

@@ -64,6 +64,9 @@ def test_the_access_record_keeps_changes_and_what_shows_photos_or_many_visits() 
     assert recorded(_request("DELETE", "/identities/x"))
     assert recorded(_request("GET", "/dashboard/api/events/x/photo"))
     assert not recorded(_request("GET", "/dashboard/api/events/x/photo", size="small"))
+    assert recorded(_request("GET", "/dashboard/api/events/x/frames/3/photo"))  # a moment of a video, opened
+    assert not recorded(_request("GET", "/dashboard/api/events/x/frames/3/photo", track="t1"))  # the faces in its list
+    assert recorded(_request("GET", "/dashboard/api/events/x/photo", track="t1"))  # no way round the record of a photo
     assert recorded(_request("GET", "/dashboard/api/events.csv"))
     assert recorded(_request("GET", "/dashboard/api/people/x/consent"))
     assert not recorded(_request("GET", "/dashboard/api/alerts"))  # asked every few seconds

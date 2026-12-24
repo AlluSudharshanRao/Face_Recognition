@@ -28,6 +28,7 @@ from fr_core.db.models import (
     Notification,
     RecognitionStatus,
 )
+from fr_core.visit.aggregate import times_of_track
 
 ACTOR = "dashboard"
 # Cells starting with these are run as formulas by spreadsheet programs.
@@ -188,7 +189,18 @@ def get_event(session: Session, event_id: uuid.UUID) -> tuple[Event, dict[str, A
     if row is None:
         return None
     event, name = row
-    return event, with_groups(session, [_row(event, name, _corrections(session, [event.id]).get(event.id))])[0]
+    found = with_groups(session, [_row(event, name, _corrections(session, [event.id]).get(event.id))])[0]
+    return event, {**found, "seen": seen_in_visit(event)}
+
+
+def seen_in_visit(event: Event) -> list[dict[str, Any]]:
+    """When each person of a visit was on screen, first seen first; empty for a photo, or a visit from before."""
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    if not meta.get("visit_id"):
+        return []
+    tracks = [t.get("track_id") for t in meta.get("tracks") or [] if isinstance(t, dict)]
+    seen = [times for track_id in tracks if (times := times_of_track(meta, track_id)) is not None]
+    return sorted(seen, key=lambda times: times["first_ms"])
 
 
 # Each name once, from the index: one step a camera instead of reading every event.

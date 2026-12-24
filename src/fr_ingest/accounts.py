@@ -264,12 +264,15 @@ def authenticate(request: Request, settings: AppSettings, authorization: str | N
 # Requests that only read are recorded when they show people's photos or many records at once.
 _READS_RECORDED = (
     re.compile(r"^/dashboard/api/events/[^/]+/photo$"),
+    re.compile(r"^/dashboard/api/events/[^/]+/frames/[0-9]+/photo$"),
     re.compile(r"^/dashboard/api/events\.csv$"),
     re.compile(r"^/dashboard/api/events$"),
     re.compile(r"^/dashboard/api/access-log$"),
     re.compile(r"^/dashboard/api/people/[^/]+/consent$"),
 )
 
+
+_FRAME_PHOTO = re.compile(r"^/dashboard/api/events/[^/]+/frames/[0-9]+/photo$")
 
 # Sent several times a second while the live view is open: recording each would bury the rest.
 _NOT_RECORDED = frozenset({"/dashboard/api/live", "/dashboard/api/live/record"})
@@ -283,6 +286,8 @@ def _recorded(request: Request) -> bool:
     path = request.url.path
     if path.endswith("/photo") and request.query_params.get("size") == "small":
         return False  # the small photos of a list; opening one is recorded
+    if _FRAME_PHOTO.match(path) and "track" in request.query_params:
+        return False  # the faces of a visit's times, as small as the photos of a list
     return any(pattern.match(path) for pattern in _READS_RECORDED)
 
 
