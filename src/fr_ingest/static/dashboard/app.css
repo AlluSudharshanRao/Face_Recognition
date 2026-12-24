@@ -367,6 +367,8 @@ dialog::backdrop { background: rgb(3 7 18 / 0.72); }
 .chip.group.blocked, .chip.category.blocked { color: #fff1f2; background: #9f1239; border-color: #be123c; }
 .chip.group.vip, .chip.category.vip { color: #fde68a; background: rgb(251 191 36 / 0.12); border-color: rgb(251 191 36 / 0.5); }
 .chip.group.staff, .chip.category.staff { color: #bfdbfe; background: rgb(96 165 250 / 0.12); border-color: rgb(96 165 250 / 0.45); }
+.chip.group.custom, .chip.category.custom { color: #e9d5ff; background: rgb(168 85 247 / 0.12); border-color: rgb(168 85 247 / 0.45); }
+.chip.group.hidden { border-style: dashed; opacity: 0.85; }
 .chip.category.known { color: #a7f3d0; border-color: rgb(52 211 153 / 0.45); }
 .chip.category.unknown { color: #fecaca; border-color: rgb(248 113 113 / 0.45); }
 .who { display: inline-flex; align-items: center; gap: 0.6rem; }
@@ -376,7 +378,24 @@ dialog::backdrop { background: rgb(3 7 18 / 0.72); }
   color: var(--muted); font-size: 0.72rem; font-weight: 600;
 }
 .avatar img { width: 100%; height: 100%; object-fit: cover; }
-select.group-picker { height: 2rem; padding: 0 0.5rem; font-size: 0.85rem; width: 7.5rem; min-width: 7.5rem; }
+/* People: the groups of a person, ticked in a list that opens under their name. */
+details.group-picker { position: relative; font-size: 0.85rem; }
+details.group-picker summary { cursor: pointer; display: flex; flex-wrap: wrap; gap: 0.25rem; align-items: center; list-style: none; }
+details.group-picker summary::-webkit-details-marker { display: none; }
+details.group-picker summary::after { content: "▾"; color: var(--muted); margin-left: 0.2rem; }
+details.group-picker .choices {
+  position: absolute; z-index: 5; top: 100%; left: 0; margin-top: 0.3rem; min-width: 12rem; display: grid; gap: 0.35rem;
+  padding: 0.6rem 0.7rem; background: var(--raised); border: 1px solid var(--border); border-radius: 6px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.35);
+}
+/* A wide table scrolls inside its card on a narrow screen, instead of widening the page. */
+.table-scroll { overflow-x: auto; min-width: 0; }
+table.groups-table { max-width: 640px; }
+table.groups-table th, table.groups-table td { text-align: left; vertical-align: middle; }
+.groups-table input[type="text"] { width: 100%; min-width: 7rem; }
+.groups-table input[type="checkbox"] { width: 1.05rem; height: 1.05rem; accent-color: var(--accent); }
+.groups-table .order { display: flex; gap: 0.3rem; }
+.groups-table .order button { padding: 0.2rem 0.5rem; }
 .who strong { white-space: nowrap; }
 
 /* ---- Camera photo next to the registered one ---- */
@@ -410,6 +429,7 @@ select.group-picker { height: 2rem; padding: 0 0.5rem; font-size: 0.85rem; width
 .toast.blocked { border-left-color: #e11d48; }
 .toast.vip { border-left-color: #fbbf24; }
 .toast.staff { border-left-color: #60a5fa; }
+.toast.custom { border-left-color: #a855f7; }
 .toast.known { border-left-color: var(--known); }
 .toast.unknown { border-left-color: var(--unknown); }
 .toast-head { display: flex; justify-content: space-between; gap: 0.5rem; align-items: baseline; }

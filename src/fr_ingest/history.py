@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select, text
-from sqlalchemy.orm import Session, aliased
+from sqlalchemy.orm import Session
 
 from fr_core import live_settings
 from fr_core.db.models import (
@@ -24,6 +24,7 @@ from fr_core.db.models import (
     Feedback,
     FeedbackType,
     Identity,
+    IdentityGroup,
     IdentityStatus,
     Notification,
     RecognitionStatus,
@@ -43,7 +44,8 @@ class Filters:
     since: datetime | None = None
     until: datetime | None = None
     include_ignored: bool = True
-    group: str | None = None  # blocked, vip or staff: visits of somebody now in that group
+    group: str | None = None  # a group's key: visits of somebody now in that group
+    include_hidden: bool = False  # visits of nobody but people of hidden groups too
 
 
 def aware(moment: datetime | None) -> datetime | None:
@@ -51,6 +53,13 @@ def aware(moment: datetime | None) -> datetime | None:
     if moment is None or moment.tzinfo is not None:
         return moment
     return moment.replace(tzinfo=UTC)
+
+
+def _with_strangers() -> Any:
+    return or_(
+        Event.recognition_status == RecognitionStatus.UNKNOWN,
+        func.coalesce(Event.metadata_json["unknown_track_count"].as_integer(), 0) > 0,
+    )
 
 
 def _conditions(filters: Filters) -> list[Any]:
@@ -62,24 +71,28 @@ def _conditions(filters: Filters) -> list[Any]:
     if filters.who == "known":
         where.append(Event.recognition_status == RecognitionStatus.MATCHED)
     elif filters.who == "strangers":
-        where.append(or_(
-            Event.recognition_status == RecognitionStatus.UNKNOWN,
-            func.coalesce(Event.metadata_json["unknown_track_count"].as_integer(), 0) > 0,
-        ))
+        where.append(_with_strangers())
     if filters.since is not None:
         where.append(Event.observed_at >= aware(filters.since))
     if filters.until is not None:
         where.append(Event.observed_at < aware(filters.until))
     if filters.group is not None:
-        # Its own alias: the events query joins the person it names already.
-        person = aliased(Identity)
         member = (
             select(EventPerson.event_id)
-            .join(person, person.id == EventPerson.identity_id)
-            .where(EventPerson.event_id == Event.id, person.metadata_json["group"].astext == filters.group)
+            .join(IdentityGroup, IdentityGroup.identity_id == EventPerson.identity_id)
+            .where(EventPerson.event_id == Event.id, IdentityGroup.group_key == filters.group)
             .correlate(Event)
         )
         where.append(member.exists())
+    if not filters.include_hidden and filters.group is None and filters.identity_id is None:
+        # Left out: visits of nobody but people whose first group is hidden. Asked for by person or group, shown.
+        visible = (
+            select(EventPerson.event_id)
+            .where(EventPerson.event_id == Event.id, EventPerson.identity_id.not_in(live_settings.hidden_people_query()))
+            .correlate(Event)
+        )
+        anybody = select(EventPerson.event_id).where(EventPerson.event_id == Event.id).correlate(Event)
+        where.append(or_(_with_strangers(), visible.exists(), ~anybody.exists()))
     if not filters.include_ignored:
         where.append(~select(Feedback.id).where(
             Feedback.event_id == Event.id, Feedback.feedback_type == FeedbackType.IGNORE,
@@ -172,11 +185,12 @@ def list_events(session: Session, filters: Filters, *, limit: int, offset: int =
 
 
 def with_groups(session: Session, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Add each person's current group (blocked, vip, staff or None) to the rows."""
+    """Add each person's current groups (the most urgent first) to the rows, and ``group``: the first, or None."""
     groups = live_settings.groups_of(session, {p["identity_id"] for row in rows for p in row["people"]})
     for row in rows:
         for person in row["people"]:
-            person["group"] = groups.get(person["identity_id"])
+            person["groups"] = groups.get(person["identity_id"]) or []
+            person["group"] = (person["groups"] or [None])[0]
     return rows
 
 
@@ -225,10 +239,12 @@ WITH e AS (
     -- The summary the database keeps of each event (migration 20261223_0010): about 60 bytes, not the event.
     SELECT event_id AS id, observed_at, strangers, named
     FROM event_summary WHERE observed_at >= :since AND observed_at < :until
+        -- Not counted: visits of nobody but people of hidden groups.
+        AND NOT (strangers = 0 AND cardinality(named) > 0 AND named <@ CAST(:hidden AS text[]))
 ), named AS (
     SELECT e.id, p.pid
     FROM e CROSS JOIN LATERAL unnest(e.named) AS p(pid)
-    WHERE NOT EXISTS (
+    WHERE p.pid <> ALL(CAST(:hidden AS text[])) AND NOT EXISTS (
         SELECT 1 FROM feedback f
         WHERE f.event_id = e.id AND f.actor = :actor AND f.feedback_type = 'reject_match' AND f.identity_id::text = p.pid
     )
@@ -258,7 +274,8 @@ def overview(session: Session, since: datetime, hours: int, *, latest: int = 8) 
     buckets = [{"start": (since + timedelta(hours=h)).isoformat(), "known": 0, "strangers": 0} for h in range(hours)]
     totals = {"visits": 0, "known_visits": 0, "stranger_visits": 0, "strangers": 0}
     people_seen = 0
-    for row in session.execute(_COUNTS, {"since": since, "until": until, "hours": hours, "actor": ACTOR}):
+    hidden = sorted(live_settings.hidden_people(session))
+    for row in session.execute(_COUNTS, {"since": since, "until": until, "hours": hours, "actor": ACTOR, "hidden": hidden}):
         totals["visits"] += row.visits
         totals["stranger_visits"] += row.stranger_visits
         totals["strangers"] += row.strangers
@@ -313,6 +330,7 @@ def people(
     if not identities:
         return [], total
     ids = [identity.id for identity in identities]
+    memberships = live_settings.groups_of(session, ids)
     page = limit is not None
     counted = select(IdentityEmbedding.identity_id, func.count()).where(IdentityEmbedding.model_name == model_name)
     if page:
@@ -329,7 +347,8 @@ def people(
             "display_name": identity.display_name,
             "photos": photos.get(identity.id, 0),
             "registered_at": identity.created_at.isoformat() if identity.created_at else None,
-            "group": live_settings.group_of(identity),
+            "groups": (mine := memberships.get(str(identity.id)) or []),
+            "group": mine[0] if mine else None,
             "has_photo": bool(identity.primary_s3_key),
             "consent": consents.get(identity.id),
             "visits": visit.visits if visit else 0,
@@ -379,8 +398,8 @@ def alerts(session: Session, since: datetime, *, limit: int = 50) -> list[dict[s
     was made with, so a person moved to another group later does not change past alerts. The
     pop-up rules are read now, so a change applies to the alerts still to be shown.
     """
-    rules = live_settings.alert_rules(live_settings.stored(session))
-    wanted = [category for category in live_settings.CATEGORIES if rules[category]["popup"]]
+    rules, urgency = live_settings.rules_now(session)
+    wanted = [category for category in urgency if rules[category]["popup"]]
     if not wanted:
         return []
     rows = session.execute(
@@ -392,12 +411,12 @@ def alerts(session: Session, since: datetime, *, limit: int = 50) -> list[dict[s
     ).all()
     groups = live_settings.groups_of(session, {p for event, _ in rows for p in live_settings.people_in(event)})
     corrections = _corrections(session, [event.id for event, _ in rows])
-    recorded = _recorded_categories(session, [event.id for event, _ in rows])
+    recorded = _recorded_categories(session, [event.id for event, _ in rows], urgency)
     found = []
     for event, name in rows:
         row = _row(event, name, corrections.get(event.id))
         people = [p["identity_id"] for p in row["people"] if not p["rejected"]]
-        kinds = recorded.get(event.id) or live_settings.categories(people, groups, bool(row["strangers"]))
+        kinds = recorded.get(event.id) or live_settings.categories(people, groups, bool(row["strangers"]), urgency)
         decision = live_settings.decide(kinds, rules)
         if decision["popup"]:
             found.append({**row, "categories": kinds, "sound": decision["sound"], "saved_at": event.created_at.isoformat()})
@@ -406,15 +425,17 @@ def alerts(session: Session, since: datetime, *, limit: int = 50) -> list[dict[s
     return with_groups(session, found)
 
 
-def _recorded_categories(session: Session, event_ids: list[uuid.UUID]) -> dict[uuid.UUID, list[str]]:
-    """The categories each event's alert was made with, where it has one."""
+def _recorded_categories(
+    session: Session, event_ids: list[uuid.UUID], urgency: list[str],
+) -> dict[uuid.UUID, list[str]]:
+    """The categories each event's alert was made with, where it has one (less groups deleted since)."""
     if not event_ids:
         return {}
     rows = session.execute(
         select(Notification.event_id, Notification.payload_json["categories"]).where(Notification.event_id.in_(event_ids))
     ).all()
     return {
-        event_id: [c for c in kinds if c in live_settings.CATEGORIES]
+        event_id: [c for c in kinds if c in urgency]
         for event_id, kinds in rows if isinstance(kinds, list)
     }
 

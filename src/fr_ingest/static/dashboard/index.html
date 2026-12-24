@@ -229,9 +229,6 @@
           </select></label>
           <label>Put them in a group <select id="import-group">
             <option value="">No group</option>
-            <option value="blocked">Blocked</option>
-            <option value="vip">VIP</option>
-            <option value="staff">Staff</option>
           </select></label>
           <label class="check"><input id="import-confirm" type="checkbox" required> Everybody in this file agreed to be recognised, and I can show how</label>
           <button class="primary">Add them</button>
@@ -250,7 +247,7 @@
         <p id="people-message" role="status"></p>
         <p id="consent-missing" class="warning" hidden></p>
         <table>
-          <thead><tr><th>Name</th><th>Group</th><th>Consent</th><th>Photos</th><th>Visits</th><th>Last seen</th><th>First seen</th><th>Added</th><th></th></tr></thead>
+          <thead><tr><th>Name</th><th>Groups</th><th>Consent</th><th>Photos</th><th>Visits</th><th>Last seen</th><th>First seen</th><th>Added</th><th></th></tr></thead>
           <tbody id="people"></tbody>
         </table>
         <button id="people-more" class="quiet" hidden>Show more</button>
@@ -276,13 +273,11 @@
             <select id="filter-person"><option value="">Anybody</option></select></label>
           <label>Group <select id="filter-group">
             <option value="">Any group</option>
-            <option value="blocked">Blocked</option>
-            <option value="vip">VIP</option>
-            <option value="staff">Staff</option>
           </select></label>
           <label>Camera <select id="filter-camera"><option value="">Any camera</option></select></label>
           <label>From <input id="filter-since" type="date"></label>
           <label>Until <input id="filter-until" type="date"></label>
+          <label class="check" id="filter-hidden-box" hidden><input id="filter-hidden" type="checkbox"> Show hidden groups</label>
           <button type="reset" class="quiet">Clear</button>
         </form>
         <p class="hint">Newest first. Each line is one visit: a person is reported once several photos agree, and not again for a few minutes. Click a line to view the photo.</p>
@@ -305,9 +300,24 @@
       </div>
     </section>
     <section id="tab-settings" role="tabpanel" class="tab" hidden>
+      <div class="card stack" id="groups-card">
+        <h2>Groups</h2>
+        <p class="hint">Put people in groups on the People page; a person can be in several. The order matters: somebody in several groups gets the alerts of the highest of them. Blocked stays first. A <strong>hidden</strong> group's people raise no alert and are left out of Activity, the overview and the live view. Their visits are still recorded: <em>Show hidden groups</em> in Activity shows them.</p>
+        <div class="table-scroll">
+          <table class="groups-table">
+            <thead><tr><th>Group</th><th>People</th><th>Order</th><th>Hidden</th><th></th></tr></thead>
+            <tbody id="groups-list"></tbody>
+          </table>
+        </div>
+        <form id="group-add" class="row" data-needs="admin">
+          <label>New group <input id="group-add-name" type="text" maxlength="40" required placeholder="For example Family" autocomplete="off"></label>
+          <button class="primary">Add group</button>
+        </form>
+        <p id="groups-message" role="status"></p>
+      </div>
       <form id="settings-form" class="card stack">
         <h2>Alerts</h2>
-        <p class="hint">For each kind of visitor: show a pop-up on this dashboard, play a sound with it, and send the alert to <span id="settings-channel"></span>. A visit with several people gets every alert that applies to one of them. Put people in a group on the People page.</p>
+        <p class="hint">For each kind of visitor: show a pop-up on this dashboard, play a sound with it, and send the alert to <span id="settings-channel"></span>. A visit with several people gets every alert that applies to one of them. Groups are set above; a hidden group has no alerts.</p>
         <table class="rules">
           <thead><tr><th>Visitor</th><th>Pop-up</th><th>Sound</th><th>Send alert</th></tr></thead>
           <tbody id="settings-alerts"></tbody>

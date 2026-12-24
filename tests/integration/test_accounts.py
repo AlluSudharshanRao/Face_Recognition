@@ -181,6 +181,10 @@ def test_zip_import_consent_and_search_by_photo() -> None:
         assert client.post("/dashboard/api/people/import", headers=_admin(), data={
             "consent_method": "written", "consent_confirmed": "true"},
             files={"archive": ("people.zip", b"PK nothing", "application/zip")}).status_code == 422
+        unknown_group = client.post("/dashboard/api/people/import", headers=_admin(), data={
+            "consent_method": "written", "consent_confirmed": "true", "group": "g-nothere"},
+            files={"archive": ("people.zip", archive.getvalue(), "application/zip")})
+        assert unknown_group.status_code == 422 and "no group" in unknown_group.json()["detail"]
 
         done = client.post("/dashboard/api/people/import", headers=_admin(), data={
             "consent_method": "written", "consent_confirmed": "true", "group": "vip"},

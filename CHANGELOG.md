@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Dashboard:** groups of your own. Administrators add, rename, order and delete groups on *Settings*, each with its own pop-up, sound and send rules; Blocked, VIP and Staff are there to begin with, and Blocked stays first. A person can be in several groups, and gets the alerts of the first of them. A **hidden** group is for people to ignore: no alerts, and left out of Activity, the overview and the live view, while their visits are still recorded (*Show hidden groups* in Activity). New `GET`/`POST`/`PATCH`/`DELETE /dashboard/api/groups` and `PUT /dashboard/api/people/{identity_id}/groups`; event rows and people carry `groups`. Migration 0014 moves each person's group and the changed alert rules of Blocked, VIP and Staff into the new `person_groups` and `identity_groups` tables
+
 ### Fixed
 
 - **Dashboard:** with a million visits, the alerts check (every 4 s on every open screen) takes 2 ms instead of 190 ms, one person's visits 6 ms instead of 2.2 s, and the 30-day overview 1.7 s instead of 32 s or more. Open home pages share one overview for 10 seconds. Ten people using the dashboard at once no longer make the cameras' results late (51 s before, 0.4 s now): the overview reads a short summary of each visit instead of all its data ([load test report](loadtest/REPORT.md#a-million-visits-december-2026))

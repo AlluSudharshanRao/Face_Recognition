@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -147,10 +148,11 @@ def _filters(
     since: datetime | None = Query(default=None),
     until: datetime | None = Query(default=None),
     new_only: bool = Query(default=False, description="Leave out events marked as dealt with."),
-    group: str | None = Query(default=None, pattern="^(blocked|vip|staff)$", description="Visits of this group."),
+    group: str | None = Query(default=None, pattern=live_settings.GROUP_KEY_PATTERN, description="Visits of this group."),
+    hidden: bool = Query(default=False, description="Also visits of nobody but people of hidden groups."),
 ) -> history.Filters:
     return history.Filters(identity_id=identity_id, camera=camera, who=who, since=since, until=until,
-                           include_ignored=not new_only, group=group)
+                           include_ignored=not new_only, group=group, include_hidden=hidden)
 
 
 def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
@@ -307,6 +309,8 @@ def _recognise(photo: bytes, settings: AppSettings) -> dict[str, Any]:
         found = time.perf_counter()
         with session_scope() as session:
             rows = match_faces(session, faces, model_name=model_name, min_similarity=settings.match_min_similarity)
+            hidden = live_settings.hidden_people(session) if any(row.get("identity_id") for row in rows) else set()
+        rows = [row for row in rows if row.get("identity_id") not in hidden]  # people of hidden groups: not shown
     finally:
         _LIVE_AT_ONCE.release()
     return {
@@ -354,15 +358,33 @@ def _register_face(
 
 
 class GroupBody(BaseModel):
-    group: str | None = Field(default=None, pattern="^(blocked|vip|staff)$")
+    group: str | None = Field(default=None, pattern=live_settings.GROUP_KEY_PATTERN)
+
+
+class GroupsBody(BaseModel):
+    groups: list[str] = Field(max_length=live_settings.MAX_GROUPS)
+
+
+def _groups_answer(session: Any) -> list[dict[str, Any]]:
+    counted = live_settings.members(session)
+    return [{**group.as_dict(), "members": counted.get(group.key, 0)} for group in live_settings.groups(session)]
+
+
+def _check_group_keys(keys: list[str]) -> None:
+    pattern = re.compile(live_settings.GROUP_KEY_PATTERN)
+    if any(not isinstance(key, str) or not pattern.match(key) for key in keys):
+        raise HTTPException(status_code=422, detail="a group is given by its key")
 
 
 def _settings_answer(settings: AppSettings) -> dict[str, Any]:
     """The settings in force, what each may be, and the ones only the environment sets."""
     with session_scope() as session:
-        values = live_settings.current(get_settings(), live_settings.stored(session))
+        known = live_settings.groups(session)
+        values = live_settings.current(get_settings(), live_settings.stored(session), known)
+        groups = _groups_answer(session)
     return {
         **values,
+        "groups": groups,
         "limits": {
             "match_min_similarity": list(live_settings.MATCH_LIMITS),
             "frame_retention_days": list(live_settings.RETENTION_LIMITS),
@@ -619,15 +641,74 @@ def add_dashboard(
         response.headers["X-Total-Count"] = str(total)
         return rows
 
-    @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
-    def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:
-        """Put somebody in a group (blocked, vip or staff), or in none. The alert rules use it."""
+    def _put_in_groups(identity_id: uuid.UUID, keys: list[str]) -> dict[str, Any]:
         with session_scope() as session:
             identity = session.get(Identity, identity_id)
             if identity is None or identity.status != IdentityStatus.ACTIVE:
                 raise HTTPException(status_code=404, detail="identity not found")
-            live_settings.set_group(identity, body.group)
-            return {"identity_id": str(identity.id), "display_name": identity.display_name, "group": body.group}
+            try:
+                groups = live_settings.set_groups(session, identity_id, keys)
+            except live_settings.InvalidSetting as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            answer = {"identity_id": str(identity.id), "display_name": identity.display_name, "groups": groups,
+                      "group": groups[0] if groups else None}
+        with _overviews_lock:
+            _overviews.clear()  # hidden or not: the counts may change
+        return answer
+
+    @app.put("/dashboard/api/people/{identity_id}/groups", dependencies=operator)
+    def set_groups(identity_id: uuid.UUID, body: GroupsBody) -> dict[str, Any]:
+        """Put somebody in exactly these groups (none: in no group). The alert rules use them."""
+        _check_group_keys(body.groups)
+        return _put_in_groups(identity_id, body.groups)
+
+    @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
+    def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:
+        """Put somebody in this one group only, or in none."""
+        return _put_in_groups(identity_id, [body.group] if body.group else [])
+
+    # ---- Groups ----
+
+    @app.get("/dashboard/api/groups", dependencies=viewer)
+    def list_groups() -> list[dict[str, Any]]:
+        """Every group, the most urgent first, with its rules and how many people are in it."""
+        with session_scope() as session:
+            return _groups_answer(session)
+
+    def _changed_groups(change: Callable[[Any], Any]) -> list[dict[str, Any]]:
+        try:
+            with session_scope() as session:
+                change(session)
+                answer = _groups_answer(session)
+        except live_settings.InvalidSetting as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="group not found") from exc
+        live_settings.forget()
+        with _overviews_lock:
+            _overviews.clear()  # hidden or not: the counts may change
+        return answer
+
+    @app.post("/dashboard/api/groups", dependencies=admin, status_code=201)
+    def create_group(request: Request, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """A new group, after the others: ``name``, and ``popup``, ``sound``, ``send`` and ``hidden`` (all off if left out)."""
+        answer = _changed_groups(lambda session: live_settings.create_group(session, body, actor=request.state.actor.name))
+        accounts.note(request, group=str(body.get("name"))[:60])
+        return answer
+
+    @app.patch("/dashboard/api/groups/{key}", dependencies=admin)
+    def change_group(request: Request, key: str, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """Rename it, change its rules, hide or show it, or move it (``position`` 1 is just after Blocked)."""
+        _check_group_keys([key])
+        answer = _changed_groups(lambda session: live_settings.update_group(session, key, body, actor=request.state.actor.name))
+        accounts.note(request, changed=sorted(body)[:10])
+        return answer
+
+    @app.delete("/dashboard/api/groups/{key}", dependencies=admin)
+    def remove_group(key: str) -> list[dict[str, Any]]:
+        """Its people stay in their other groups, or are in none. Blocked cannot be deleted."""
+        _check_group_keys([key])
+        return _changed_groups(lambda session: live_settings.delete_group(session, key))
 
     @app.get("/dashboard/api/people/{identity_id}/photo", dependencies=viewer)
     def person_photo(
@@ -673,7 +754,10 @@ def add_dashboard(
     ) -> dict[str, Any]:
         """Change some settings; the others stay. They apply everywhere within a few seconds."""
         try:
-            changes = live_settings.validate(body)
+            live_settings.validate(body)  # first without the database: nothing is read for a wrong value
+            with session_scope() as session:
+                keys = [group.key for group in live_settings.groups(session)]
+            changes = live_settings.validate(body, keys)
         except live_settings.InvalidSetting as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         days = changes.get("frame_retention_days")

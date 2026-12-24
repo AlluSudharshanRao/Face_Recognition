@@ -283,14 +283,17 @@ def test_wrong_filters_are_refused() -> None:
 @pytest.mark.unit
 def test_wrong_settings_and_groups_are_refused_before_anything_is_saved() -> None:
     client = _Setup().client
-    for body in ({"match_min_similarity": 2}, {"frame_retention_days": -3}, {"alerts": {"boss": {}}}, {"x": 1}):
+    for body in ({"match_min_similarity": 2}, {"frame_retention_days": -3}, {"alerts": {"Boss!": {}}}, {"x": 1}):
         answer = client.put("/dashboard/api/settings", headers=ADMIN, json=body)
         assert answer.status_code == 422, body
     assert "between" in client.put("/dashboard/api/settings", headers=ADMIN, json={"match_min_similarity": 2}).text
     person = "6f1c1a44-3f0b-4b39-9d55-3f0b4b399d55"
-    assert client.put(f"/dashboard/api/people/{person}/group", headers=ADMIN, json={"group": "boss"}).status_code == 422
+    assert client.put(f"/dashboard/api/people/{person}/group", headers=ADMIN, json={"group": "Boss!"}).status_code == 422
     assert client.get("/dashboard/api/alerts?since=yesterday", headers=ADMIN).status_code == 422
-    assert client.get("/dashboard/api/events?group=boss", headers=ADMIN).status_code == 422
+    assert client.get("/dashboard/api/events?group=Boss!", headers=ADMIN).status_code == 422
+    assert client.put(f"/dashboard/api/people/{person}/groups", headers=ADMIN, json={"groups": ["ok", "Boss!"]}).status_code == 422
+    assert client.patch("/dashboard/api/groups/Boss!", headers=ADMIN, json={"name": "x"}).status_code == 422
+    assert client.put(f"/dashboard/api/people/{person}/groups", headers=ADMIN, json={"groups": ["g"] * 51}).status_code == 422
 
 
 @pytest.mark.unit
@@ -377,3 +380,21 @@ def test_a_file_that_is_not_a_photo_is_named_in_the_answer() -> None:
         files=[("photos", ("notes.jpg", b"not a photo", "image/jpeg"))], data={"labels": ["Asha"]},
     )
     assert answer.status_code == 415 and "notes.jpg" in answer.text
+
+
+@pytest.mark.unit
+def test_people_of_hidden_groups_are_left_out_of_the_live_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    from fr_core import live_settings
+    from fr_ingest import dashboard
+
+    rows = [{"bbox": [0, 0, 9, 9], "matched": True, "identity_id": "shown"},
+            {"bbox": [10, 0, 19, 9], "matched": True, "identity_id": "hidden"},
+            {"bbox": [20, 0, 29, 9], "matched": False}]
+    monkeypatch.setattr(dashboard, "_faces_in", lambda photo, settings: ([object()] * 3, "m"))
+    monkeypatch.setattr(dashboard, "match_faces", lambda session, faces, **kw: [dict(r) for r in rows])
+    monkeypatch.setattr(dashboard, "session_scope", contextlib.nullcontext)
+    monkeypatch.setattr(live_settings, "hidden_people", lambda session: {"hidden"})
+    answer = dashboard._recognise(JPEG, _settings())
+    assert [face.get("identity_id") for face in answer["faces"]] == ["shown", None]  # strangers still shown

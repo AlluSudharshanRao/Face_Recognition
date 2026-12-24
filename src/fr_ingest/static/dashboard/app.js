@@ -15,8 +15,51 @@ const LIVE_STALE_MS = 1500;
 // New alerts are asked for this often; the server's answer says up to when it looked.
 const ALERT_POLL_MS = 4000;
 const SOUND_KEY = "fr-alert-sound";
-const GROUP_NAMES = { blocked: "Blocked", vip: "VIP", staff: "Staff" };
-const CATEGORY_NAMES = { blocked: "Blocked person", vip: "VIP", staff: "Staff", known: "Known person", unknown: "Unknown person" };
+// The groups are named on the Settings page; these three are there to begin with, and keep their colours.
+const BUILT_IN_GROUPS = ["blocked", "vip", "staff"];
+let groupList = [];  // every group, the most urgent first, as /dashboard/api/groups gives them
+
+function groupOf(key) {
+  return groupList.find((group) => group.key === key);
+}
+function groupName(key) {
+  return groupOf(key)?.name || "A deleted group";
+}
+function categoryName(key) {
+  if (key === "known") return "Known person";
+  if (key === "unknown") return "Unknown person";
+  if (key === "blocked") return `${groupName(key)} person`;
+  return groupName(key);
+}
+function groupClass(key) {
+  return BUILT_IN_GROUPS.includes(key) ? key : "custom";
+}
+function groupChip(key) {
+  const hidden = groupOf(key)?.hidden;
+  return el("span", { class: `chip group ${groupClass(key)}${hidden ? " hidden" : ""}`, title: hidden ? "A hidden group" : "" },
+    groupName(key));
+}
+function personGroups(person) {
+  return person.groups || (person.group ? [person.group] : []);
+}
+
+async function loadGroups() {
+  groupList = await api("/dashboard/api/groups");
+  fillGroupChoices();
+}
+
+// The lists to choose a group from: Activity's filter and the ZIP import.
+function fillGroupChoices() {
+  for (const [id, first] of [["filter-group", "Any group"], ["import-group", "No group"]]) {
+    const select = $(id);
+    const before = select.value;
+    select.replaceChildren(el("option", { value: "" }, first),
+      ...groupList.map((group) => el("option", { value: group.key }, group.name + (group.hidden ? " (hidden)" : ""))));
+    select.value = groupList.some((group) => group.key === before) ? before : "";
+  }
+  $("filter-hidden-box").hidden = !groupList.some((group) => group.hidden);
+  if ($("filter-hidden-box").hidden) $("filter-hidden").checked = false;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -164,6 +207,9 @@ async function start() {
   $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = false;
   showForRole();
   showSoundSetting();
+  try {
+    await loadGroups();
+  } catch { /* the names of groups are shown once they can be read */ }
   startAlerts();
   const tab = document.querySelector(`nav [data-tab="${currentTab}"]`);
   openTab(tab && tab.offsetParent !== null ? currentTab : "home");
@@ -1602,7 +1648,7 @@ function chips(row) {
     } else {
       const score = typeof person.similarity === "number" ? ` · ${percent(person.similarity)}` : "";
       list.push(el("span", { class: "chip known" }, name + score));
-      if (person.group) list.push(el("span", { class: `chip group ${person.group}` }, GROUP_NAMES[person.group]));
+      for (const key of personGroups(person)) list.push(groupChip(key));
     }
   }
   if (row.strangers) list.push(el("span", { class: "chip stranger" }, row.strangers === 1 ? "Unknown" : `${row.strangers} unknown`));
@@ -1780,7 +1826,7 @@ function showEventText(row) {
   $("event-people").replaceChildren(...row.people.map((person) => {
     const name = person.display_name || "A removed person";
     const parts = [el("strong", {}, person.rejected ? `Not ${name}` : name)];
-    if (person.group && !person.rejected) parts.push(el("span", { class: `chip group ${person.group}` }, GROUP_NAMES[person.group]));
+    if (!person.rejected) parts.push(...personGroups(person).map(groupChip));
     if (typeof person.similarity === "number") parts.push(el("span", { class: "detail" }, `${percent(person.similarity)} match`));
     parts.push(el("button", { class: "quiet", "data-needs": "operator", onclick: () => markWrong(row, person) },
       person.rejected ? "Undo" : `Not ${name}`));
@@ -2010,6 +2056,7 @@ function historyQuery() {
   if ($("filter-person").value) query.set("identity_id", $("filter-person").value);
   if ($("filter-camera").value) query.set("camera", $("filter-camera").value);
   if ($("filter-group").value) query.set("group", $("filter-group").value);
+  if ($("filter-hidden").checked) query.set("hidden", "true");
   if ($("filter-since").value) query.set("since", new Date(`${$("filter-since").value}T00:00`).toISOString());
   if ($("filter-until").value) {
     const end = new Date(`${$("filter-until").value}T00:00`);
@@ -2123,27 +2170,47 @@ function avatar(person) {
   return frame;
 }
 
+// A person's groups, ticked in a list under them: several can be ticked.
 function groupPicker(person) {
-  const picker = el("select", { "aria-label": `Group of ${person.display_name}`, class: "group-picker" },
-    el("option", { value: "" }, "No group"),
-    ...Object.entries(GROUP_NAMES).map(([value, label]) => el("option", { value }, label)));
-  picker.value = person.group || "";
-  picker.disabled = !can("operator");
-  picker.addEventListener("change", async () => {
-    const group = picker.value || null;
+  const summary = el("summary", { "aria-label": `Groups of ${person.display_name}` });
+  const showChosen = () => {
+    const keys = personGroups(person);
+    summary.replaceChildren(...(keys.length ? keys.map(groupChip) : [el("span", { class: "muted" }, "No group")]));
+  };
+  showChosen();
+  const choices = el("div", { class: "choices" }, ...groupList.map((group) => {
+    const box = el("input", { type: "checkbox", value: group.key });
+    box.checked = personGroups(person).includes(group.key);
+    box.disabled = !can("operator");
+    return el("label", { class: "check" }, box, group.name + (group.hidden ? " (hidden)" : ""));
+  }));
+  if (!groupList.length) choices.append(el("span", { class: "muted" }, "No groups yet: add them on Settings."));
+  choices.addEventListener("change", async () => {
+    const wanted = [...choices.querySelectorAll("input:checked")].map((box) => box.value);
     try {
-      await api(`/dashboard/api/people/${person.identity_id}/group`, {
-        method: "PUT", body: JSON.stringify({ group }),
+      const answer = await api(`/dashboard/api/people/${person.identity_id}/groups`, {
+        method: "PUT", body: JSON.stringify({ groups: wanted }),
       });
-      person.group = group;
-      say("people-message", group ? `${person.display_name} is now in the group ${GROUP_NAMES[group]}.` : `${person.display_name} is in no group now.`, "success");
+      person.groups = answer.groups;
+      person.group = answer.group;
+      showChosen();
+      say("people-message", answer.groups.length
+        ? `${person.display_name} is now in ${answer.groups.map(groupName).join(", ")}.`
+        : `${person.display_name} is in no group now.`, "success");
     } catch (error) {
-      picker.value = person.group || "";
+      for (const box of choices.querySelectorAll("input")) box.checked = personGroups(person).includes(box.value);
       say("people-message", explain(error), "error");
     }
   });
-  return picker;
+  return el("details", { class: "group-picker" }, summary, choices);
 }
+
+// An open list of groups closes when somebody clicks elsewhere.
+document.addEventListener("click", (event) => {
+  for (const open of document.querySelectorAll("details.group-picker[open]")) {
+    if (!open.contains(event.target)) open.open = false;
+  }
+});
 
 // The camera's face next to the registered one, for each person named at the visit.
 function faceCrop(bitmap, bbox, side = 128) {
@@ -2296,9 +2363,9 @@ function showToast(alert) {
     });
     sides.push(el("figure", {}, registered, el("figcaption", {}, "Registered")));
   }
-  const toast = el("div", { class: `toast ${main}`, role: "alert" },
+  const toast = el("div", { class: `toast ${BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom"}`, role: "alert" },
     el("div", { class: "toast-head" },
-      el("strong", {}, CATEGORY_NAMES[main]),
+      el("strong", {}, categoryName(main)),
       el("span", { class: "muted" }, `${alert.camera_name} · ${timeOfDay.format(new Date(alert.observed_at))}`)),
     el("p", {}, eventTitle(alert)),
     el("div", { class: "faces-side" }, ...sides),
@@ -2333,7 +2400,9 @@ $("alerts-open").addEventListener("click", async () => {
     say("alerts-message", answer.alerts.length ? "" : "No alerts today.");
     $("alerts-list").replaceChildren(...answer.alerts.map((alert) => {
       const card = eventCard(alert);
-      card.querySelector(".chips").prepend(el("span", { class: `chip category ${alert.categories[0]}` }, CATEGORY_NAMES[alert.categories[0]]));
+      const main = alert.categories[0];
+      const kind = BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom";
+      card.querySelector(".chips").prepend(el("span", { class: `chip category ${kind}` }, categoryName(main)));
       card.addEventListener("click", () => dialog.close(), { capture: true });
       return card;
     }));
@@ -2360,13 +2429,24 @@ async function loadSettings() {
 }
 
 function fillSettings(values, info) {
-  $("settings-alerts").replaceChildren(...Object.entries(CATEGORY_NAMES).map(([category, label]) => el("tr", {},
-    el("th", { scope: "row" }, category === "known" ? "Known person, in no group" : label),
+  if (info.groups) {
+    groupList = info.groups;
+    fillGroupChoices();
+    fillGroups();
+  }
+  const rows = [
+    ...groupList.map((group) => [group.key, group.name, group]),
+    ["known", "Known person, in no group", null],
+    ["unknown", "Unknown person", null],
+  ];
+  // A hidden group's rules are kept, but none applies: shown, not changeable, until it is shown again.
+  $("settings-alerts").replaceChildren(...rows.map(([category, label, group]) => el("tr", {},
+    el("th", { scope: "row" }, label, group?.hidden ? el("span", { class: "muted small" }, " · hidden: no alerts") : ""),
     ...["popup", "sound", "send"].map((rule) => {
       const box = el("input", { type: "checkbox", "data-category": category, "data-rule": rule,
         "aria-label": `${label}: ${{ popup: "pop-up", sound: "sound", send: "send alert" }[rule]}` });
-      box.checked = Boolean(values.alerts[category][rule]);
-      box.disabled = !can("admin");
+      box.checked = Boolean(group ? group[rule] : values.alerts[category]?.[rule]);
+      box.disabled = !can("admin") || Boolean(group?.hidden);
       return el("td", {}, box);
     }))));
   $("settings-match").value = Math.round(values.match_min_similarity * 100);
@@ -2413,7 +2493,7 @@ async function saveSettings(body, done) {
 $("settings-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const alerts = {};
-  for (const box of $("settings-alerts").querySelectorAll("input")) {
+  for (const box of $("settings-alerts").querySelectorAll("input:not(:disabled)")) {
     (alerts[box.dataset.category] ||= {})[box.dataset.rule] = box.checked;
   }
   saveSettings({
@@ -2422,6 +2502,73 @@ $("settings-form").addEventListener("submit", (event) => {
     frame_retention_days: Number($("settings-days").value),
     unknown_retention_days: Number($("settings-unknown").value),
   }, "Saved. It applies to every camera within a few seconds.");
+});
+
+// ---- Groups (Settings) ----
+
+function fillGroups() {
+  const admin = can("admin");
+  const last = groupList.length - 1;
+  $("groups-list").replaceChildren(...groupList.map((group, index) => {
+    const name = el("input", { type: "text", value: group.name, maxlength: "40", "aria-label": `Name of the group ${group.name}` });
+    name.disabled = !admin;
+    name.addEventListener("change", () => {
+      const wanted = name.value.trim();
+      if (!wanted || wanted === group.name) { name.value = group.name; return; }
+      changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { name: wanted }, `Renamed to ${wanted}.`);
+    });
+    const order = el("span", { class: "order" });
+    if (!group.first) {
+      const up = el("button", { type: "button", class: "quiet", "aria-label": `Move ${group.name} up` }, "↑");
+      const down = el("button", { type: "button", class: "quiet", "aria-label": `Move ${group.name} down` }, "↓");
+      up.disabled = !admin || index <= 1;  // Blocked stays first
+      down.disabled = !admin || index >= last;
+      up.addEventListener("click", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { position: index - 1 }, `${group.name} moved up.`));
+      down.addEventListener("click", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { position: index + 1 }, `${group.name} moved down.`));
+      order.append(up, down);
+    } else {
+      order.append(el("span", { class: "muted small" }, "always first"));
+    }
+    const hidden = el("input", { type: "checkbox", "aria-label": `Hide ${group.name}` });
+    hidden.checked = group.hidden;
+    hidden.disabled = !admin;
+    hidden.addEventListener("change", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { hidden: hidden.checked },
+      hidden.checked ? `${group.name} is hidden: no alerts, and left out of Activity, the overview and the live view.` : `${group.name} is shown again.`));
+    const actions = el("td", { class: "actions" });
+    if (!group.first) {
+      const remove = el("button", { type: "button", class: "quiet", "data-needs": "admin" }, "Delete");
+      remove.addEventListener("click", () => {
+        const who = group.members === 1 ? "Its 1 person stays" : `Its ${group.members} people stay`;
+        if (!window.confirm(`Delete the group ${group.name}? ${who} in their other groups, or in none. Their visits are kept.`)) return;
+        changeGroups(`/dashboard/api/groups/${group.key}`, "DELETE", null, `${group.name} deleted.`);
+      });
+      actions.append(remove);
+    }
+    return el("tr", {}, el("td", {}, name), el("td", {}, String(group.members)), el("td", {}, order), el("td", {}, hidden), actions);
+  }));
+}
+
+async function changeGroups(path, method, body, done) {
+  say("groups-message", "Saving…");
+  try {
+    groupList = await api(path, body === null ? { method } : { method, body: JSON.stringify(body) });
+  } catch (error) {
+    fillGroups();  // as they are on the server
+    return say("groups-message", explain(error), "error");
+  }
+  fillGroupChoices();
+  say("groups-message", done, "success");
+  listsChanged = true;
+  await loadSettings();  // the alert rules follow the groups
+  say("groups-message", done, "success");
+}
+
+$("group-add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const name = $("group-add-name").value.trim();
+  if (!name) return;
+  changeGroups("/dashboard/api/groups", "POST", { name }, `${name} added, at the end of the list. Put people in it on the People page.`)
+    .then(() => { if (groupList.some((group) => group.name === name)) $("group-add-name").value = ""; });
 });
 
 // Removes the changes, so that a later change of the server's .env file applies again.
@@ -2644,6 +2791,10 @@ const ACTIONS = [
   [/^POST \/dashboard\/api\/people\/import$/, "Added people from a ZIP"],
   [/^POST \/dashboard\/api\/search$/, "Searched by photo"],
   [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/group$/, "Changed a person's group"],
+  [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/groups$/, "Changed a person's groups"],
+  [/^POST \/dashboard\/api\/groups$/, "Added a group"],
+  [/^PATCH \/dashboard\/api\/groups\/\{key\}$/, "Changed a group"],
+  [/^DELETE \/dashboard\/api\/groups\/\{key\}$/, "Deleted a group"],
   [/^(PUT|DELETE) \/dashboard\/api\/settings$/, "Changed the settings"],
   [/^POST \/dashboard\/api\/users$/, "Added an account"],
   [/^PATCH \/dashboard\/api\/users\/\{user_id\}$/, "Changed an account"],

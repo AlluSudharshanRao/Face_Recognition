@@ -8,7 +8,7 @@ The Face Recognition Console is a web page for running the system without writin
 - correct a wrong identification;
 - watch the computer's camera with a name over every face;
 - check a photo or a video;
-- add and remove people, and put them in a group: blocked, VIP or staff;
+- add and remove people, and put them in groups: Blocked, VIP, Staff, or groups you name yourself, some of them hidden;
 - get a pop-up and a sound when somebody important arrives;
 - change alert rules, matching strictness and how long photos are kept;
 - record each person's consent, and delete unknown visitors after a set time;
@@ -62,6 +62,8 @@ The first page shows today:
 
 **Visits by hour** shows each hour of today as a bar: green for visits with known people only, red and striped for visits with unknown people. Each visit counts once, in the hour of its last photo. Point at a bar for the numbers, or press *Show as a table*.
 
+Visits of nobody but people in hidden groups are not counted, and neither are those people.
+
 **Latest activity** shows the last eight visits with their photos. Click one to open it. The page updates itself every 15 seconds.
 
 "Today" is the day of the computer the page is open on.
@@ -74,8 +76,10 @@ Narrow the list down with:
 
 - **Who:** everyone, known people only, or visits with unknown people;
 - **Person:** one known person. Type a few letters of the name to find them: the list shows the first 50 by name;
+- **Group:** the visits of somebody now in that group, hidden groups included;
 - **Camera:** one camera;
-- **From** and **Until:** a range of days.
+- **From** and **Until:** a range of days;
+- **Show hidden groups:** shown when a group is hidden. Visits of nobody but people in hidden groups are left out unless this is ticked. Visits with somebody else, or with an unknown person, are always shown.
 
 *Clear* removes the filters. *Show more* loads the next 50.
 
@@ -160,6 +164,7 @@ Above the picture is the response time and how many updates come a second. The l
 Good to know:
 
 - Nothing from the live view is saved, put in Activity or sent as an alert, unless *Record to Activity* is on (see below). Only a face you add is kept, as a reference photo.
+- People in hidden groups get no box, and are not listed.
 - Recognition runs in the API, not in the worker, so it is quicker than *Check a photo*: about 0.1 to 0.5 seconds on a laptop, longer with many faces.
 - The boxes come from a picture taken a moment earlier, so they trail a little behind somebody who moves fast. Boxes older than 1.5 seconds disappear.
 - The cameras come first. All browsers with the live view open share 3 pictures a second (`LIVE_VIEW_PICTURES_PER_SECOND`): one browser gets about 3 updates a second, five get one every second or two each. While the cameras' photos are more than 2 seconds late, the live view says *Paused while the cameras catch up* and goes on by itself when they are on time.
@@ -234,12 +239,14 @@ Visits marked *Not this person* do not count for them.
 
 ### Groups
 
-Put somebody in a group in the *Group* column:
+Click somebody's *Groups* and tick the groups they belong to; somebody can be in several. There are three to begin with:
 
 - **Blocked:** somebody who should not be there. By default a pop-up with an urgent sound, and the alert is sent;
 - **VIP:** somebody to welcome. By default a pop-up without sound, and the alert is sent;
 - **Staff:** people who come every day. By default nothing: their visits are recorded, but nobody is alerted;
 - **No group:** everybody else. By default the alert is sent, without a pop-up.
+
+Administrators add, rename, order, hide and delete groups on *Settings* (see below). Somebody in several groups gets the alerts of the first of them in that order: a person in both Blocked and Staff is treated as blocked.
 
 A visit with several people gets every alert that applies to one of them: a staff member with an unknown person still alerts about the unknown person. *Activity* can show the visits of one group.
 
@@ -291,7 +298,9 @@ Somebody already known by that name and face gets the new photos. The answer lis
 
 Only administrators can change settings. Settings changed here apply to every camera and every worker within a few seconds, without a restart. They are kept in the database, and replace the server's own values from its `.env` file. *Use the server's values* removes the changes, so that the `.env` file decides again.
 
-- **Alerts:** for each kind of visitor, whether there is a pop-up, a sound, and whether the alert is sent. Ticking *Sound* ticks *Pop-up* too.
+- **Groups:** every group, in order, with how many people are in it. Type in a name to rename it; *↑* and *↓* change the order (Blocked always stays first); *Add group* adds one at the end, with no alerts; *Delete* removes a group, and its people stay in their other groups, or in none, with their visits kept. At most 50 groups, each with its own name (case does not count).
+- **Hidden** groups are for people to ignore, such as family at home. Their people raise no alert, not even a pop-up, and are left out of Activity, the overview and the live view (no box is drawn around them). Their visits are still recorded: tick *Show hidden groups* in Activity to see them. A visit with them and somebody else is shown for the other person, and a stranger with them is still alerted. Somebody in a hidden group and a group above it, such as Blocked, is treated as that group, and is not hidden.
+- **Alerts:** for each group and for people in no group or unknown, whether there is a pop-up, a sound, and whether the alert is sent. Ticking *Sound* ticks *Pop-up* too. A hidden group's rules are kept but greyed out until it is shown again. *Use the server's values* resets the rules of Blocked, VIP, Staff, people in no group and unknown people; the groups you added keep theirs.
 - **Match needed to name somebody:** `MATCH_MIN_SIMILARITY`, as a percentage. Higher gives fewer wrong names but more people shown as unknown. It applies to new photos; visits already recorded keep their names.
 - **Keep camera photos for:** `FRAME_RETENTION_DAYS`. The photo storage deletes older photos itself, once a day. 0 keeps them forever.
 - **Delete visits of unknown people after:** `UNKNOWN_RETENTION_DAYS`. Visits where nobody was recognised are deleted with their photos and face data, once an hour; in visits with a known person too, only the unknown people's face data goes. 0, the default, keeps them forever. Somebody never named gave no consent, so a short time, such as 30 days, is safer.

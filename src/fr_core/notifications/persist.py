@@ -71,11 +71,12 @@ def persist_and_dispatch_notification(
     payload = _build_payload(event)
     # The groups of the people in it, and the rules set on the dashboard, decide whether it is sent.
     people = live_settings.people_in(event)
+    rules, urgency = live_settings.rules_now(session)
     found = live_settings.categories(
-        people, live_settings.groups_of(session, people), live_settings.has_strangers(event),
+        people, live_settings.groups_of(session, people), live_settings.has_strangers(event), urgency,
     )
     payload["categories"] = found
-    send = live_settings.decide(found, live_settings.alert_rules(live_settings.stored(session)))["send"]
+    send = live_settings.decide(found, rules)["send"]
     if not send:
         row = Notification(
             event_id=event_id,

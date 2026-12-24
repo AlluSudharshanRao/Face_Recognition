@@ -339,10 +339,8 @@ def import_people(
                 if not latest or latest[0]["action"] != "given":  # importing again records nothing twice
                     _add_consent(session, uuid.UUID(entry["identity_id"]), action="given", method=method, purpose=None,
                                  notes=f"Added from the ZIP file {source}", actor=actor)
-                if group:
-                    identity = session.get(Identity, uuid.UUID(entry["identity_id"]))
-                    if identity is not None:
-                        live_settings.set_group(identity, group)
+                if group:  # their other groups stay
+                    live_settings.add_to_group(session, uuid.UUID(entry["identity_id"]), group)
         report.append(entry)
     return report
 
@@ -437,13 +435,17 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
         archive: UploadFile = File(...),
         consent_method: str = Form(..., pattern="^(written|digital|verbal|other)$"),
         consent_confirmed: bool = Form(...),
-        group: str | None = Form(default=None, pattern="^(blocked|vip|staff)$"),
+        group: str | None = Form(default=None, pattern=live_settings.GROUP_KEY_PATTERN),
         settings: AppSettings = Depends(get_app_settings),
         s3: Any = Depends(get_s3_client),
     ) -> dict[str, Any]:
         """Add or complete many people at once, from a ZIP of their photos."""
         if not consent_confirmed:
             raise HTTPException(status_code=422, detail="confirm that everybody in the ZIP gave consent")
+        if group:
+            with session_scope() as session:
+                if group not in {known.key for known in live_settings.groups(session)}:
+                    raise HTTPException(status_code=422, detail=f"there is no group {group}")
         people, skipped = read_zip(archive.file, max_photo_bytes=settings.ingest_max_upload_bytes)
         if not people:
             raise HTTPException(status_code=422, detail="no photos were found in the ZIP")

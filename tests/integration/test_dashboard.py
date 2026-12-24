@@ -235,7 +235,14 @@ def test_groups_decide_alerts_and_settings_apply_everywhere() -> None:
     from datetime import UTC, datetime, timedelta
 
     from fr_core import live_settings
-    from fr_core.db.models import AppSetting, Event, EventType, Identity, Notification, RecognitionStatus
+    from fr_core.db.models import (
+        AppSetting,
+        Event,
+        EventType,
+        Identity,
+        Notification,
+        RecognitionStatus,
+    )
     from fr_core.notifications import persist_and_dispatch_notification
     from fr_core.notifications.dispatcher import LogNotificationDispatcher
     from fr_ingest.deps import get_app_settings, get_s3_client_cached
@@ -357,7 +364,14 @@ def test_the_overview_counts_in_the_database_as_the_rows_say() -> None:
 
     from sqlalchemy import delete
 
-    from fr_core.db.models import Event, EventType, Feedback, FeedbackType, Identity, RecognitionStatus
+    from fr_core.db.models import (
+        Event,
+        EventType,
+        Feedback,
+        FeedbackType,
+        Identity,
+        RecognitionStatus,
+    )
     from fr_ingest import history
 
     suffix = uuid.uuid4().hex[:8]
@@ -421,3 +435,155 @@ def test_the_overview_counts_in_the_database_as_the_rows_say() -> None:
         with session_scope() as session:
             session.execute(delete(Event).where(Event.camera_name == camera))
             session.execute(delete(Identity).where(Identity.display_name.like(f"pytest-count-{suffix}%")))
+
+
+@pytest.mark.integration
+def test_groups_can_be_added_moved_hidden_and_deleted() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import delete
+
+    from fr_core import live_settings
+    from fr_core.db.models import (
+        Event,
+        EventType,
+        Identity,
+        Notification,
+        RecognitionStatus,
+    )
+    from fr_core.notifications import persist_and_dispatch_notification
+    from fr_core.notifications.dispatcher import LogNotificationDispatcher
+
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    client = TestClient(create_app())
+    camera = f"pytest-groups-{suffix}"
+    day = datetime(2031, 3, 4, tzinfo=UTC)  # a day of its own, for the overview's counts
+    with session_scope() as session:
+        asha, ravi = (str(enroll_identity(session, display_name=f"pytest-groups-{suffix}-{who}", image_bytes=_jpeg(seed),
+                                          embedder=get_embedder(settings), model_name=settings.embedding_model_name))
+                      for who, seed in (("asha", 31), ("ravi", 32)))
+
+    def call(method: str, path: str, body: dict | None = None, status: int = 200) -> object:
+        answer = client.request(method, path, headers=_admin(), json=body)
+        assert answer.status_code == status, (path, answer.text)
+        return answer.json()
+
+    def visit(minute: int, *people: str, strangers: int = 0) -> str:
+        with session_scope() as session:
+            event = Event(request_id=f"pytest-{suffix}-{minute}", device_id="pytest", camera_name=camera,
+                          event_type=EventType.FACE_RECOGNITION, raw_s3_key="", observed_at=day + timedelta(minutes=minute),
+                          recognition_status=RecognitionStatus.MATCHED,
+                          metadata_json={"visit_id": str(minute), "unknown_track_count": strangers, "identities": [
+                              {"identity_id": p, "display_name": "x", "max_similarity": 0.9} for p in people]})
+            session.add(event)
+            session.flush()
+            persist_and_dispatch_notification(session, event_id=event.id, settings=settings,
+                                              dispatcher=LogNotificationDispatcher())
+            return str(event.id)
+
+    def sent(event_id: str) -> tuple[str, list[str]]:
+        with session_scope() as session:
+            note = session.query(Notification).filter(Notification.event_id == uuid.UUID(event_id)).one()
+            return note.status.value, note.payload_json["categories"]
+
+    def shown(**params: str) -> list[str]:
+        rows = client.get("/dashboard/api/events", headers=_admin(), params={"camera": camera, **params}).json()
+        return sorted(r["event_id"] for r in rows)
+
+    def counted() -> dict:
+        return call("GET", f"/dashboard/api/overview?since={day.isoformat().replace('+00:00', 'Z')}&hours=24")["totals"]
+
+    made: list[str] = []
+    try:
+        groups = call("POST", "/dashboard/api/groups", {"name": f"  pytest Family {suffix} ", "popup": True}, status=201)
+        family = groups[-1]
+        assert (family["name"], family["popup"], family["send"], family["hidden"], family["members"]) == (
+            f"pytest Family {suffix}", True, False, False, 0)
+        made.append(family["key"])
+        call("POST", "/dashboard/api/groups", {"name": f"PYTEST family {suffix}"}, status=422)  # the same name
+        ignored = call("POST", "/dashboard/api/groups", {"name": f"pytest Ignored {suffix}", "hidden": True}, status=201)[-1]
+        made.append(ignored["key"])
+
+        # Several groups; the first of them in the groups' order counts.
+        answer = call("PUT", f"/dashboard/api/people/{asha}/groups", {"groups": [ignored["key"], family["key"]]})
+        assert answer["groups"] == [family["key"], ignored["key"]] and answer["group"] == family["key"]
+        call("PUT", f"/dashboard/api/people/{ravi}/groups", {"groups": ["nope"]}, status=422)
+        first = visit(1, asha)
+        assert sent(first) == ("suppressed", [family["key"]])  # Family: a pop-up, nothing sent
+        assert shown() == [first]  # also in a hidden group, but Family comes first: not hidden
+        assert first in [a["event_id"] for a in call("GET", f"/dashboard/api/alerts?since={(datetime.now(UTC) - timedelta(minutes=1)).isoformat().replace('+00:00', 'Z')}")["alerts"]]
+
+        # Ignored moved up, just after Blocked: it is Asha's first group now, and it is hidden.
+        groups = call("PATCH", f"/dashboard/api/groups/{ignored['key']}", {"position": 1})
+        assert [g["key"] for g in groups][:2] == ["blocked", ignored["key"]]
+        assert [g["position"] for g in groups] == list(range(len(groups)))
+        quiet = visit(2, asha)
+        assert sent(quiet) == ("suppressed", [ignored["key"]])
+        both = visit(3, asha, ravi)  # Ravi is in no group: the visit is shown and counted for him
+        stranger = visit(4, asha, strangers=1)
+        assert sent(stranger) == ("sent", [ignored["key"], "unknown"])
+        made += [first, quiet, both, stranger]
+
+        # Activity leaves out the visits of nobody but hidden people, unless asked for.
+        assert shown() == sorted([both, stranger])
+        assert shown(hidden="true") == sorted([first, quiet, both, stranger])
+        assert shown(group=ignored["key"]) == sorted([first, quiet, both, stranger])
+        assert shown(identity_id=asha) == sorted([first, quiet, both, stranger])
+        totals = counted()
+        assert (totals["visits"], totals["known_visits"], totals["stranger_visits"], totals["people_seen"]) == (2, 1, 1, 1)
+
+        # Shown again: everything counts.
+        call("PATCH", f"/dashboard/api/groups/{ignored['key']}", {"hidden": False, "name": f"pytest Quiet {suffix}"})
+        assert shown() == sorted([first, quiet, both, stranger])
+        totals = counted()
+        assert (totals["visits"], totals["known_visits"], totals["people_seen"]) == (4, 3, 2)
+
+        # The rules of a group are set with the others; "use the server's values" leaves a new group's alone.
+        call("PUT", "/dashboard/api/settings", {"alerts": {family["key"]: {"send": True}, "known": {"popup": True}}})
+        settings_now = call("GET", "/dashboard/api/settings")
+        assert settings_now["alerts"][family["key"]] == {"popup": True, "sound": False, "send": True}
+        assert settings_now["alerts"]["known"]["popup"] is True
+        call("PUT", "/dashboard/api/settings", {"alerts": {"g-nothere": {"send": True}}}, status=422)
+        reset = call("DELETE", "/dashboard/api/settings")
+        assert reset["alerts"][family["key"]]["send"] is True and reset["alerts"]["known"]["popup"] is False
+
+        # Wrong changes are refused, and change nothing.
+        assert call("GET", "/dashboard/api/groups") == call("GET", "/dashboard/api/settings")["groups"]
+        call("POST", "/dashboard/api/groups", {"name": "x", "popup": "yes"}, status=422)
+        call("POST", "/dashboard/api/groups", {"name": "x", "colour": "red"}, status=422)
+        call("PATCH", f"/dashboard/api/groups/{family['key']}", {"colour": "red"}, status=422)
+        call("PATCH", f"/dashboard/api/groups/{family['key']}", {"name": "vip"}, status=422)  # VIP's, whatever the case
+        call("DELETE", "/dashboard/api/groups/g-nothere", status=404)
+        with session_scope() as session, pytest.raises(live_settings.InvalidSetting, match="no group"):
+            live_settings.add_to_group(session, uuid.UUID(ravi), "g-nothere")
+
+        # At most 50 groups.
+        while len(groups := call("GET", "/dashboard/api/groups")) < live_settings.MAX_GROUPS:
+            made.append(call("POST", "/dashboard/api/groups", {"name": f"pytest {suffix} {len(groups)}"}, status=201)[-1]["key"])
+        refused = call("POST", "/dashboard/api/groups", {"name": f"pytest {suffix} one more"}, status=422)
+        assert "at most 50" in refused["detail"]
+
+        # Blocked stays first and cannot be deleted.
+        call("PATCH", "/dashboard/api/groups/blocked", {"position": 2}, status=422)
+        call("PATCH", f"/dashboard/api/groups/{family['key']}", {"position": 0}, status=422)
+        call("DELETE", "/dashboard/api/groups/blocked", status=422)
+        call("PATCH", "/dashboard/api/groups/g-nothere", {"name": "x"}, status=404)
+
+        # Deleted: its people are left in their other groups, and alerts made with it lose it.
+        groups = call("DELETE", f"/dashboard/api/groups/{ignored['key']}")
+        made.remove(ignored["key"])
+        assert ignored["key"] not in [g["key"] for g in groups]
+        [me] = [p for p in call("GET", "/dashboard/api/people?search=" + f"pytest-groups-{suffix}-asha") if p["identity_id"] == asha]
+        assert me["groups"] == [family["key"]]
+    finally:
+        with session_scope() as session:
+            for event in session.query(Event).filter(Event.camera_name == camera):
+                session.query(Notification).filter(Notification.event_id == event.id).delete()
+                session.delete(event)
+        for key in [m for m in made if m.startswith("g-")]:
+            client.delete(f"/dashboard/api/groups/{key}", headers=_admin())
+        for person in (asha, ravi):
+            client.delete(f"/identities/{person}", headers=_admin())
+        with session_scope() as session:
+            session.execute(delete(Identity).where(Identity.display_name.like(f"pytest-groups-{suffix}%")))
