@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard:** *Check a video* refused clips over 6 MB ("request body exceeds 6291456 bytes"): its uploads were held to the photo limit. They now get `VIDEO_MAX_UPLOAD_BYTES` (50 MB by default), like the cameras' videos
 - **Dashboard:** with a million visits, the alerts check (every 4 s on every open screen) takes 2 ms instead of 190 ms, one person's visits 6 ms instead of 2.2 s, and the 30-day overview 1.7 s instead of 32 s or more. Open home pages share one overview for 10 seconds. Ten people using the dashboard at once no longer make the cameras' results late (51 s before, 0.4 s now): the overview reads a short summary of each visit instead of all its data ([load test report](loadtest/REPORT.md#a-million-visits-december-2026))
 - **Recognition:** with 20,000 registered people the vector index sometimes missed the right person (47 of 50 in one load test, 98 of 100 in another). It now searches more widely and named the right one 100 times in 100, in 7 ms
 - **Dashboard:** search by photo found 92% of a registered person's visits and 59% of an unknown visitor's in a million. It now compares fingerprints of all faces, then the closest exactly, and found all of them; the faces of the people the photo looks like are compared exactly as well
