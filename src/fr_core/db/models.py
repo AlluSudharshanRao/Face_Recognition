@@ -8,9 +8,9 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Any
 
-from pgvector.sqlalchemy import Vector
-from sqlalchemy import DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func
-from sqlalchemy.dialects.postgresql import JSONB, UUID
+from pgvector.sqlalchemy import BIT, Vector
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func, text
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from fr_core.db.metadata import metadata
@@ -119,6 +119,8 @@ class IdentityEmbedding(Base):
     __table_args__ = (
         Index("ix_identity_embeddings_identity_id_model_name", "identity_id", "model_name"),
         Index("ix_identity_embeddings_model_name", "model_name"),
+        Index("ix_identity_embeddings_embedding_hnsw", "embedding", postgresql_using="hnsw",
+              postgresql_with={"m": 16, "ef_construction": 64}, postgresql_ops={"embedding": "vector_cosine_ops"}),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -147,7 +149,11 @@ class Event(Base):
     __tablename__ = "events"
     __table_args__ = (
         Index("ix_events_observed_at", "observed_at"),
+        Index("ix_events_created_at", "created_at"),
+        Index("ix_events_camera_name_observed_at", "camera_name", "observed_at"),
         Index("ix_events_matched_identity_id", "matched_identity_id"),
+        # Old unknown visitors, to delete them (migration 0011).
+        Index("ix_events_unknown_observed_at", "observed_at", postgresql_where=text("recognition_status = 'unknown'")),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -229,6 +235,7 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
     __table_args__ = (
         Index("ix_audit_log_request_id_stage", "request_id", "stage"),
+        Index("ix_audit_log_created_at", "created_at"),
         Index("ix_audit_log_event_id_created_at", "event_id", "created_at"),
     )
 
@@ -278,3 +285,131 @@ class Feedback(Base):
 
     event: Mapped[Event | None] = relationship(back_populates="feedback_entries")
     identity: Mapped[Identity | None] = relationship(back_populates="feedback_entries")
+
+
+class AppSetting(Base):
+    """A setting changed on the dashboard; absent keys keep the value from the environment."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(String(200))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+
+class User(Base):
+    """Somebody who signs in to the dashboard, with a role: admin, operator or viewer."""
+
+    __tablename__ = "users"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    username: Mapped[str] = mapped_column(String(100), unique=True)
+    display_name: Mapped[str] = mapped_column(String(200))
+    role: Mapped[str] = mapped_column(String(20))
+    password_hash: Mapped[str] = mapped_column(String(300))
+    active: Mapped[bool] = mapped_column(Boolean, default=True)
+    must_change_password: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[str | None] = mapped_column(String(200))
+    last_sign_in_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class UserSession(Base):
+    """A signed-in browser. Only a hash of its cookie is kept."""
+
+    __tablename__ = "user_sessions"
+
+    token_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    address: Mapped[str | None] = mapped_column(String(100))
+
+
+class AccessLog(Base):
+    """Who viewed or changed what on the dashboard, and when."""
+
+    __tablename__ = "access_log"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    actor: Mapped[str] = mapped_column(String(200))
+    role: Mapped[str | None] = mapped_column(String(20))
+    action: Mapped[str] = mapped_column(String(200))
+    target: Mapped[str | None] = mapped_column(String(300))
+    outcome: Mapped[str] = mapped_column(String(40))
+    address: Mapped[str | None] = mapped_column(String(100))
+    detail_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+
+
+class PersonConsent(Base):
+    """One entry of a person's consent record: given or withdrawn. Entries are never changed."""
+
+    __tablename__ = "person_consents"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    identity_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("identities.id", ondelete="CASCADE"))
+    action: Mapped[str] = mapped_column(String(20))
+    method: Mapped[str | None] = mapped_column(String(40))
+    purpose: Mapped[str | None] = mapped_column(String(300))
+    notes: Mapped[str | None] = mapped_column(Text())
+    recorded_by: Mapped[str] = mapped_column(String(200))
+    recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class EventPerson(Base):
+    """A person at an event: kept by the database itself from the event (migration 20261223_0009). Read only."""
+
+    __tablename__ = "event_people"
+    __table_args__ = (Index("ix_event_people_identity_id_observed_at", "identity_id", "observed_at"),)
+
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), primary_key=True)
+    identity_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("identities.id", ondelete="CASCADE"), primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class EventFace(Base):
+    """The face measurements of somebody seen at an event, for search by photo."""
+
+    __tablename__ = "event_faces"
+    # Searched by the fingerprints in ``event_face_bits``: see migration 20261223_0010.
+    __table_args__ = (
+        # Old unknown faces, to delete them (migration 0011).
+        Index("ix_event_faces_unknown_created_at", "created_at", postgresql_where=text("identity_id IS NULL")),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"))
+    identity_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("identities.id", ondelete="SET NULL"))
+    model_name: Mapped[str] = mapped_column(String(100))
+    embedding: Mapped[list[float]] = mapped_column(Vector(DEFAULT_EMBEDDING_DIM))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class EventFaceBits(Base):
+    """The fingerprint of a face seen at an event: a bit for each number. Kept by the database (0010). Read only."""
+
+    __tablename__ = "event_face_bits"
+
+    face_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("event_faces.id", ondelete="CASCADE"), primary_key=True)
+    model_name: Mapped[str] = mapped_column(String(100))
+    bits: Mapped[str] = mapped_column(BIT(DEFAULT_EMBEDDING_DIM))
+
+
+class EventSummary(Base):
+    """What the overview counts of an event. Kept by the database from the event (0010). Read only."""
+
+    __tablename__ = "event_summary"
+    __table_args__ = (Index("ix_event_summary_observed_at", "observed_at"),)
+
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    strangers: Mapped[int]
+    named: Mapped[list[str]] = mapped_column(ARRAY(Text()))

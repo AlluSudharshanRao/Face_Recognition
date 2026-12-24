@@ -61,7 +61,14 @@ class RequestGuardMiddleware:
         await self.app(scope, _limited(receive, limit), send)
 
 
+# A ZIP of many people's photos, for the dashboard's import.
+IMPORT_PATH = "/dashboard/api/people/import"
+IMPORT_MAX_BYTES = 200 * 1024 * 1024
+
+
 def max_body_bytes(path: str, settings: AppSettings) -> int:
+    if path.rstrip("/") == IMPORT_PATH:
+        return _FORM_OVERHEAD_BYTES + IMPORT_MAX_BYTES
     is_video = path.rstrip("/") == "/ingest/video"
     return _FORM_OVERHEAD_BYTES + (
         settings.video_max_upload_bytes if is_video else settings.ingest_max_upload_bytes
@@ -136,7 +143,7 @@ def _is_from_browser(request: Request, *, changes_something: bool) -> bool:
 def _needs_sign_in(path: str, settings: AppSettings | None) -> bool:
     if path.startswith("/tools/") or settings is None:
         return False
-    if path.startswith("/identities") and (settings.admin_api_token or "").strip():
+    if path.startswith(("/identities", "/dashboard/api/")) and (settings.admin_api_token or "").strip():
         return True
     return settings.auth_mode != "disabled"
 

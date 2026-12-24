@@ -149,9 +149,9 @@ def test_problems_with_a_photo_are_explained(monkeypatch: pytest.MonkeyPatch, pa
                 files={"frame": ("a.jpg", b"\xff\xd8\xff\xd9", "image/jpeg")},
             )
 
-    resp = post(PhotoNotUsableError("the face is too small"), "embed_reference_photo")
+    resp = post(PhotoNotUsableError("the face is too small"), "reference_face")
     assert (resp.status_code, resp.json()["detail"]) == (422, "the face is too small")
-    resp = post(FaceNotFoundError("nothing"), "embed_reference_photo")
+    resp = post(FaceNotFoundError("nothing"), "reference_face")
     assert (resp.status_code, resp.json()["detail"]) == (422, "no face detected: nothing")
     person = SimpleNamespace(id="1", display_name="Bob")
     resp = post(RegistrationConflict("face_already_registered", "this is Bob", person), "register_face")

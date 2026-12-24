@@ -373,7 +373,7 @@ Cross-cutting review of ingest, worker, embeddings, voting, and registration (20
 
 | Item | Status |
 | ---- | ------ |
-| No HNSW/IVFFlat on embeddings | Exact cosine search; OK for small galleries |
+| No HNSW/IVFFlat on embeddings | Fixed in December 2026: a vector index for naming people, fingerprints for search by photo ([load test report](../loadtest/REPORT.md#a-million-visits-december-2026)) |
 | Kafka sync commit per message | Intentional at-least-once |
 | Real FCM/SMS/webhook notify | Deferred (log stub only) |
 | CSRF on tools register | Fixed later: [number 10](#10-other-websites-could-register-faces) of the next review |
@@ -695,9 +695,62 @@ All of this is solved by the [installation for production](how-to/run-in-product
 
 **Fix:** `.gitattributes` keeps Unix line endings for `*.sh` and `Dockerfile`.
 
+### Found while building the dashboard
+
+| Problem | Root cause | Fix | Test |
+| ------- | -------- | --- | ---- |
+| The production image would have had no dashboard | The package only included files directly in `fr_ingest/static`, not in its folders | `pyproject.toml` names `static/dashboard/*` too | `test_the_dashboard_works_in_the_installed_program` starts the installed image |
+| Results did not say which score counts as a match | `min_similarity` was saved by the worker but left out of the answer | It is part of every frame result | `test_a_photo_tried_on_the_dashboard_is_recognised` |
+| The history looked jumbled | Sorted by when a row was saved, but showing the camera's time | Sorted by the camera's time | `test_the_history_shows_the_newest_visit_first` |
+| The live view took 1 s per picture in the browser, the server only 0.4 s | Each picture was decoded twice in the browser | One canvas, encoded once: about 10 ms | Measured in the browser |
+| Two copies of the face matching rules would drift apart | The live view needs the worker's matching | Moved to `fr_core/embeddings/matching.py`, used by both | Worker tests and `test_the_live_view_names_people_and_registers_a_clicked_face` |
+| A wrong admin token gave no message, and hidden buttons were shown | Mistakes in the page itself, found by trying it in a browser | Fixed in `static/dashboard` | Tried again in a browser |
+| A visit with a known person and a stranger could be counted twice in the overview | It belongs to both groups | Each visit counts once: with unknown people if there was any, else with known people only | `test_overview_activity_people_and_corrections_agree` |
+| A visit corrected with *Not this person* still counted for that person | Corrections were saved but the counts did not read them | People, visits, filters and *Known people seen today* leave out `reject_match` feedback | `test_overview_activity_people_and_corrections_agree` |
+| A spreadsheet download could run a formula hidden in a name or camera name | Spreadsheets run cells that start with `=`, `+`, `-` or `@` | Such cells get a `'` in front | `test_a_spreadsheet_cannot_run_what_a_name_says` |
+| The tile said "6 of 3 registered" | It mixed people seen today, including removed ones, with people registered now | Separate tiles, each with one number | Checked in a browser |
+| Visits whose photo was a damaged test file showed a broken image | The browser cannot show it | The card says *Photo cannot be shown* | Checked in a browser |
+| The visit window was taller than the screen | Large photos | The photo is at most 56% of the screen height | Checked in a browser |
+| Live view faces were never in Activity, so the computer's camera could not stand in for a real one | The live view was built for trying out only | *Record to Activity* sends one picture a second with a face, as its own camera, through the normal camera path | `test_a_recorded_live_picture_goes_the_way_of_a_camera_of_its_own`, and 7 pictures gave one visit in a browser |
+| `/tools/register` kept no registered photo | It called the register function without photo storage, and keeping a photo never fails a registration, so nothing showed | It passes the photo storage | Found while adding roles; `/tools/register` is off in production |
+| Signing in with Enter or from a script did nothing | The form handler expected a clicked button | It uses the form's button when none was clicked | Checked in a browser |
+| Importing a ZIP failed after adding everybody | Its log line used the name `created`, which every Python log record has already | The numbers go under one name | `test_zip_import_consent_and_search_by_photo` |
+| A ZIP named a person `asha rao` when most of her files said `Asha Rao` | The name came from the file sorted first | The spelling most of their files use | `test_a_zip_of_photos_named_after_the_people` |
+| Importing the same ZIP again recorded consent again | Every import added an entry | Only when the latest entry is not "given" | `test_zip_import_consent_and_search_by_photo` |
+| A test left a person behind when it failed early, and the next run's photo matched them | Cleanup used ids saved after the failing line; test photos were the same in every run | Cleanup finds the people by name; each run has its own photos | All integration tests |
+| Past alerts changed when a person was put in another group | The alerts list worked out each visit's group again | It uses the categories the alert was made with | `test_groups_decide_alerts_and_settings_apply_everywhere` |
+| *Use the server's values* stored copies of them, so a later change of `.env` was ignored | It saved the values instead of removing the changes | It removes them (`DELETE /dashboard/api/settings`) | `test_groups_decide_alerts_and_settings_apply_everywhere` |
+| A test that failed while cleaning up left its settings in force (95% strictness, photos kept 12 days) | Settings and test events were put back in one step, and the events failed | Settings are put back first, on their own; the leftover values were removed | All integration tests leave no settings behind |
+| A pop-up came without sound after the page was reloaded | Browsers only play sound after a click on the page | The pop-up says *No sound* and why | Checked in a browser |
+| Filtering Activity by group failed | The group's lookup was tied to the person the events query joins already | It has its own alias | `test_groups_decide_alerts_and_settings_apply_everywhere` |
+| The page called the alert channel "log (local://log)" | It showed the setting as it is | It says alerts only go to the server's log, and no message goes out yet | Checked in a browser |
+| The page used technical words ("match score 0.98", "Answer of the API", "worker", five status dots) | Written by developers | Plain business wording, matches as percentages, one status line | Checked in a browser |
+
 ### Found by the load test
 
 Stopping a worker held up recognition for about 45 seconds. The problem, its cause, the fix and the measurements are in the [load test report](../loadtest/REPORT.md#problem-found-and-fixed-recognition-stopped-for-45-seconds-when-a-worker-stopped).
+
+With a million visits in the database, the dashboard was slow in many places, the audit log grew without end, building the vector index failed, erasing a person stopped all cameras while it searched, matching sometimes named the wrong one of 20,000 people, search by photo missed visits, and ten people using the dashboard made the cameras' results up to a minute late. Each problem, its cause, the fix and the measurements are in the [load test report](../loadtest/REPORT.md#a-million-visits-december-2026).
+
+Found on the way, not by measuring:
+
+| Problem | Root cause | Fix | Test |
+| ------- | -------- | --- | ---- |
+| An update with new indexes would have stopped the cameras for as long as they take to build: 11 to 23 minutes with a million visits for the vector index that was planned first | The API and the workers start only after `migrate` has finished | Update in two steps: `docker compose run --rm migrate` while the old version works, then `docker compose up -d` ([run in production](how-to/run-in-production.md#keep-it-running)) | Documented; migrations 0008 and 0009 do not lock out the old version, except while `event_people` is filled |
+| The audit log was also how erasure finds a person's photos, so deleting it sooner than the photos would leave photos nobody can find | Two retention settings that depend on each other | Audit rows are kept at least a day longer than photos, whatever `AUDIT_RETENTION_DAYS` says | `tests/unit/test_audit_retention.py` |
+
+Then the live view with five browsers, deleting old unknown visitors, the 6 MB People page and a cold database after a restart: problems 12 to 15 in the [load test report](../loadtest/REPORT.md#fixed-afterwards-live-view-deleting-people-page-cold-start).
+
+Found while fixing those:
+
+| Problem | Root cause | Fix | Test |
+| ------- | -------- | --- | ---- |
+| *History* of a person in the People list sometimes showed an empty Activity list | Clearing the filters and opening the tab each loaded the list at the same time; the second asked for the rows after the first one's | Only the newest load is shown | Checked in a browser with 20,000 people |
+| The person lists of Activity and of adding a face from the live view held all 20,000 people | They were filled from the same full list as the People page | Search by name, 50 at a time; the chosen person stays in the list | Checked in a browser with 20,000 people |
+| Deleting in its own thread made the cameras later than before (25 s instead of 12 s) | It deleted as fast as it could, beside a worker that is close to its limit | It rests as long as each batch took, and deletes nothing while photos are more than 1 s late | `tests/unit/test_audit_retention.py`, load test `delete-strangers` |
+| The Security check failed: Pillow 13.0.0 has a problem reported on 22 December 2026 ([GHSA-rr9w-vmjp-9cg9](https://github.com/advisories/GHSA-rr9w-vmjp-9cg9)), with no fixed version yet | Its `ImageMath` divide and modulo crash on a crafted image. Pillow only comes with the face model's libraries; neither they nor this project use `ImageMath` | The check skips this one problem, with the reason in `.github/workflows/security.yml`. Remove the skip once a fixed Pillow is out and pinned in `constraints.txt` | `pip-audit` passes with the skip and still finds the problem without it |
+| GitHub's code scanning: the dashboard's own files were served from a path built from the address asked for | The name was checked against the folder's files before use, so nothing else could be reached, but the path still came from the request | The file is taken from the folder's own listing; the name only picks one | `tests/unit/test_dashboard_page.py` (names that try to leave the folder) |
+| GitHub's code scanning: a ZIP import showed the text of any error from reading a photo, also from libraries | Every `ValueError` was shown as the problem | Only our own messages are shown (`PhotoProblem`, unusable photo, no face); anything else shows *the photo could not be read* and goes to the log | `tests/unit/test_accounts_unit.py` |
 
 ---
 
@@ -761,6 +814,17 @@ Stopping a worker held up recognition for about 45 seconds. The problem, its cau
 | 1 | Queue without a password | SCRAM sign-in, side entrances left out |
 | 1 | Confirmed photos lost in a power cut | No development mode in production |
 | * | `SIGKILL` in a test broke CI on Windows | Looked up by name, skipped there |
+| * | Dashboard slow with a million visits | Indexes, `event_people`, `event_summary`, shared overview |
+| * | Ten analysts made cameras a minute late | Overview from `event_summary`, not from the events' data |
+| * | Audit log never deleted (0.45 GB a day per camera) | `AUDIT_RETENTION_DAYS`, deleted in rounds |
+| 5 | No vector index; then it missed people and visits | HNSW 400 wide for naming; fingerprints for search by photo |
+| * | Building the index failed: `could not resize shared memory segment` | `shm_size` above `maintenance_work_mem` |
+| 5 | Erasing stopped all cameras while it searched | Searched before the lock |
+| * | An update would stop cameras while indexes are built | `migrate` first, while the old version works |
+| * | Live view with 5 browsers made cameras 14 s late | Shared pictures a second, pause while cameras are late |
+| * | Deleting old unknown visitors made cameras 12 s late | Own thread, small batches by new indexes, waits for the cameras |
+| * | People page sent 6 MB | 100 at a time, search on the server |
+| * | Cameras 13 s late after a restart | `pg_prewarm` and the worker's warm-up |
 
 ---
 

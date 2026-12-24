@@ -94,6 +94,53 @@ curl.exe -X POST "http://localhost:8000/identities/register" `
 
 Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED` (auto-on only when `AUTH_MODE=disabled`). How-to: [Register identities](../how-to/register-identities.md#live-capture-laptop-camera).
 
+### Dashboard
+
+`GET /dashboard` is a web page for people; see [use the dashboard](../how-to/use-the-dashboard.md). Its own requests need the admin token, like `/identities`, and are not meant for cameras or other programs:
+
+| Request | Does |
+| ------- | ---- |
+| `POST /dashboard/api/photo` (`frame`) | Sends the photo as camera `dashboard` and waits up to 30 s. Answers like `GET /ingest/result`, plus `timing_ms` with `upload`, `recognition` and `total` |
+| `GET /dashboard/api/photo/{request_id}` | The result of a photo that took longer |
+| `POST /dashboard/api/video` (`video`) | Sends the clip as camera `dashboard`; answers `202` like `POST /ingest/video`, plus `timing_ms.upload` |
+| `GET /dashboard/api/video/{visit_id}?request_id=` | The visit, or `pending` with `frames_done` |
+| `GET /dashboard/api/overview?since=&hours=24` | Counts from `since` for `hours` (1 to 744): `totals` (`visits`, `known_visits`, `stranger_visits`, `strangers`, `people_seen`, `people_registered`), `hours` with `known` and `strangers` visits per hour, the `latest` 8 events, and `photo_days` |
+| `GET /dashboard/api/events?limit=50&offset=0` | Events, newest first by the camera's time. Filters: `identity_id`, `camera`, `who` (`all`, `known`, `strangers`), `group` (visits of somebody now in that group), `since`, `until`, and `new_only=true` to leave out events marked as reviewed. `limit` is 1 to 200. Each row lists `people` (with `similarity` and `rejected`), `strangers`, `unclear`, `has_photo` and `ignored` |
+| `GET /dashboard/api/events.csv` | The same filters as a CSV file, at most 10,000 rows. Cells that start with `=`, `+`, `-`, `@`, tab or carriage return get a `'` in front |
+| `GET /dashboard/api/cameras` | The camera names in the events |
+| `GET /dashboard/api/people` (optional `search`, `limit` 1–500, `offset`) | Active people by name, with `photos`, `registered_at`, `visits`, `first_seen` and `last_seen`. Events marked wrong for a person do not count. `search` keeps those whose name holds it, ignoring capitals. With `limit`, one page; without it, everybody (6 MB with 20,000 people). `X-Total-Count` says how many match |
+| `GET /dashboard/api/events/{event_id}` | One event, as in the list; `404` when there is none |
+| `GET /dashboard/api/events/{event_id}/photo?size=full` | The event's photo as JPEG; `size=small` is at most 480 pixels on its longest side. `404` when the photo was deleted, `503` when storage cannot be reached |
+| `GET /dashboard/api/events/{event_id}/faces` | The faces in the photo, recognised again now against today's people, as in `POST /dashboard/api/live` |
+| `POST /dashboard/api/events/{event_id}/register` (`box`, and `display_name` or `identity_id`) | Like `POST /dashboard/api/live/register`, with the face taken from the event's photo |
+| `PUT` / `DELETE /dashboard/api/events/{event_id}/wrong/{identity_id}` | Marks (or unmarks) that the person was not at the event. Saved as `reject_match` feedback; `422` when the person was not named at the event |
+| `PUT` / `DELETE /dashboard/api/events/{event_id}/done` | Marks (or unmarks) the event as reviewed. Saved as `ignore` feedback |
+| `PUT /dashboard/api/people/{identity_id}/group` (JSON `{"group": "blocked"}`) | Puts the person in `blocked`, `vip` or `staff`, or in none with `null`. Each person in an event row has their current `group` |
+| `GET /dashboard/api/people/{identity_id}/photo` | The face photo kept from their first registration photo, at most 256 pixels. `404` when none is kept |
+| `GET /dashboard/api/alerts?since=&limit=50` | Events saved after `since` that the alert rules show as a pop-up, newest first, with `categories` (as when the alert was made) and `sound`. `now` is the server's time, for the next ask |
+| `GET /dashboard/api/settings` | The settings in force (`alerts`, `match_min_similarity`, `frame_retention_days`), their `limits`, the server's own values (`environment`) and those only the environment sets (`fixed`) |
+| `PUT /dashboard/api/settings` (JSON) | Changes some of them; the others stay. `422` for an unknown setting or a value out of range. A new `frame_retention_days` is given to the photo storage first: `503` and nothing changed when it cannot be reached |
+| `DELETE /dashboard/api/settings` | Removes the changes: the environment's values and the default alert rules apply again |
+| `POST /dashboard/api/sign-in` (JSON `username`, `password`) | Sets the session cookie `fr_session` (HttpOnly, SameSite=Strict, Secure over HTTPS) and returns who signed in. `401` for a wrong name or password, the same for both; wrong ones count towards `RATE_LIMIT_ADMIN_FAILURES` |
+| `POST /dashboard/api/sign-out` | Ends the session |
+| `GET /dashboard/api/me` | Who is signed in: `username`, `display_name`, `role`, `via` (`account` or `access key`), `must_change_password` |
+| `POST /dashboard/api/me/password` (JSON `current_password`, `new_password`) | Until this is done, an account with a first password gets `403 choose a new password first` for everything else |
+| `GET` / `POST /dashboard/api/users`, `PATCH /dashboard/api/users/{user_id}`, `POST /dashboard/api/users/{user_id}/password` | Administrators: list and add accounts (`username`, `display_name`, `role`, first `password`); change `display_name`, `role` or `active`; give a new first password. The last active administrator cannot be removed. A changed role or switched-off account is signed out |
+| `GET /dashboard/api/access-log?actor=&since=&until=&changes_only=&limit=100&offset=0` | Administrators: who did what, newest first |
+| `GET` / `POST /dashboard/api/people/{identity_id}/consent` | The consent record; add an entry (JSON `action` `given` or `withdrawn`, `method` `written`/`digital`/`verbal`/`other`, needed for `given`, `purpose`, `notes`). `withdrawn` removes the person, as `DELETE /identities/{id}?erase=true` |
+| `GET /dashboard/api/people/consent-missing` | How many active people have no consent given recorded |
+| `POST /dashboard/api/search` (multipart `frame`, JPEG or PNG) | The largest face: the `people` it looks like and the `events` with a face like it, each with `similarity` and `likely` (at least `match_min_similarity`). Shown down to 0.1 below that, and at least 0.2 |
+| `POST /dashboard/api/people/import` (multipart `archive`, `consent_method`, `consent_confirmed=true`, optional `group`) | People from a ZIP: a folder per person or photos named after them. At most 500 photos and 200 MB. Answers `totals`, each person's `photos_added` and `problems`, and the files `skipped` |
+
+Roles: everything needs **viewer**, except checking photos and videos, recording the live view, adding people and photos, groups, consent, corrections, search, import and `events.csv`, which need **operator**, and changing settings, accounts, the access record and `DELETE /identities/{id}`, which need **admin**. The same applies to `/identities`: reading needs viewer, adding operator, removing admin. `ADMIN_API_TOKEN` (as `X-Admin-Token` or `Authorization: Bearer`) counts as an admin called `access key`, for programs.
+
+Changes, and requests that show photos or many visits, are added to the access record with who made them.
+| `POST /dashboard/api/live` (`frame`, optional `viewer`: the same id for every picture of one live view, at most 64 characters) | Who is in the picture, recognised at once by the API. Keeps nothing. Answers `faces` (as in `GET /ingest/result`), `min_similarity`, `timing_ms` with `faces`, `names` and `total`, and `next_in_ms`: how long to wait before the next picture, this viewer's share of `LIVE_VIEW_PICTURES_PER_SECOND`. `503` with `Retry-After` when the second's pictures are taken or two are being recognised (`busy`), or while the cameras' photos are more than `LIVE_VIEW_CAMERA_DELAY_SECONDS` late (`cameras`) |
+| `POST /dashboard/api/live/record` (`frame`) | Sends the picture as camera `dashboard-live` ("Live view"), like `POST /ingest/frame` without waiting. Answers `202` with `request_id` and `camera_name`. The page sends at most one a second, only with a face in view |
+| `POST /dashboard/api/live/register` (`frame`, `box`, and `display_name` or `identity_id`) | Registers the face at `box` (`x1,y1,x2,y2`, as in `faces`) as somebody new, or adds it to `identity_id`. `separate_person=true` as in `POST /identities/register`. `422` when the face is not found there or is not good enough, `409` when it belongs to somebody else |
+
+`DASHBOARD_ENABLED=false` answers all of them with `404`.
+
 ### `GET /healthz`
 
 Whether everything needed to accept and recognise frames works. Needs no sign-in, and repeats its last answer for 5 seconds.
@@ -131,6 +178,7 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
   "similarity": 0.95,
   "no_face": false,
   "model_name": "deterministic-v1",
+  "min_similarity": 0.4,
   "face_count": 2,
   "unknown_count": 1,
   "unclear_count": 0,
@@ -259,6 +307,7 @@ May be `200` when match finished, or `202` with `match_status: "timeout"`:
   "similarity": 0.95,
   "no_face": false,
   "model_name": "deterministic-v1",
+  "min_similarity": 0.4,
   "face_count": 1,
   "faces": [
     {

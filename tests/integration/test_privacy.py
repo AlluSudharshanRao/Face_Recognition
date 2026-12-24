@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, text
 
 from fr_core.db.models import Identity
+from fr_core.embeddings import erasure
 from fr_core.embeddings.erasure import ERASED_NAME
 from fr_core.embeddings.ledger import read_removals
 from fr_core.embeddings.registration import RegistrationConflict, add_photo
@@ -200,6 +201,46 @@ def test_quiet_visit_read_before_an_erasure_does_not_bring_the_name_back(door) -
 
 
 @pytest.mark.integration
+def test_results_saved_while_the_history_is_searched_are_erased_too(door, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """The history is searched before the lock; a result committed between the search and the lock still counts."""
+    alice = door.register("alice")
+    door.see("alice", visit_id="v")
+    door.see("alice", visit_id="v", visit_end="true")
+    door.process()
+    name, late = f"pytest-alice-{door.suffix}", f"late-{door.suffix}"
+    saving = create_engine(get_settings().database_url).connect()  # a camera result, not committed yet
+    saving.execute(text(
+        "INSERT INTO audit_log (request_id, stage, status, message, detail_json)"
+        " SELECT :late, stage, status, message, detail_json FROM audit_log"
+        " WHERE stage = 'stage5.match' AND detail_json::text LIKE :alice LIMIT 1"
+    ), {"late": late, "alice": f"%{alice}%"})
+    saving.execute(text(
+        "INSERT INTO events (id, request_id, device_id, camera_name, observed_at, event_type, recognition_status,"
+        " matched_identity_id, confidence, raw_s3_key, location, quality_hints, metadata_json)"
+        " SELECT gen_random_uuid(), :late, device_id, camera_name, observed_at, event_type, recognition_status,"
+        " matched_identity_id, confidence, raw_s3_key, location, quality_hints, metadata_json FROM events"
+        " WHERE metadata_json::text LIKE :alice LIMIT 1"
+    ), {"late": late, "alice": f"%{alice}%"})
+    real = erasure.lock_history_for_erasing
+
+    def commit_first(session) -> None:
+        saving.commit()  # after the search, before the lock
+        real(session)
+
+    monkeypatch.setattr(erasure, "lock_history_for_erasing", commit_first)
+    assert door.client.delete(f"/identities/{alice}?erase=true").status_code == 200
+    saving.close()
+    with create_engine(get_settings().database_url).connect() as conn:
+        assert conn.scalar(text(
+            "SELECT (SELECT count(*) FROM audit_log WHERE request_id = :late)"
+            " + (SELECT count(*) FROM events WHERE request_id = :late)"
+        ), {"late": late}) == 2
+    assert _rows_with(name) == 0
+    with session_scope() as session:
+        session.execute(delete(Identity).where(Identity.id == uuid.UUID(alice)))
+
+
+@pytest.mark.integration
 def test_people_erased_at_the_same_time_all_stay_erased(door) -> None:  # noqa: F811
     names = ("alice", "bob", "carol")
     people = {name: door.register(name) for name in names}
@@ -324,3 +365,40 @@ def test_signed_in_devices_cannot_read_each_others_results(door, monkeypatch: py
         "status": "ok", "checks": dict.fromkeys(("database", "redis", "queue", "storage", "worker"), "ok"),
     }
     assert json.dumps(get("/ingest/visit/v", device_id="other")) == '{"visit_id": "v", "status": "pending"}'
+
+
+@pytest.mark.integration
+def test_old_audit_rows_are_deleted_in_batches_and_newer_ones_kept() -> None:
+    """The audit log grows by about five rows a photo; rows older than the set days go, the rest stay."""
+    import uuid as _uuid
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import delete, func, select
+
+    from fr_core import retention
+    from fr_core.db.models import AuditLog, AuditStatus
+    from fr_worker.db import session_scope
+
+    marker = f"pytest-audit-{_uuid.uuid4().hex[:8]}"
+    now = datetime.now(UTC)
+    with session_scope() as session:
+        session.add_all([
+            AuditLog(request_id=f"{marker}-old-{n}", stage="stage5.match", status=AuditStatus.SUCCEEDED,
+                     created_at=now - timedelta(days=40)) for n in range(5)
+        ] + [
+            AuditLog(request_id=f"{marker}-new-{n}", stage="stage5.match", status=AuditStatus.SUCCEEDED,
+                     created_at=now - timedelta(days=2)) for n in range(3)
+        ])
+    try:
+        with session_scope() as session:
+            # Some older rows of other tests may go too: only rows of this test are counted.
+            while retention.delete_old_audit(session, days=31) == retention.BATCH:
+                pass
+        with session_scope() as session:
+            left = session.scalars(select(AuditLog.request_id).where(AuditLog.request_id.like(f"{marker}%"))).all()
+            assert sorted(left) == sorted(f"{marker}-new-{n}" for n in range(3))
+            assert session.scalar(select(func.count()).select_from(AuditLog).where(
+                AuditLog.created_at < now - timedelta(days=31))) == 0
+    finally:
+        with session_scope() as session:
+            session.execute(delete(AuditLog).where(AuditLog.request_id.like(f"{marker}%")))

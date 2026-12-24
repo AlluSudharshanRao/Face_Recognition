@@ -1,0 +1,279 @@
+# Use the dashboard
+
+The Face Recognition Console is a web page for running the system without writing commands. You can:
+
+- see today's visits at a glance;
+- look back through everything the cameras saw, with photos;
+- review unknown visitors and add them as known people;
+- correct a wrong identification;
+- watch the computer's camera with a name over every face;
+- check a photo or a video;
+- add and remove people, and put them in a group: blocked, VIP or staff;
+- get a pop-up and a sound when somebody important arrives;
+- change alert rules, matching strictness and how long photos are kept;
+- record each person's consent, and delete unknown visitors after a set time;
+- find where somebody was seen, from a photo of them;
+- add many people at once from a ZIP file;
+- give each person who uses it an account with a role, and see who looked at or changed what.
+
+Open the API's address in a browser: it leads to `/dashboard`. Locally that is `http://localhost:8000`, in the [production installation](run-in-production.md) `https://localhost:8443`.
+
+## Sign in
+
+Sign in with your user name and password. The first time, you sign in with a first password from your administrator and then choose your own: at least 10 characters. After 30 minutes without using the dashboard, or 12 hours at most, you are signed out. Ten wrong passwords in a few minutes [lock the address out](../configuration.md#request-limits) for a while.
+
+*Your name* at the top shows your role, and lets you change your password. A forgotten password is reset by an administrator.
+
+### Roles
+
+| Role | Can |
+| ---- | --- |
+| **Viewer** | Look at the overview, activity, unknown visitors, people, alerts and settings, and use the live view |
+| **Operator** | Also add people and photos, put people in groups, record consent, check photos and videos, review visits and correct names, record the live view to Activity, search by photo, add people from a ZIP and download activity |
+| **Administrator** | Also remove people, change settings, manage accounts and read the access record |
+
+What a role cannot do is not shown, and the server refuses it.
+
+### The first account
+
+Nobody has an account at first. Either:
+
+- sign in with **the access key** instead (*Sign in with the access key instead*: `ADMIN_API_TOKEN` in `.env`), open **Accounts** and add one for each person; or
+- on the server, run `python -m fr_ingest.accounts add-admin <user name>` (in the [production installation](run-in-production.md#accounts-for-the-dashboard): `docker compose exec api python -m fr_ingest.accounts add-admin <user name>`). It asks for a first password.
+
+The access key works as an administrator called "access key". Keep it for setting up and for programs: with accounts, the access record shows who did what. The page keeps the key until you close the tab.
+
+The line at the top shows the system status:
+
+- **All systems running**;
+- **Recognition paused: photos are waiting** when no worker runs: photos are kept, and recognised once it runs again;
+- **Attention needed:** with the parts that do not work.
+
+Point at it to see each part.
+
+## Overview
+
+The first page shows today:
+
+- **Visits today**, and how many of them had known people only;
+- **Known people seen today**, each person counted once however often they came;
+- **Visits with unknown people**, and how many unknown people were in them;
+- **Known people**: everybody added, and how long camera photos are kept.
+
+**Visits by hour** shows each hour of today as a bar: green for visits with known people only, red and striped for visits with unknown people. Each visit counts once, in the hour of its last photo. Point at a bar for the numbers, or press *Show as a table*.
+
+**Latest activity** shows the last eight visits with their photos. Click one to open it. The page updates itself every 15 seconds.
+
+"Today" is the day of the computer the page is open on.
+
+## Activity
+
+Everything the cameras saw, newest first by the camera's time. There is one line per visit, not per photo: somebody is reported once several photos agree, and not again for a few minutes. A single photo checked on the dashboard therefore often adds no line here; a video does.
+
+Narrow the list down with:
+
+- **Who:** everyone, known people only, or visits with unknown people;
+- **Person:** one known person. Type a few letters of the name to find them: the list shows the first 50 by name;
+- **Camera:** one camera;
+- **From** and **Until:** a range of days.
+
+*Clear* removes the filters. *Show more* loads the next 50.
+
+**Download as a spreadsheet** saves what the filters show as a CSV file, at most 10,000 visits. Excel and Google Sheets open it with names in any language. A name that starts with `=`, `+`, `-` or `@` gets a `'` in front, so that a spreadsheet does not run it as a formula.
+
+### One visit
+
+Click a visit to open it. It shows when and where, who was identified with their match and group, and the photo: the last one of the visit.
+
+For each person identified, the face from the camera is shown next to their **registered photo**, so that you can check the match at a glance. The registered photo is the face from the first photo they were added with (see [People](#people)).
+
+The boxes on the photo are worked out again when you open it, against the people known now:
+
+- **green** with the name and the match: a known person;
+- **red**: somebody unknown. Click the box to add them (see below);
+- **grey and dashed**: a face too small, blurred or turned away.
+
+So a person added after the visit already gets a green box, although the visit itself still says unknown.
+
+Photos are deleted after `FRAME_RETENTION_DAYS` (30 by default), and when a person is removed with their photos. The visit stays in the list, with *Photo deleted*.
+
+**Not this person:** when somebody was identified wrongly, press *Not …* next to their name. The visit no longer counts for them: not in their visits, not in *Known people seen today*, and not when you filter by them. It is marked *Corrected* and counts as a visit with somebody unknown. *Undo* takes it back. The face data of the person is not changed; if this happens often, add a better photo of them, or of the person they were taken for.
+
+*All activity of …* shows every visit of that person.
+
+## Alerts
+
+When somebody arrives that the alert rules ask for, a **pop-up** appears in the corner of every open dashboard page, whatever page you are on:
+
+- what kind of visitor it is (*Blocked person*, *VIP*, …), the camera and the time;
+- the camera photo next to the registered photo;
+- *Open* shows the visit; *Dismiss* closes it.
+
+A pop-up for a blocked person stays until somebody dismisses it; the others disappear after a minute. At most four are shown at once.
+
+**Sound:** a pop-up can come with a sound: two short tones, or four urgent ones for a blocked person. *Sound on* at the top switches it off for this browser. Browsers only play sound after somebody clicked on the page once; until then the pop-up says *No sound*.
+
+**Alerts** at the top shows how many came since you last looked, and opens the list of today's alerts.
+
+Good to know:
+
+- The page asks for new alerts every 4 seconds. A browser that hides the tab, or a computer that sleeps, asks less often or not at all: keep the dashboard visible on the screen that is watched.
+- An alert shows the group the person was in when it came; changing their group later does not change it.
+- Which visits get a pop-up, a sound or are sent is set in [Settings](#settings).
+
+## Unknown visitors
+
+The visits with somebody unknown, newest first: the list to work through.
+
+For each, open it and either:
+
+- click the red box to **add that person**. They are identified from then on;
+- or press **Mark as reviewed** when there is nothing to do. The visit leaves this list, but stays in Activity.
+
+Tick *Show reviewed* to see the reviewed ones too; *Mark as not reviewed* puts one back.
+
+## Adding a person from a photo
+
+Clicking a red box, on a visit or in the live view, opens a window with that face:
+
+- **New person:** type the name and press *Save*;
+- **Another photo of a known person:** to add the face to somebody who is not identified well.
+
+The same rules apply as for any reference photo: the face must be large, sharp and looking at the camera. Otherwise the window says what to change, for example *the face is turned away; look at the camera*. A face that belongs to somebody known already is refused; tick *A different person* to add a second person who looks alike.
+
+## Live view
+
+Press **Start the camera** and allow the browser to use it. Several times a second the page sends what the camera sees and draws a box around every face, in the same colours as above.
+
+Above the picture is the response time and how many updates come a second. The list below it has the same faces, with a button for each. Click a red box to add that person, or a green one to add another photo of them. They get a green box straight away.
+
+Good to know:
+
+- Nothing from the live view is saved, put in Activity or sent as an alert, unless *Record to Activity* is on (see below). Only a face you add is kept, as a reference photo.
+- Recognition runs in the API, not in the worker, so it is quicker than *Check a photo*: about 0.1 to 0.5 seconds on a laptop, longer with many faces.
+- The boxes come from a picture taken a moment earlier, so they trail a little behind somebody who moves fast. Boxes older than 1.5 seconds disappear.
+- The cameras come first. All browsers with the live view open share 3 pictures a second (`LIVE_VIEW_PICTURES_PER_SECOND`): one browser gets about 3 updates a second, five get one every second or two each. While the cameras' photos are more than 2 seconds late, the live view says *Paused while the cameras catch up* and goes on by itself when they are on time.
+- The camera stops when you go to another page of the dashboard, sign out or close it. If the computer has several cameras, choose one in the list next to *Stop*.
+- Browsers only allow the camera on `https://` addresses and on this computer (`localhost`, `127.0.0.1`).
+
+### Record to Activity
+
+Tick **Record to Activity** to use this computer's camera like a real one. While the camera runs, *Recording* shows how many pictures were sent, and:
+
+- one picture a second is sent the way a camera sends its photos, as camera **Live view**. Pictures without a face are not sent;
+- the worker recognises them, so visits appear in Activity, in *Unknown visitors* and on the Overview, and alerts are sent;
+- a person is reported once several pictures agree, and not again for a few minutes, as with any camera. Sitting in front of the camera for an hour therefore gives a few visits, not thousands;
+- the pictures are stored and deleted after `FRAME_RETENTION_DAYS`, like every camera photo.
+
+The live boxes go on as before; recording does not slow them down. Untick it, or stop the camera, to stop recording. It is off each time the page is opened.
+
+## Check a photo
+
+Choose a photo, drop it on the page, or take one with the computer's camera. The page shows:
+
+- the boxes around the faces;
+- the response time, split into upload and processing;
+- the full answer, under *Technical details*.
+
+The photo goes the same way as one from a camera: stored, queued and recognised by the worker. So the time is the real one, including waiting in the queue. It is recorded as camera "Dashboard", and is deleted after `FRAME_RETENTION_DAYS` like every other photo.
+
+The page turns the photo into a JPEG of at most 2560 pixels on its longest side before sending it, so that photos from phones are upright and the boxes fit. A camera sends its photos unchanged.
+
+**The match** is shown as a percentage. A face counts as somebody's when the match reaches `MATCH_MIN_SIMILARITY`, where a setting of 0.45 means 45%; the page says which value is set.
+
+## Check a video
+
+Choose a short clip. Frames are taken from it at regular intervals (`VIDEO_SAMPLE_FPS`) and checked as one visit. A bar shows how many are done. The answer lists who was seen, in how many frames, how many unknown people, and the time from pressing send to the answer.
+
+A clip the browser cannot play is still checked; only its preview is hidden.
+
+## People
+
+The list shows the known people by name, 100 at a time, with the number of reference photos, their visits, when they were last and first seen, and when they were added. *Show more* loads the next 100; next to the title is how many there are. *Search by name* looks through all of them, also those not shown yet.
+
+- **Add a person:** a name and one or more photos with only that person on them. The first adds them, the others are added to them. If the face or the name is known already, the page says so; tick *A different person* to add a second person with that name.
+- **History:** their visits in Activity.
+- **Add photo:** another photo of them, for example with glasses.
+- **Remove:** they are no longer identified and their face data is deleted. Tick the box to also delete their camera photos and their name in Activity. This cannot be undone.
+
+Visits marked *Not this person* do not count for them.
+
+### Groups
+
+Put somebody in a group in the *Group* column:
+
+- **Blocked:** somebody who should not be there. By default a pop-up with an urgent sound, and the alert is sent;
+- **VIP:** somebody to welcome. By default a pop-up without sound, and the alert is sent;
+- **Staff:** people who come every day. By default nothing: their visits are recorded, but nobody is alerted;
+- **No group:** everybody else. By default the alert is sent, without a pop-up.
+
+A visit with several people gets every alert that applies to one of them: a staff member with an unknown person still alerts about the unknown person. *Activity* can show the visits of one group.
+
+### Registered photo
+
+When somebody is added, the face from their first photo is kept as a small photo (256 pixels). It is shown in the list, in the visit window and in pop-ups. It is not used for recognition. It is deleted when the person is removed.
+
+People added before this existed have no registered photo; *Add photo* keeps one.
+
+## Consent
+
+Recognising somebody's face uses their biometric data. India's Digital Personal Data Protection Act (DPDP), like the GDPR, asks for their consent, and for a record of it. The *Consent* column of People shows whether it is recorded; a notice above the list counts the people without.
+
+- **Record it:** *Consent* in their row: how they gave it (signed a form, online or in an app, said so, another way), for what, and notes such as a form number. Or choose how when you add them.
+- **The record:** every entry, newest first, with who recorded it. Entries are never changed.
+- **Withdrawn:** *They withdrew consent…* removes them at once: their face data, photos and name in Activity, as *Remove* with *Also delete their camera photos* does. The consent record stays, without notes, as proof.
+
+This helps you keep the record; whether your use of face recognition is lawful is for you and your legal adviser to decide.
+
+## Search by photo
+
+Choose a photo of somebody. The largest face in it is compared with:
+
+- the **known people**: who it looks like;
+- the faces seen at **visits**: where and when somebody like this was seen, the most alike first.
+
+"Probably the same person" means as alike as the [match needed to name somebody](#settings); "possibly" is down to 10 points below that. Each visit keeps the faces it saw for this, until the visit is deleted. Visits from before this was added cannot be searched.
+
+## Add many people from a ZIP file
+
+On People, *Add many people from a ZIP file*:
+
+- put each person's photos in a folder with their name: `Asha Rao/1.jpg`, `Asha Rao/2.jpg`; or name each photo after the person: `Asha Rao.jpg`, `Asha Rao 2.jpg`;
+- JPEG or PNG, one face per photo; at most 500 photos and 200 MB;
+- say how they gave consent and confirm that all of them did: it is recorded for each;
+- optionally put them all in a group.
+
+Somebody already known by that name and face gets the new photos. The answer lists every file not used, and why: no face, a face like somebody else's, not a photo. Importing the same file again adds nothing twice.
+
+## Settings
+
+Only administrators can change settings. Settings changed here apply to every camera and every worker within a few seconds, without a restart. They are kept in the database, and replace the server's own values from its `.env` file. *Use the server's values* removes the changes, so that the `.env` file decides again.
+
+- **Alerts:** for each kind of visitor, whether there is a pop-up, a sound, and whether the alert is sent. Ticking *Sound* ticks *Pop-up* too.
+- **Match needed to name somebody:** `MATCH_MIN_SIMILARITY`, as a percentage. Higher gives fewer wrong names but more people shown as unknown. It applies to new photos; visits already recorded keep their names.
+- **Keep camera photos for:** `FRAME_RETENTION_DAYS`. The photo storage deletes older photos itself, once a day. 0 keeps them forever.
+- **Delete visits of unknown people after:** `UNKNOWN_RETENTION_DAYS`. Visits where nobody was recognised are deleted with their photos and face data, once an hour; in visits with a known person too, only the unknown people's face data goes. 0, the default, keeps them forever. Somebody never named gave no consent, so a short time, such as 30 days, is safer.
+- **Set on the server:** what can only be changed in the `.env` file, such as the recognition model.
+
+**Sending alerts:** so far, an alert that is "sent" is written to the server's log (`NOTIFICATION_CHANNEL=log`). No SMS, email or app message goes out yet; the page says so. An alert that is not sent is recorded as *suppressed*.
+
+## Access record
+
+Administrators see in **Access record** who did what, newest first:
+
+- signing in and out, and wrong passwords;
+- every change: people added or removed, consent, groups, corrections, settings, accounts;
+- looking at a visit's photo or the list of visits, downloading activity, searching by photo;
+- what was refused because of a role.
+
+Filter by person, date, or *Changes only*. It is kept for good. The alerts the page asks for every few seconds and the live view's pictures are not recorded: there would be too many.
+
+## Safety
+
+- Everything except the page itself needs signing in. The page loads nothing from other websites, and other websites cannot send requests to it while you are signed in.
+- Passwords are kept only as slow hashes (scrypt). The sign-in cookie cannot be read by scripts, is only sent by this site, and only over HTTPS when the dashboard uses HTTPS.
+- Anybody with the access key, or an administrator's account, can see everybody's photos and visits, remove anybody, and change the settings. Give everybody else a role that is just enough.
+- In the production installation the page can be reached from other devices once `API_ADDRESS=0.0.0.0`, over HTTPS.
+- To switch it off, set `DASHBOARD_ENABLED=false`.
+
+The older page `/tools/register` registers people without any sign-in, so it is off in production. Use this one instead.

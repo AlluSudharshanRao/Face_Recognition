@@ -93,7 +93,7 @@ def test_visit_defers_then_finalizes_once(monkeypatch: pytest.MonkeyPatch) -> No
         ),
     )
     monkeypatch.setattr(
-        "fr_worker.worker.search_matches",
+        "fr_core.embeddings.matching.search_matches",
         lambda *_a, **_k: [MatchResult(identity_id=alice, display_name="Alice", similarity=0.9)],
     )
 

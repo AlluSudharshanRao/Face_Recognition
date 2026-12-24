@@ -31,6 +31,7 @@ from fr_core.schemas import (
 from fr_core.settings import AppSettings
 from fr_core.visit.aggregate import VisitStore
 from fr_ingest.auth import require_auth as _require_auth
+from fr_ingest.dashboard import add_dashboard
 from fr_ingest.deps import (
     KAFKA_DELIVERY_TIMEOUT_S,
     get_app_settings,
@@ -148,11 +149,12 @@ def create_app() -> FastAPI:
         frame: UploadFile = File(...),
         separate_person: bool = Form(default=False),
         settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
     ) -> dict[str, Any]:
         """Same-origin capture submit when tools register is enabled."""
         _require_tools_register(settings)
         return register_person(
-            display_name=display_name, frame=frame, separate_person=separate_person, settings=settings,
+            display_name=display_name, frame=frame, separate_person=separate_person, settings=settings, s3=s3,
         )
 
     @app.get("/metrics")
@@ -379,6 +381,7 @@ def create_app() -> FastAPI:
         request_id, s3_key = await _in_upload_thread(accept)
         return await _frame_response(request_id, s3_key, wait_seconds=wait_seconds)
 
+    add_dashboard(app, ingest_frame=ingest_frame, ingest_video=ingest_video)
     return app
 
 

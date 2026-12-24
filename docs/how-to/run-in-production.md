@@ -63,7 +63,17 @@ TOKEN=$(grep ^ADMIN_API_TOKEN= .env | cut -d= -f2)
 curl --cacert tls/ca.crt -H "X-Admin-Token: $TOKEN" -F "display_name=Alice" -F "frame=@alice.jpg;type=image/jpeg" https://localhost:8443/identities/register
 ```
 
-Everything else is in [register identities](register-identities.md). The web page for registering is off, because it needs no sign-in.
+Or use the [dashboard](use-the-dashboard.md) at `https://localhost:8443/dashboard`.
+
+## Accounts for the dashboard
+
+Give each person who uses the dashboard an account, so that the access record shows who did what. Add the first administrator on the server:
+
+```bash
+docker compose exec api python -m fr_ingest.accounts add-admin asha
+```
+
+It asks for a first password; they choose their own when they first sign in. They add the other accounts on the dashboard, under **Accounts**. The same command gives a forgotten administrator password a new first one. Signing in with the token also works, as an administrator called "access key". Everything else is in [register identities](register-identities.md). The older page `/tools/register` is off, because it needs no sign-in.
 
 ## Get alerts
 
@@ -125,7 +135,7 @@ Use the name of a file instead of `latest` to go further back. What is in the da
 | ---- | ------- |
 | See what runs | `docker compose ps` |
 | Read a log | `docker compose logs --tail 100 worker` |
-| Update to a new version | `git pull`, `docker build -t face-recognition:local ../..`, `docker compose up -d`. Make a backup first |
+| Update to a new version | Make a backup first. `git pull`, `docker build -t face-recognition:local ../..`, then `docker compose run --rm migrate` while the old version keeps working (with a large history an update can take a while, see [database memory](../configuration.md#database-memory)), then `docker compose up -d` |
 | Renew the certificate (every 13 months; an alert reminds you) | `docker compose run --rm ops certificate`, then `docker compose restart api`. Cameras keep working |
 | Add an address to the certificate | `docker compose run --rm ops certificate 192.168.1.20 door.example`; name all of them |
 | Stop everything, keep all data | `docker compose down` |

@@ -27,6 +27,13 @@ def require_admin(
 
     If ADMIN_API_TOKEN is unset and AUTH_MODE=disabled, allow (local-only convenience).
     """
+    check_admin_token(request, settings, authorization, x_admin_token)
+
+
+def check_admin_token(
+    request: Request, settings: AppSettings, authorization: str | None, x_admin_token: str | None,
+) -> None:
+    """The checks of ``require_admin``, for callers that read the headers themselves."""
     expected = (settings.admin_api_token or "").strip()
     if not expected:
         if settings.auth_mode == "disabled":

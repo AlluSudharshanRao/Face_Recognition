@@ -1,0 +1,110 @@
+"""The faces seen at each event, kept for search by photo.
+
+A face is kept with the event it belongs to and is deleted with it. A registered person's faces are
+deleted when they are removed; unknown visitors' faces when their visits are deleted.
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pgvector.sqlalchemy import BIT, Vector
+from sqlalchemy import cast, delete, func, select, union_all
+from sqlalchemy.orm import Session
+
+from fr_core.db.models import EventFace, EventFaceBits
+from fr_core.visit.aggregate import VisitAggregate, _named_by, confirmed_identities
+from fr_core.voting.types import SeenFace, VoteDecision, VoteResult
+
+
+def save_for_visit(session: Session, event_id: uuid.UUID, visit: VisitAggregate, *, model_name: str) -> int:
+    """Keep the looks of every person in a visit, with their name when the visit gave them one."""
+    confirmed = {entry["identity_id"] for entry in confirmed_identities(visit)}
+    count = 0
+    for track in visit.tracks.values():
+        named, _hits = _named_by(track)
+        identity = uuid.UUID(named) if named and named in confirmed else None
+        for embedding in track.get("embeddings") or []:
+            session.add(EventFace(event_id=event_id, identity_id=identity, model_name=model_name,
+                                  embedding=[float(x) for x in embedding]))
+            count += 1
+    session.flush()
+    return count
+
+
+def save_for_vote(
+    session: Session, event_id: uuid.UUID, decision: VoteDecision, faces: list[SeenFace], *, model_name: str,
+) -> int:
+    """Keep the faces of the frame that a vote reported: the person's, or the unknown ones."""
+    if decision.result == VoteResult.COMMIT_MATCH:
+        chosen = [face for face in faces if face.identity_id == decision.identity_id]
+    else:
+        chosen = [face for face in faces if face.identity_id is None and face.clear]
+    for face in chosen:
+        session.add(EventFace(event_id=event_id, identity_id=face.identity_id, model_name=model_name,
+                              embedding=[float(x) for x in face.embedding]))
+    session.flush()
+    return len(chosen)
+
+
+def forget_person(session: Session, identity_id: uuid.UUID) -> int:
+    """Delete a person's faces seen by cameras: they are face data like their registered photos."""
+    return session.execute(delete(EventFace).where(EventFace.identity_id == identity_id)).rowcount or 0
+
+
+DIMENSIONS = 512  # as the column, and the fingerprints of migration 20261223_0010
+
+
+@dataclass(frozen=True)
+class Found:
+    event_id: uuid.UUID
+    similarity: float
+
+
+# Faces whose fingerprints are closest are compared exactly. With a million faces, the closest 1,000 held
+# every visit an exact search finds (0.13 s), 3,000 too (0.36 s): twice the need for real faces.
+CANDIDATES = 2000
+
+
+def search(
+    session: Session, query: list[float], *, model_name: str, min_similarity: float, limit: int,
+    people: Sequence[uuid.UUID] = (),
+) -> list[Found]:
+    """Events with a face like this one, closest first.
+
+    Every face's fingerprint (one bit for each number, ``event_face_bits``) is compared with the photo's,
+    which is quick because they are small; the ``CANDIDATES`` closest are then compared exactly. A vector
+    index (HNSW) was tried first: with a million faces it missed 8% of a registered person's visits and
+    41% of an unknown visitor's (loadtest/REPORT.md).
+
+    All faces recognised as one of ``people`` are compared exactly as well: give the people the photo
+    looks like. Then their visits are found whatever the fingerprints say.
+    """
+    rough = EventFaceBits.bits.hamming_distance(
+        cast(func.binary_quantize(cast(query, Vector(DIMENSIONS))), BIT(DIMENSIONS))
+    )
+    closest = (
+        select(EventFaceBits.face_id).where(EventFaceBits.model_name == model_name).order_by(rough).limit(CANDIDATES)
+    ).subquery()
+    exact = EventFace.embedding.cosine_distance(query).label("distance")
+    candidates: Any = select(EventFace.event_id, exact).join(closest, closest.c.face_id == EventFace.id)
+    if people:
+        theirs = select(EventFace.event_id, exact).where(
+            EventFace.model_name == model_name, EventFace.identity_id.in_(list(people)),
+        )
+        candidates = union_all(candidates, theirs)
+    nearest = candidates.subquery()
+    distance = func.min(nearest.c.distance).label("distance")
+    rows = session.execute(
+        select(nearest.c.event_id, distance)
+        .where(nearest.c.distance <= 1.0 - min_similarity)
+        .group_by(nearest.c.event_id)
+        .order_by(distance)
+        .limit(limit)
+    )
+    return [Found(row.event_id, round(1.0 - float(row.distance), 4)) for row in rows]
+
+

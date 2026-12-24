@@ -1,0 +1,702 @@
+"""A web page for trying out recognition and managing people, for people signed in with an account.
+
+What each role may do is in ``fr_ingest.accounts``.
+
+Photos and videos tried here go the same way as a camera's, so the times shown are real ones. They
+are recorded as coming from the camera ``dashboard``. The live view is different: it recognises each
+picture straight away, in the API, and keeps nothing, unless "Record to Activity" is on. Then the page
+also sends a picture a second as the camera ``dashboard-live`` does, the same way as any camera.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
+from pydantic import BaseModel, Field
+from sqlalchemy import func, select
+from redis.exceptions import RedisError
+
+from fr_core import camera_lag, live_settings
+from fr_core.db.models import Event, FeedbackType, Identity, IdentityStatus
+from fr_core.embeddings import get_embedder
+from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError
+from fr_core.embeddings.matching import match_faces
+from fr_core.embeddings.quality import PhotoNotUsableError, check_reference_face
+from fr_core.embeddings.registration import add_photo, register_face
+from fr_core.schemas import NO_NUL_PATTERN
+from fr_core.settings import AppSettings, get_settings
+from fr_core.visit.aggregate import VisitStore
+from fr_core.retention import apply_frame_retention
+from fr_ingest import face_photos, history
+from fr_ingest import dashboard_accounts, dashboard_people
+from fr_ingest import accounts
+from fr_ingest.accounts import allow
+from fr_ingest.deps import (
+    get_app_settings,
+    get_idempotency_store,
+    get_kafka_producer,
+    get_s3_client,
+    get_visit_store,
+)
+from fr_ingest.identities import conflicts_as_http
+from fr_ingest.idempotency import IdempotencyStore
+from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
+from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
+from fr_ingest.visits import fetch_visit_outcome
+from fr_worker.db import session_scope
+
+logger = logging.getLogger("fr_ingest.dashboard")
+
+DEVICE = "dashboard"
+# The face somebody clicked has to overlap the one found again by this much.
+_SAME_FACE_OVERLAP = 0.3
+# Live pictures share the computer with the worker; more at once would slow the cameras down.
+_LIVE_AT_ONCE = threading.BoundedSemaphore(2)
+# A browser that has sent no live picture for this long has closed the live view.
+_VIEWER_GONE_SECONDS = 5.0
+# Every open home page asks for the overview every 15 s; they share one answer for this long.
+OVERVIEW_SECONDS = 10.0
+_overviews: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
+_overviews_lock = threading.Lock()
+CAMERA = "Dashboard"
+# The live view, when it records: a camera of its own, so that its visits and cool-downs are its own.
+LIVE_DEVICE = "dashboard-live"
+LIVE_CAMERA = "Live view"
+PHOTO_WAIT_SECONDS = 30.0
+_FILES = Path(__file__).resolve().parent / "static" / "dashboard"
+_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+# The page only loads its own files, shows photos and videos the user picked, and talks to this API.
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self' blob:; "
+        "connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+}
+
+
+def _enabled(settings: AppSettings = Depends(get_app_settings)) -> AppSettings:
+    if not settings.dashboard_enabled:
+        raise HTTPException(status_code=404, detail="the dashboard is switched off (DASHBOARD_ENABLED=false)")
+    return settings
+
+
+def _elapsed_ms(since: float) -> int:
+    return round((time.perf_counter() - since) * 1000)
+
+
+def _read_photo(frame: UploadFile, settings: AppSettings) -> bytes:
+    try:
+        return read_and_validate_jpeg(frame.file, max_bytes=settings.ingest_max_upload_bytes).data
+    except JpegValidationError as exc:
+        raise HTTPException(status_code=415, detail=str(exc)) from exc
+
+
+def _faces_in(photo: bytes, settings: AppSettings) -> tuple[list[FaceEmbedding], str]:
+    embedder = get_embedder(settings)
+    try:
+        return embedder.embed_all(photo, max_faces=settings.embed_max_faces_per_frame), embedder.model_name
+    except FaceNotFoundError:
+        return [], embedder.model_name
+
+
+def _overlap(a: list[float], b: list[float]) -> float:
+    """Intersection over union of two boxes (x1, y1, x2, y2)."""
+    width = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    height = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    both = width * height
+    either = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - both
+    return both / either if either > 0 else 0.0
+
+
+def _box(text: str) -> list[float]:
+    try:
+        box = [float(part) for part in text.split(",")]
+    except ValueError:
+        box = []
+    if len(box) != 4 or not (box[0] < box[2] and box[1] < box[3]):
+        raise HTTPException(status_code=422, detail="box must be x1,y1,x2,y2 with x1 < x2 and y1 < y2")
+    return box
+
+
+_CSV_ROWS = 10_000
+_SMALL_SIDE = 480
+
+
+def _filters(
+    identity_id: uuid.UUID | None = Query(default=None, description="Only events where this person was seen."),
+    camera: str | None = Query(default=None, max_length=100),
+    who: str = Query(default="all", pattern="^(all|known|strangers)$"),
+    since: datetime | None = Query(default=None),
+    until: datetime | None = Query(default=None),
+    new_only: bool = Query(default=False, description="Leave out events marked as dealt with."),
+    group: str | None = Query(default=None, pattern="^(blocked|vip|staff)$", description="Visits of this group."),
+) -> history.Filters:
+    return history.Filters(identity_id=identity_id, camera=camera, who=who, since=since, until=until,
+                           include_ignored=not new_only, group=group)
+
+
+def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
+    with session_scope() as session:
+        found = history.get_event(session, event_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="event not found")
+        session.expunge(found[0])
+        return found
+
+
+def _stored_photo(event: Event, settings: AppSettings, s3: Any) -> bytes:
+    if not event.raw_s3_key:
+        raise HTTPException(status_code=404, detail="this event has no photo")
+    try:
+        return s3.get_object(Bucket=settings.s3_bucket_raw, Key=event.raw_s3_key)["Body"].read()
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
+            raise HTTPException(
+                status_code=404, detail=f"the photo was deleted: photos are kept {settings.frame_retention_days} days",
+            ) from exc
+        raise HTTPException(status_code=503, detail="Object storage unavailable") from exc
+    except BotoCoreError as exc:
+        raise HTTPException(status_code=503, detail="Object storage unavailable") from exc
+
+
+def _smaller(photo: bytes) -> bytes:
+    """A small copy for lists, so that a page of history does not load every full photo."""
+    import cv2
+    import numpy as np
+
+    picture = cv2.imdecode(np.frombuffer(photo, np.uint8), cv2.IMREAD_COLOR)
+    if picture is None:
+        return photo
+    height, width = picture.shape[:2]
+    scale = _SMALL_SIDE / max(height, width)
+    if scale < 1:
+        picture = cv2.resize(picture, (round(width * scale), round(height * scale)), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", picture, [cv2.IMWRITE_JPEG_QUALITY, 80])
+    return encoded.tobytes() if ok else photo
+
+
+class LiveShare:
+    """The live view's pictures a second, shared between the browsers that have it open; none while the
+    cameras are behind.
+
+    Each answer says when that browser may send its next picture. A browser that sends sooner, or sends
+    while the cameras are behind, is told to wait (503 with Retry-After), as is one that finds all of the
+    second's pictures taken.
+    """
+
+    def __init__(self, cameras: camera_lag.Watch | None = None) -> None:
+        self._lock = threading.Lock()
+        self._viewers: dict[str, float] = {}
+        self._tokens = 0.0
+        self._filled_at = float("-inf")
+        self.cameras = cameras
+
+    def take(self, viewer: str, settings: AppSettings, *, now: float | None = None) -> float:
+        """Make room for one picture of ``viewer``; returns how many browsers share the live view."""
+        now = time.monotonic() if now is None else now
+        if self.cameras is None:
+            self.cameras = camera_lag.Watch(settings)
+        late = self.cameras.late_seconds()
+        if late > settings.live_view_camera_delay_seconds:
+            raise HTTPException(
+                status_code=503, headers={"Retry-After": "2"},
+                detail=f"the cameras' photos are {late:.1f} s behind; the live view waits until they are on time",
+            )
+        rate = settings.live_view_pictures_per_second
+        with self._lock:
+            self._viewers = {who: at for who, at in self._viewers.items() if now - at < _VIEWER_GONE_SECONDS}
+            self._viewers[viewer] = now
+            # Up to one second's pictures may be taken at once, after a pause.
+            self._tokens = min(max(1.0, rate), self._tokens + (now - self._filled_at) * rate)
+            self._filled_at = now
+            if self._tokens < 1:
+                wait = (1 - self._tokens) / rate
+                raise HTTPException(status_code=503, detail="busy with other live pictures",
+                                    headers={"Retry-After": str(max(1, round(wait + 0.49)))})
+            self._tokens -= 1
+            return len(self._viewers)
+
+    def next_in_ms(self, viewers: int, settings: AppSettings, *, spent_s: float) -> int:
+        """How long the browser waits, after this answer, before its next picture: its share of the second."""
+        return max(0, round((viewers / settings.live_view_pictures_per_second - spent_s) * 1000))
+
+
+_live_share = LiveShare()
+
+
+def _recognise(photo: bytes, settings: AppSettings) -> dict[str, Any]:
+    if not _LIVE_AT_ONCE.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="busy with other live pictures", headers={"Retry-After": "1"})
+    try:
+        started = time.perf_counter()
+        faces, model_name = _faces_in(photo, settings)
+        found = time.perf_counter()
+        with session_scope() as session:
+            rows = match_faces(session, faces, model_name=model_name, min_similarity=settings.match_min_similarity)
+    finally:
+        _LIVE_AT_ONCE.release()
+    return {
+        "faces": rows,
+        "min_similarity": settings.match_min_similarity,
+        "timing_ms": {"faces": round((found - started) * 1000), "names": _elapsed_ms(found),
+                      "total": _elapsed_ms(started)},
+    }
+
+
+def _who(display_name: str | None, identity_id: uuid.UUID | None) -> None:
+    if (display_name is None or not display_name.strip()) == (identity_id is None):
+        raise HTTPException(status_code=422, detail="give either a name or the person to add the face to")
+
+
+def _register_face(
+    photo: bytes, wanted: list[float], display_name: str | None, identity_id: uuid.UUID | None,
+    separate_person: bool, settings: AppSettings, s3: Any,
+) -> dict[str, Any]:
+    faces, model_name = _faces_in(photo, settings)
+    overlaps = [(_overlap(wanted, face.bbox), face) for face in faces]
+    best, face = max(overlaps, key=lambda pair: pair[0], default=(0.0, None))
+    if face is None or best < _SAME_FACE_OVERLAP:
+        raise HTTPException(status_code=422, detail="that face was not found in the picture; try again")
+    try:
+        check_reference_face(face)
+    except PhotoNotUsableError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    common = {"vector": face.embedding, "model_name": model_name, "min_similarity": settings.match_min_similarity,
+              "max_photos": settings.identity_max_photos}
+    try:
+        with conflicts_as_http(), session_scope() as session:
+            if identity_id is not None:
+                result = {"created": False, **add_photo(session, identity_id=identity_id, **common)}
+            else:
+                result = register_face(session, display_name=display_name, separate_person=separate_person, **common)
+    except KeyError:
+        raise HTTPException(status_code=404, detail="identity not found") from None
+    face_photos.keep(s3, settings, result["identity_id"], photo, face.bbox)
+    logger.info(
+        "identity registered from a picture",
+        extra={"request_id": "-", "identity_id": result["identity_id"], "identity_created": result["created"]},
+    )
+    return {"ok": True, **result}
+
+
+class GroupBody(BaseModel):
+    group: str | None = Field(default=None, pattern="^(blocked|vip|staff)$")
+
+
+def _settings_answer(settings: AppSettings) -> dict[str, Any]:
+    """The settings in force, what each may be, and the ones only the environment sets."""
+    with session_scope() as session:
+        values = live_settings.current(get_settings(), live_settings.stored(session))
+    return {
+        **values,
+        "limits": {
+            "match_min_similarity": list(live_settings.MATCH_LIMITS),
+            "frame_retention_days": list(live_settings.RETENTION_LIMITS),
+            "unknown_retention_days": list(live_settings.RETENTION_LIMITS),
+        },
+        "environment": {
+            "match_min_similarity": get_settings().match_min_similarity,
+            "frame_retention_days": get_settings().frame_retention_days,
+            "unknown_retention_days": get_settings().unknown_retention_days,
+            "alerts": live_settings.DEFAULT_ALERTS,
+        },
+        "fixed": {
+            "notification_channel": settings.notification_channel.value,
+            "notification_destination": settings.notification_destination,
+            "recognition_model": settings.embedding_model_name,
+            "max_photos_per_person": settings.identity_max_photos,
+        },
+    }
+
+
+def _correct(event_id: uuid.UUID, kind: FeedbackType, identity_id: uuid.UUID | None, *, on: bool) -> dict[str, Any]:
+    with session_scope() as session:
+        found = history.get_event(session, event_id)
+        if found is None:
+            raise HTTPException(status_code=404, detail="event not found")
+        if identity_id is not None and str(identity_id) not in {p["identity_id"] for p in found[1]["people"]}:
+            raise HTTPException(status_code=422, detail="this person was not named at this event")
+        history.set_correction(session, event_id, kind=kind, identity_id=identity_id, on=on)
+        changed = history.get_event(session, event_id)
+        assert changed is not None
+    with _overviews_lock:
+        _overviews.clear()  # saved: the counts change, so the next overview is counted again
+    return changed[1]
+
+
+def add_dashboard(
+    app: FastAPI,
+    *,
+    ingest_frame: Callable[..., Awaitable[JSONResponse]],
+    ingest_video: Callable[..., Awaitable[JSONResponse]],
+) -> None:
+    """``ingest_frame`` and ``ingest_video`` are the camera endpoints, called as they are."""
+
+    @app.get("/", include_in_schema=False)
+    def home(_: AppSettings = Depends(_enabled)) -> RedirectResponse:
+        """People who open the bare address land on the page."""
+        return RedirectResponse("/dashboard", status_code=307)
+
+    @app.get("/dashboard", include_in_schema=False)
+    def page(_: AppSettings = Depends(_enabled)) -> FileResponse:
+        return asset("index.html")
+
+    @app.get("/dashboard/{name}", include_in_schema=False)
+    def asset(name: str, _: AppSettings = Depends(_enabled)) -> FileResponse:
+        # The path comes from the folder's own listing, never from the name asked for.
+        path = {p.name: p for p in _FILES.iterdir() if p.is_file() and p.suffix in _TYPES}.get(name)
+        if path is None:
+            raise HTTPException(status_code=404, detail="not found")
+        return FileResponse(path, media_type=_TYPES[path.suffix], headers=_SECURITY_HEADERS)
+
+    viewer = [Depends(_enabled), Depends(allow("viewer"))]
+    operator = [Depends(_enabled), Depends(allow("operator"))]
+    admin = [Depends(_enabled), Depends(allow("admin"))]
+    dashboard_accounts.add_routes(app, enabled=_enabled)
+    dashboard_people.add_routes(app, viewer=viewer, operator=operator, admin=admin)
+
+    @app.post("/dashboard/api/photo", dependencies=operator)
+    async def try_photo(
+        request: Request,
+        frame: UploadFile = File(...),
+        settings: AppSettings = Depends(get_app_settings),
+        store: IdempotencyStore = Depends(get_idempotency_store),
+        s3: Any = Depends(get_s3_client),
+        producer: Any = Depends(get_kafka_producer),
+    ) -> dict[str, Any]:
+        """Send a photo as the camera "dashboard" does, and wait for the result."""
+        started = time.perf_counter()
+        accepted = await ingest_frame(
+            request, device_id=DEVICE, camera_name=CAMERA, timestamp_ms=int(time.time() * 1000), location=None,
+            visit_id=None, visit_end=False, wait_seconds=0, frame=frame, idempotency_key=None, settings=settings,
+            claims=None, store=store, s3=s3, producer=producer,
+        )
+        body = json.loads(accepted.body)
+        upload_ms = _elapsed_ms(started)
+        waiting = time.perf_counter()
+        outcome = await wait_for_match_outcome_async(body["request_id"], wait_seconds=PHOTO_WAIT_SECONDS)
+        return {
+            **body,
+            **outcome,
+            "timing_ms": {"upload": upload_ms, "recognition": _elapsed_ms(waiting), "total": _elapsed_ms(started)},
+        }
+
+    @app.get("/dashboard/api/photo/{request_id}", dependencies=operator)
+    def photo_result(request_id: str) -> dict[str, Any]:
+        """For a photo that took longer than the page waited."""
+        outcome = fetch_match_outcome(request_id, device_id=DEVICE)
+        return {"request_id": request_id, **(outcome or {"match_status": "pending", "matched": False})}
+
+    @app.post("/dashboard/api/video", dependencies=operator)
+    async def try_video(
+        request: Request,
+        video: UploadFile = File(...),
+        settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+        producer: Any = Depends(get_kafka_producer),
+        visit_store: VisitStore = Depends(get_visit_store),
+    ) -> JSONResponse:
+        """Send a clip as the camera "dashboard" does. The page asks for the result."""
+        started = time.perf_counter()
+        accepted = await ingest_video(
+            request, device_id=DEVICE, camera_name=CAMERA, timestamp_ms=int(time.time() * 1000), location=None,
+            visit_id=None, wait_seconds=0, video=video, settings=settings, claims=None, s3=s3, producer=producer,
+            visit_store=visit_store,
+        )
+        body = json.loads(accepted.body)
+        body.pop("s3_keys", None)
+        return JSONResponse({**body, "timing_ms": {"upload": _elapsed_ms(started)}}, status_code=202)
+
+    @app.get("/dashboard/api/video/{visit_id}", dependencies=operator)
+    def video_result(
+        visit_id: str,
+        request_id: str = Query(..., description="The first frame of the clip."),
+        visit_store: VisitStore = Depends(get_visit_store),
+    ) -> dict[str, Any]:
+        try:
+            outcome = fetch_visit_outcome(visit_id, visit_store=visit_store, device_id=DEVICE, request_id=request_id)
+            if outcome.get("status") != "finalized":
+                current = visit_store.load(DEVICE, visit_id)
+                outcome["frames_done"] = current.frame_count if current is not None else 0
+        except RedisError as exc:
+            raise HTTPException(status_code=503, detail="Visit store unavailable") from exc
+        return outcome
+
+    @app.post("/dashboard/api/live", dependencies=viewer)
+    def live(
+        request: Request,
+        frame: UploadFile = File(...),
+        viewer: str | None = Form(default=None, max_length=64, description="The same for each picture of one live view."),
+        settings: AppSettings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        """Who is in this picture, right now. Nothing is stored and nobody is notified.
+
+        ``next_in_ms`` is when to send the next picture: the browsers on the live view share
+        LIVE_VIEW_PICTURES_PER_SECOND, and none is recognised while the cameras are behind.
+        """
+        started = time.monotonic()
+        photo = _read_photo(frame, settings)
+        actor = getattr(request.state, "actor", None)
+        who = f"{getattr(actor, 'name', None) or (request.client.host if request.client else '-')}:{viewer or ''}"
+        viewers = _live_share.take(who, settings)
+        answer = _recognise(photo, settings)
+        return {**answer, "next_in_ms": _live_share.next_in_ms(viewers, settings, spent_s=time.monotonic() - started)}
+
+    @app.post("/dashboard/api/live/record", dependencies=operator, status_code=202)
+    async def record_live(
+        request: Request,
+        frame: UploadFile = File(...),
+        settings: AppSettings = Depends(get_app_settings),
+        store: IdempotencyStore = Depends(get_idempotency_store),
+        s3: Any = Depends(get_s3_client),
+        producer: Any = Depends(get_kafka_producer),
+    ) -> JSONResponse:
+        """Record a live picture as a camera would: stored, recognised by the worker, in the history."""
+        accepted = await ingest_frame(
+            request, device_id=LIVE_DEVICE, camera_name=LIVE_CAMERA, timestamp_ms=int(time.time() * 1000),
+            location=None, visit_id=None, visit_end=False, wait_seconds=0, frame=frame, idempotency_key=None,
+            settings=settings, claims=None, store=store, s3=s3, producer=producer,
+        )
+        body = json.loads(accepted.body)
+        return JSONResponse({"request_id": body["request_id"], "camera_name": LIVE_CAMERA}, status_code=202)
+
+    @app.post("/dashboard/api/live/register", dependencies=operator)
+    def register_from_picture(
+        frame: UploadFile = File(...),
+        box: str = Form(..., description="The face to use, as x1,y1,x2,y2 in this picture."),
+        display_name: str | None = Form(default=None, min_length=1, max_length=200, pattern=NO_NUL_PATTERN),
+        identity_id: uuid.UUID | None = Form(default=None, description="Add the face to this person instead."),
+        separate_person: bool = Form(default=False),
+        settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+    ) -> dict[str, Any]:
+        """Register one face of a picture with several, as somebody new or as another photo of somebody."""
+        _who(display_name, identity_id)
+        wanted = _box(box)
+        photo = _read_photo(frame, settings)
+        return _register_face(photo, wanted, display_name, identity_id, separate_person, settings, s3)
+
+    # ---- History ----
+
+    @app.get("/dashboard/api/overview", dependencies=viewer)
+    def overview(
+        since: datetime = Query(description="Start of the period, usually midnight where the browser is."),
+        hours: int = Query(default=24, ge=1, le=24 * 31),
+        settings: AppSettings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        """Counts per hour, totals and the latest events: at most 10 s old."""
+        key, now = (since.isoformat(), hours), time.monotonic()
+        with _overviews_lock:
+            kept = _overviews.get(key)
+        if kept is not None and kept[0] > now:
+            return kept[1]
+        with session_scope() as session:
+            answer = history.overview(session, since, hours)
+        answer["photo_days"] = settings.frame_retention_days
+        with _overviews_lock:
+            for old in [k for k, (until, _) in _overviews.items() if until <= now]:
+                del _overviews[old]
+            if len(_overviews) < 100:
+                _overviews[key] = (now + OVERVIEW_SECONDS, answer)
+        return answer
+
+    @app.get("/dashboard/api/events", dependencies=viewer)
+    def events(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0, le=100_000),
+        filters: history.Filters = Depends(_filters),
+    ) -> list[dict[str, Any]]:
+        """What the cameras saw, newest first."""
+        with session_scope() as session:
+            return history.list_events(session, filters, limit=limit, offset=offset)
+
+    @app.get("/dashboard/api/events.csv", dependencies=operator)
+    def events_csv(filters: history.Filters = Depends(_filters)) -> Response:
+        """The same, as a spreadsheet: at most the newest 10 000."""
+        with session_scope() as session:
+            rows = history.list_events(session, filters, limit=_CSV_ROWS)
+        return Response(
+            "\ufeff" + history.as_csv(rows),  # the mark makes Excel read the names as UTF-8
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="history.csv"', **_SECURITY_HEADERS},
+        )
+
+    @app.get("/dashboard/api/cameras", dependencies=viewer)
+    def camera_names() -> list[str]:
+        with session_scope() as session:
+            return history.cameras(session)
+
+    @app.get("/dashboard/api/people", dependencies=viewer)
+    def people(
+        response: Response,
+        search: str | None = Query(default=None, max_length=100, pattern=NO_NUL_PATTERN,
+                                    description="Only people whose name holds this."),
+        limit: int | None = Query(default=None, ge=1, le=500, description="One page of this many; all if left out."),
+        offset: int = Query(default=0, ge=0, description="People to skip, for the next page."),
+        settings: AppSettings = Depends(get_app_settings),
+    ) -> list[dict[str, Any]]:
+        """Registered people with photos, visits, and when they were seen first and last, by name.
+
+        ``X-Total-Count`` says how many people there are (who match ``search``), for pages.
+        """
+        with session_scope() as session:
+            rows, total = history.people(session, model_name=get_embedder(settings).model_name, search=search,
+                                         limit=limit, offset=offset)
+        response.headers["X-Total-Count"] = str(total)
+        return rows
+
+    @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
+    def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:
+        """Put somebody in a group (blocked, vip or staff), or in none. The alert rules use it."""
+        with session_scope() as session:
+            identity = session.get(Identity, identity_id)
+            if identity is None or identity.status != IdentityStatus.ACTIVE:
+                raise HTTPException(status_code=404, detail="identity not found")
+            live_settings.set_group(identity, body.group)
+            return {"identity_id": str(identity.id), "display_name": identity.display_name, "group": body.group}
+
+    @app.get("/dashboard/api/people/{identity_id}/photo", dependencies=viewer)
+    def person_photo(
+        identity_id: uuid.UUID, settings: AppSettings = Depends(get_app_settings), s3: Any = Depends(get_s3_client),
+    ) -> Response:
+        """The face photo kept from their registration, to compare with a camera's."""
+        with session_scope() as session:
+            identity = session.get(Identity, identity_id)
+            key = identity.primary_s3_key if identity is not None and identity.status == IdentityStatus.ACTIVE else None
+        if not key:
+            raise HTTPException(status_code=404, detail="no photo of this person is kept; add a photo to keep one")
+        try:
+            photo = s3.get_object(Bucket=settings.s3_bucket_raw, Key=key)["Body"].read()
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") in {"NoSuchKey", "404"}:
+                raise HTTPException(status_code=404, detail="the photo of this person was deleted") from exc
+            raise HTTPException(status_code=503, detail="photo storage unavailable") from exc
+        except BotoCoreError as exc:
+            raise HTTPException(status_code=503, detail="photo storage unavailable") from exc
+        return Response(photo, media_type="image/jpeg", headers=_SECURITY_HEADERS)
+
+    # ---- Alerts and settings ----
+
+    @app.get("/dashboard/api/alerts", dependencies=viewer)
+    def alerts(
+        since: datetime = Query(description="Only events saved after this time."),
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        """Events the alert rules want a pop-up for, newest first. ``now`` is the server's time, for the next ask."""
+        with session_scope() as session:
+            now = session.scalar(select(func.now()))
+            found = history.alerts(session, since, limit=limit)
+        return {"alerts": found, "now": now.isoformat()}
+
+    @app.get("/dashboard/api/settings", dependencies=viewer)
+    def get_dashboard_settings(settings: AppSettings = Depends(get_app_settings)) -> dict[str, Any]:
+        return _settings_answer(settings)
+
+    @app.put("/dashboard/api/settings", dependencies=admin)
+    def put_dashboard_settings(
+        request: Request, body: dict[str, Any], settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+    ) -> dict[str, Any]:
+        """Change some settings; the others stay. They apply everywhere within a few seconds."""
+        try:
+            changes = live_settings.validate(body)
+        except live_settings.InvalidSetting as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        days = changes.get("frame_retention_days")
+        if days is not None and days != settings.frame_retention_days:
+            # The store deletes old photos itself; told first, so that nothing is saved it did not take.
+            try:
+                apply_frame_retention(s3, settings.model_copy(update={"frame_retention_days": days}))
+            except (BotoCoreError, ClientError) as exc:
+                raise HTTPException(status_code=503, detail="photo storage cannot be reached; nothing was changed") from exc
+        with session_scope() as session:
+            live_settings.save(session, changes, actor=request.state.actor.name)
+        accounts.note(request, changed=changes)
+        logger.info("dashboard settings changed", extra={"request_id": "-", "changed": sorted(changes)})
+        return _settings_answer(get_app_settings())
+
+    @app.delete("/dashboard/api/settings", dependencies=admin)
+    def reset_dashboard_settings(s3: Any = Depends(get_s3_client)) -> dict[str, Any]:
+        """Use the server's own values again, from its environment, and the default alert rules."""
+        server = get_settings()
+        try:
+            apply_frame_retention(s3, server)
+        except (BotoCoreError, ClientError) as exc:
+            raise HTTPException(status_code=503, detail="photo storage cannot be reached; nothing was changed") from exc
+        with session_scope() as session:
+            live_settings.clear(session)
+        logger.info("dashboard settings reset", extra={"request_id": "-"})
+        return _settings_answer(get_app_settings())
+
+    @app.get("/dashboard/api/events/{event_id}", dependencies=viewer)
+    def event(event_id: uuid.UUID) -> dict[str, Any]:
+        return _event(event_id)[1]
+
+    @app.get("/dashboard/api/events/{event_id}/photo", dependencies=viewer)
+    def event_photo(
+        event_id: uuid.UUID,
+        size: str = Query(default="full", pattern="^(full|small)$"),
+        settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+    ) -> Response:
+        """The camera photo of an event, while it is kept (``FRAME_RETENTION_DAYS``)."""
+        photo = _stored_photo(_event(event_id)[0], settings, s3)
+        if size == "small":
+            photo = _smaller(photo)
+        return Response(photo, media_type="image/jpeg", headers=_SECURITY_HEADERS)
+
+    @app.get("/dashboard/api/events/{event_id}/faces", dependencies=viewer)
+    def event_faces(
+        event_id: uuid.UUID, settings: AppSettings = Depends(get_app_settings), s3: Any = Depends(get_s3_client),
+    ) -> dict[str, Any]:
+        """The faces in the event's photo, recognised again now: who is registered may have changed since."""
+        return _recognise(_stored_photo(_event(event_id)[0], settings, s3), settings)
+
+    @app.post("/dashboard/api/events/{event_id}/register", dependencies=operator)
+    def register_from_event(
+        event_id: uuid.UUID,
+        box: str = Form(...),
+        display_name: str | None = Form(default=None, min_length=1, max_length=200, pattern=NO_NUL_PATTERN),
+        identity_id: uuid.UUID | None = Form(default=None),
+        separate_person: bool = Form(default=False),
+        settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+    ) -> dict[str, Any]:
+        """Register a face from the event's photo, like a face clicked on the live camera."""
+        _who(display_name, identity_id)
+        wanted = _box(box)
+        photo = _stored_photo(_event(event_id)[0], settings, s3)
+        return _register_face(photo, wanted, display_name, identity_id, separate_person, settings, s3)
+
+    @app.put("/dashboard/api/events/{event_id}/wrong/{identity_id}", dependencies=operator)
+    def mark_wrong(event_id: uuid.UUID, identity_id: uuid.UUID) -> dict[str, Any]:
+        """"Not this person": they no longer count as seen at this event."""
+        return _correct(event_id, FeedbackType.REJECT_MATCH, identity_id, on=True)
+
+    @app.delete("/dashboard/api/events/{event_id}/wrong/{identity_id}", dependencies=operator)
+    def unmark_wrong(event_id: uuid.UUID, identity_id: uuid.UUID) -> dict[str, Any]:
+        return _correct(event_id, FeedbackType.REJECT_MATCH, identity_id, on=False)
+
+    @app.put("/dashboard/api/events/{event_id}/done", dependencies=operator)
+    def mark_done(event_id: uuid.UUID) -> dict[str, Any]:
+        """Take a stranger's event out of the strangers to look at."""
+        return _correct(event_id, FeedbackType.IGNORE, None, on=True)
+
+    @app.delete("/dashboard/api/events/{event_id}/done", dependencies=operator)
+    def unmark_done(event_id: uuid.UUID) -> dict[str, Any]:
+        return _correct(event_id, FeedbackType.IGNORE, None, on=False)

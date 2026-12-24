@@ -12,6 +12,12 @@ services:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
       POSTGRES_DB: app
+    # Memory for the face indexes: the defaults (128 MB, 64 MB) make searches and index builds slow.
+    # Shared memory larger than maintenance_work_mem: a parallel index build keeps its work there.
+    # pg_prewarm: what was in the database's memory is read in again when it starts (docs/configuration.md).
+    command: ["postgres", "-c", "shared_buffers=512MB", "-c", "maintenance_work_mem=1GB", "-c", "work_mem=16MB",
+              "-c", "shared_preload_libraries=pg_prewarm"]
+    shm_size: 2g
     ports:
       # Host 5433 avoids conflict with a local Windows PostgreSQL on 5432.
       - "127.0.0.1:5433:5432"

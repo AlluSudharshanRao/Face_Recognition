@@ -98,7 +98,7 @@ def test_process_incoming_writes_started_and_succeeded(
         captured.update(kwargs)
         return []
 
-    monkeypatch.setattr("fr_worker.worker.search_matches", _search)
+    monkeypatch.setattr("fr_core.embeddings.matching.search_matches", _search)
 
     process_incoming(
         incoming,

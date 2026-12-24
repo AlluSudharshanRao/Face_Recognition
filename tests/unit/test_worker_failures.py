@@ -65,6 +65,9 @@ class _Message:
     def key(self) -> bytes:
         return b"d"
 
+    def timestamp(self) -> tuple[int, int]:
+        return 1, 1_700_000_000_000  # when the API queued it (TIMESTAMP_CREATE_TIME)
+
     def value(self) -> bytes:
         return self.frame.model_dump_json().encode()
 
@@ -126,6 +129,7 @@ def _run(
         kafka_topic_frames_incoming="in",
         kafka_topic_frames_failed="failed",
         worker_retry_seconds=retry_seconds,
+        worker_warm_up=True,
     )
 
     @contextmanager
@@ -141,6 +145,9 @@ def _run(
     monkeypatch.setattr(worker, "build_producer", lambda _s: producer)
     heartbeat = MagicMock()
     monkeypatch.setattr(worker, "Heartbeat", lambda _s: heartbeat)
+    lateness = MagicMock(late_seconds=0.0)
+    monkeypatch.setattr(worker.camera_lag, "Reporter", lambda _s: lateness)
+    monkeypatch.setattr(worker, "warm_up", lambda _scope: {"warmed": False})
     for name in ("get_s3_client", "get_embedder", "build_voter", "build_visit_store", "build_dispatcher"):
         monkeypatch.setattr(worker, name, lambda _s: MagicMock())
     monkeypatch.setattr(worker.db, "session_scope", _scope)
@@ -154,6 +161,7 @@ def _run(
         consumer.close.assert_called_once()  # tells Kafka to give the cameras to another worker
         heartbeat.start.assert_called_once()
         heartbeat.stop.assert_called_once()
+        lateness.close.assert_called_once()
     return committed, None
 
 
@@ -280,3 +288,45 @@ def test_lasting_queue_problems_stop_the_worker(monkeypatch: pytest.MonkeyPatch)
         committed, error = _run(monkeypatch, lambda *_a, **_k: None, _Producer(), **problem)
         assert isinstance(error, KafkaException)
         assert committed == []
+
+
+@pytest.mark.unit
+def test_photos_are_recognised_while_old_visitors_are_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deleting runs in a thread of its own: before, cameras waited for each round, up to 12 s."""
+    deleting, may_finish, rounds = threading.Event(), threading.Event(), []
+
+    def slow_round(_settings: Any, _s3: Any, *, stop: threading.Event, photos_late: Any) -> bool:
+        assert photos_late() == 0.0  # what the worker's own photos waited: given by its lateness reporter
+        rounds.append(1)
+        deleting.set()
+        may_finish.wait(10)
+        return False
+
+    monkeypatch.setattr(worker, "SWEEP_FIRST_S", 0.0)
+    monkeypatch.setattr(worker, "_delete_old_strangers", slow_round)
+    done: list[str] = []
+
+    def process(incoming: FrameIncomingMessage, **_kwargs: Any) -> None:
+        assert deleting.wait(5), "the deleting did not start"
+        assert not may_finish.is_set()
+        done.append(incoming.request_id)  # while the round is still going on
+        if len(done) == 2:
+            may_finish.set()
+
+    try:
+        committed, error = _run(monkeypatch, process, _Producer(), max_messages=2)
+    finally:
+        may_finish.set()
+    assert error is None and done == ["first", "second"] and committed == ["first", "second"]
+    assert rounds == [1]
+
+
+@pytest.mark.unit
+def test_how_long_a_photo_waited_comes_from_the_queue() -> None:
+    from confluent_kafka import TIMESTAMP_CREATE_TIME, TIMESTAMP_NOT_AVAILABLE
+
+    message = MagicMock()
+    message.timestamp.return_value = (TIMESTAMP_CREATE_TIME, 1_700_000_000_000)
+    assert worker._queued_at_ms(message) == 1_700_000_000_000
+    message.timestamp.return_value = (TIMESTAMP_NOT_AVAILABLE, -1)
+    assert worker._queued_at_ms(message) is None

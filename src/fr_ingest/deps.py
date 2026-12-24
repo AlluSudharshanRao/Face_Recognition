@@ -9,6 +9,7 @@ from confluent_kafka import Producer
 from fastapi import Depends
 from starlette.requests import Request
 
+from fr_core import live_settings
 from fr_core.queue import queue_connection
 from fr_core.settings import AppSettings, get_settings
 from fr_core.visit.aggregate import VisitStore, build_visit_store
@@ -25,7 +26,10 @@ _S3_CONFIG = Config(
 
 
 def get_app_settings() -> AppSettings:
-    return get_settings()
+    """The environment's settings, with those changed on the dashboard."""
+    from fr_worker.db import session_scope  # noqa: PLC0415 - the database is only needed here
+
+    return live_settings.effective(get_settings(), session_scope)
 
 
 def settings_for_request(request: Request) -> AppSettings | None:

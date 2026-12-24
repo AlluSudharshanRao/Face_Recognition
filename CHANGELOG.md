@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard:** with a million visits, the alerts check (every 4 s on every open screen) takes 2 ms instead of 190 ms, one person's visits 6 ms instead of 2.2 s, and the 30-day overview 1.7 s instead of 32 s or more. Open home pages share one overview for 10 seconds. Ten people using the dashboard at once no longer make the cameras' results late (51 s before, 0.4 s now): the overview reads a short summary of each visit instead of all its data ([load test report](loadtest/REPORT.md#a-million-visits-december-2026))
+- **Recognition:** with 20,000 registered people the vector index sometimes missed the right person (47 of 50 in one load test, 98 of 100 in another). It now searches more widely and named the right one 100 times in 100, in 7 ms
+- **Dashboard:** search by photo found 92% of a registered person's visits and 59% of an unknown visitor's in a million. It now compares fingerprints of all faces, then the closest exactly, and found all of them; the faces of the people the photo looks like are compared exactly as well
+- **Privacy:** erasing a person no longer stops recognition on all cameras while the history is searched. The search runs first, and only what was saved meanwhile is looked at under the lock
+- **Database:** the audit log is no longer kept for ever: rows older than `AUDIT_RETENTION_DAYS` are deleted, a little at a time, so that results are not held up
+- **Worker:** deleting old unknown visitors and audit rows no longer holds up recognition. It runs in its own thread, a little at a time, rests as long as each batch took, and waits while photos are more than 1 s late. Old unknown faces are found by two new indexes (migration 0011) and deleted 2,000 at a time; before, one statement deleted all of them, 100,000 faces in 9.4 s. With a million visits the cameras were up to 12 s late while deleting, now 3.5 s ([load test report](loadtest/REPORT.md#fixed-afterwards-live-view-deleting-people-page-cold-start))
+- **Dashboard:** five browsers on the live view no longer make the cameras late (14.5 s before, 2.8 s now). All browsers share `LIVE_VIEW_PICTURES_PER_SECOND` pictures a second, and the live view pauses while the cameras' photos are more than `LIVE_VIEW_CAMERA_DELAY_SECONDS` late
+- **Dashboard:** the People page shows 100 people at a time with *Show more* and searches by name on the server: 30 KB instead of 6 MB with 20,000 people. The person lists of Activity and of adding a face from the live view find people by name too
+- **Dashboard:** *History* of a person sometimes showed an empty Activity list, because two loads of it overlapped
+- **Database:** after a restart the cameras were up to 13 s late for two minutes, now at most 4 s: the database reads in again what it had in memory (`pg_prewarm`, migration 0012), and a starting worker reads in the registered faces and the indexes each new visit is added to (`WORKER_WARM_UP`)
+- **Dashboard:** importing a ZIP of photos no longer makes cameras late (13 s before, 1.5 s now): the API uses 2 cores for faces (`API_EMBEDDING_THREADS`)
+- **Infra:** building a large index no longer fails with `could not resize shared memory segment`: the database container has 2 GB of shared memory (`POSTGRES_SHM_SIZE`)
 - **Registration:** `POST /identities/register` and `/tools/register` no longer return 500 after saving the person
 - **Worker:** one unprocessable frame no longer stops the worker for good; it is copied to `frames.failed` and skipped. Outages are retried (`WORKER_RETRY_SECONDS`)
 - **Ingest:** over-long `device_id`, `camera_name`, `location` and `visit_id` are rejected with 422, and JPEGs above 100 megapixels with 415
@@ -36,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Database:** migration `20261223_0008` adds a vector index (HNSW) for naming registered people, and indexes for the alerts check, cameras and the audit log; `20261223_0009` adds `event_people`, who was at each visit; `20261223_0010` adds fingerprints of the faces seen at visits for search by photo (`event_face_bits`), and a short summary of each visit for the overview (`event_summary`). The database keeps all three up to date itself. With a large history an update takes a while (0010: 29 s for a million visits): run `docker compose run --rm migrate` before `docker compose up -d` ([database memory](docs/configuration.md#database-memory))
+- **Infra:** the production database starts with more memory (`POSTGRES_SHARED_BUFFERS`, `POSTGRES_EFFECTIVE_CACHE_SIZE`, `POSTGRES_MAINTENANCE_WORK_MEM`)
 - **Privacy:** camera photos are deleted after `FRAME_RETENTION_DAYS` (default **30**; `0` keeps them). `DELETE /identities/{id}` now deletes the person's face data, and `?erase=true` also their photos and their name in the history
 - **MLflow:** enrollment runs no longer contain the person's name and photo
 - **Database:** migration `20261218_0004` allows several reference photos per person. Run `alembic upgrade head` before starting the new version. Migration `20261218_0005` **permanently deletes** the face data of people who were deactivated earlier
@@ -52,9 +66,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Config:** `APP_ENV=prod` refuses to start with sign-in off, published or missing passwords, a short admin token, the open registration page or the stand-in face model. Otherwise the API warns when other devices can reach it with such settings
 - **Ingest:** request limits per address, per device and for wrong admin tokens, answered with `429` and `Retry-After` (`RATE_LIMIT_*`)
 - **CI:** known security problems in packages and code are looked for on every push and every week; actions are pinned by commit
+- **Dashboard:** its files are served only from the folder's own listing, and a ZIP import shows only its own messages about a photo; other errors go to the log (found by GitHub's code scanning)
 
 ### Added
 
+- **Settings:** `AUDIT_RETENTION_DAYS` (default 30, at least as long as photos are kept) and `EMBEDDING_THREADS`
+- **Settings:** `LIVE_VIEW_PICTURES_PER_SECOND` (default 3), `LIVE_VIEW_CAMERA_DELAY_SECONDS` (default 2) and `WORKER_WARM_UP` (default true)
+- **API:** `GET /dashboard/api/people` takes `search`, `limit` and `offset` and returns the number found in `X-Total-Count`; without `limit` it still returns everybody. `POST /dashboard/api/live` takes `viewer` and returns `next_in_ms`
+- **Database:** migration 0011 (two small indexes to find old unknown visits and faces) and 0012 (the `pg_prewarm` extension; the Compose files load it with `shared_preload_libraries`). Without the extension the warm-up is skipped and a warning logged
+- **Load test:** `cold-start`, a restart with an empty database cache, without and with warming up; the live view test runs 1 and then 5 browsers
+- **Load test:** tests for a million visits: dashboard screens, analysts, sign-in, live view, ZIP import, deleting old unknown visitors, erasing a person, Redis and storage outages, and an hour's run
+- **Dashboard:** `/dashboard` with a live camera view (green box and name for registered people, red for strangers, click a face to register it), and to try photos and videos with boxes around the faces and the time taken, register and remove people, and read the history ([use the dashboard](docs/how-to/use-the-dashboard.md)). Needs `ADMIN_API_TOKEN`; `DASHBOARD_ENABLED=false` switches it off
+- **Dashboard:** an overview of today (visits, known people seen, unknown visitors, visits by hour, latest activity); Activity with photos, filters by person, camera, known or unknown and dates, and download as a spreadsheet; a list of unknown visitors to review, where a face can be added from the photo; *Not this person* to correct a wrong identification; people with their visits, first seen and last seen. A dark theme and plain wording throughout
+- **Dashboard:** *Record to Activity* in the live view sends a picture a second with a face in it as camera "Live view", so that the computer's camera works like a real one
+- **Dashboard accounts:** user names and passwords (scrypt) with three roles: viewer, operator and administrator, enforced on every request, including `/identities`. First passwords must be changed; sessions end after 30 idle minutes or 12 hours. The first administrator is added with `python -m fr_ingest.accounts add-admin`. `ADMIN_API_TOKEN` still works, as an administrator
+- **Access record:** who signed in, changed something, looked at photos or the list of visits, searched or downloaded, and what was refused (`GET /dashboard/api/access-log`)
+- **Consent:** a record per person (how, for what, who recorded it); withdrawing removes the person. ZIP import records it for everybody in the file
+- **Unknown visitors** are deleted after `UNKNOWN_RETENTION_DAYS` (off by default), with their photos and face data
+- **Search by photo:** each event now keeps the face data it saw (table `event_faces`), deleted with the event or the person
+- **Add people from a ZIP:** a folder per person, or photos named after them
+- New tables `users`, `user_sessions`, `access_log`, `person_consents`, `event_faces` (migration `20261222_0007`)
+- **Dashboard:** groups (blocked, VIP, staff) and alert rules per group: a pop-up and a sound on every open dashboard, and whether the alert is sent; alerts not sent are recorded as `suppressed`. A list of today's alerts. The camera's face next to the registered photo, which is now kept from the first registration photo. A Settings page for alert rules, `MATCH_MIN_SIMILARITY` and `FRAME_RETENTION_DAYS`, applied everywhere without a restart (new table `app_settings`, migration `20261222_0006`)
+- **API:** frame results include `min_similarity`, the score a match needs
+- **Docs:** [what competitors offer](docs/research/competitors.md), with India in focus
 - **Production:** an installation for real use with its own passwords, HTTPS, a sign-in for every part, restart after crashes, tokens for cameras, and alerts by Telegram, email or ntfy ([run in production](docs/how-to/run-in-production.md))
 - **Backups:** encrypted, every day, each one proven by restoring it. Restoring does not bring back people who were removed later (`python -m fr_ops`)
 - **Tests:** `pytest -m production` starts that installation and breaks it on purpose

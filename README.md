@@ -15,6 +15,7 @@ Canonical docs: [`docs/README.md`](docs/README.md).
 | Hands-on tutorial | [Getting started](docs/getting-started.md) |
 | Multi-person visit / video | [Multi-identity visit and video](docs/how-to/multi-identity-video.md) |
 | Env vars and wire formats | [Configuration](docs/configuration.md) |
+| Trying it out in a browser | [Use the dashboard](docs/how-to/use-the-dashboard.md) at `/dashboard` |
 | Running it for real | [Run in production](docs/how-to/run-in-production.md) |
 | Operations | [How-to index](docs/how-to/README.md) |
 

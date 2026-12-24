@@ -1,0 +1,423 @@
+"""The dashboard against the real database, queue, storage and worker."""
+
+from __future__ import annotations
+
+import io
+import time
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+
+from fr_core.embeddings import enroll_identity, get_embedder
+from fr_core.settings import get_settings
+from fr_ingest.app import create_app
+from fr_worker.db import session_scope
+from fr_worker.worker import run as run_worker
+
+
+def _jpeg(seed: int) -> bytes:
+    return b"\xff\xd8" + bytes([seed % 256]) * 128 + b"\xff\xd9"
+
+
+def _admin() -> dict[str, str]:
+    token = (get_settings().admin_api_token or "").strip()
+    return {"X-Admin-Token": token} if token else {}
+
+
+def _work_off(request_id: str) -> None:
+    group = f"pytest-dashboard-{time.time_ns()}"
+    assert run_worker(max_messages=1, group_id=group, auto_offset_reset="earliest", idle_timeout_s=25.0,
+                      request_id_filter=request_id) == 1
+
+
+@pytest.mark.integration
+def test_a_photo_tried_on_the_dashboard_is_recognised(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    photo = _jpeg(60 + int(suffix[:2], 16) % 60)
+    with session_scope() as session:
+        enroll_identity(session, display_name=f"pytest-dash-{suffix}", image_bytes=photo,
+                        embedder=get_embedder(settings), model_name=settings.embedding_model_name)
+    # No worker runs during the request, so the page has to ask again later.
+    monkeypatch.setattr("fr_ingest.dashboard.PHOTO_WAIT_SECONDS", 0.3)
+    client = TestClient(create_app())
+
+    tried = client.post("/dashboard/api/photo", headers=_admin(), files={"frame": ("p.jpg", io.BytesIO(photo), "image/jpeg")})
+    assert tried.status_code == 200, tried.text
+    first = tried.json()
+    assert first["match_status"] == "timeout" and first["timing_ms"]["recognition"] >= 300
+
+    _work_off(first["request_id"])
+    later = client.get(f"/dashboard/api/photo/{first['request_id']}", headers=_admin()).json()
+    assert later["match_status"] == "matched" and later["display_name"] == f"pytest-dash-{suffix}"
+    assert later["min_similarity"] == settings.match_min_similarity
+    assert later["faces"][0]["bbox"]
+
+
+@pytest.mark.integration
+def test_the_history_shows_the_newest_visit_first() -> None:
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    photo = _jpeg(130 + int(suffix[:2], 16) % 60)
+    name = f"pytest-hist-{suffix}"
+    with session_scope() as session:
+        enroll_identity(session, display_name=name, image_bytes=photo,
+                        embedder=get_embedder(settings), model_name=settings.embedding_model_name)
+    client = TestClient(create_app())
+    sent = client.post(
+        "/ingest/frame",
+        data={"device_id": f"dev-hist-{suffix}", "camera_name": "porch", "timestamp_ms": int(time.time() * 1000) + 60_000,
+              "visit_id": "v1", "visit_end": "true"},
+        files={"frame": ("p.jpg", io.BytesIO(photo), "image/jpeg")},
+    )
+    assert sent.status_code == 202, sent.text
+    _work_off(sent.json()["request_id"])
+
+    events = client.get("/dashboard/api/events?limit=5", headers=_admin()).json()
+    newest = events[0]
+    assert (newest["camera_name"], newest["kind"], newest["display_name"]) == ("porch", "visit", name)
+    assert name in newest["summary"]
+    times = [e["observed_at"] for e in events]
+    assert times == sorted(times, reverse=True)
+
+
+def _live(client: TestClient, photo: bytes) -> list[dict]:
+    answer = client.post("/dashboard/api/live", headers=_admin(), files={"frame": ("l.jpg", io.BytesIO(photo), "image/jpeg")})
+    assert answer.status_code == 200, answer.text
+    assert answer.json()["timing_ms"]["total"] >= 0
+    return answer.json()["faces"]
+
+
+def _register(client: TestClient, photo: bytes, face: dict, **form: str):
+    box = ",".join(str(x) for x in face["bbox"])
+    return client.post("/dashboard/api/live/register", headers=_admin(), data={"box": box, **form},
+                       files={"frame": ("l.jpg", io.BytesIO(photo), "image/jpeg")})
+
+
+@pytest.mark.integration
+def test_the_live_view_names_people_and_registers_a_clicked_face() -> None:
+    from sqlalchemy import func, select
+
+    from fr_core.db.models import AuditLog
+
+    suffix = uuid.uuid4().hex[:8]
+    known, new = _jpeg(130 + int(suffix[:2], 16) % 60), _jpeg(200 + int(suffix[2:4], 16) % 50)
+    settings = get_settings()
+    with session_scope() as session:
+        enroll_identity(session, display_name=f"pytest-live-{suffix}", image_bytes=known,
+                        embedder=get_embedder(settings), model_name=settings.embedding_model_name)
+        written = session.scalar(select(func.count()).select_from(AuditLog))
+    client = TestClient(create_app())
+
+    [face] = _live(client, known)
+    assert face["display_name"] == f"pytest-live-{suffix}" and face["similarity"] >= settings.match_min_similarity
+    [stranger] = _live(client, new)
+    assert not stranger["matched"]
+    with session_scope() as session:  # nothing was kept
+        assert session.scalar(select(func.count()).select_from(AuditLog)) == written
+
+    made = _register(client, new, stranger, display_name=f"pytest-live-new-{suffix}")
+    assert made.status_code == 200 and made.json()["created"], made.text
+    assert _live(client, new)[0]["display_name"] == f"pytest-live-new-{suffix}"
+
+    again = _register(client, new, stranger, display_name=f"pytest-live-other-{suffix}")
+    assert again.status_code == 409 and "already registered" in again.text
+    somebody_else = _register(client, new, stranger, identity_id=face["identity_id"])
+    assert somebody_else.status_code == 409, somebody_else.text  # it is the new person's face
+    more = _register(client, known, face, identity_id=face["identity_id"])
+    assert more.status_code == 200 and more.json()["identity_id"] == face["identity_id"] and not more.json()["created"]
+    gone = _register(client, known, {"bbox": [9000, 9000, 9100, 9100]}, display_name="x")
+    assert gone.status_code == 422 and "not found in the picture" in gone.text
+
+    for identity in (face["identity_id"], made.json()["identity_id"]):
+        assert client.delete(f"/identities/{identity}", headers=_admin()).status_code == 200
+
+
+def _picture() -> bytes:
+    import cv2
+    import numpy as np
+
+    ok, encoded = cv2.imencode(".jpg", np.full((600, 900, 3), 128, np.uint8))
+    assert ok
+    return encoded.tobytes()
+
+
+@pytest.mark.integration
+def test_overview_activity_people_and_corrections_agree() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    import cv2
+    import numpy as np
+
+    from fr_core.db.models import Event, EventType, RecognitionStatus
+    from fr_ingest.deps import get_s3_client_cached
+
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    s3 = get_s3_client_cached(settings.s3_endpoint, settings.s3_access_key, settings.s3_secret_key)
+    key = f"pytest/{suffix}.jpg"
+    s3.put_object(Bucket=settings.s3_bucket_raw, Key=key, Body=_picture())
+    # A day of its own, far in the past, so that other tests' events do not count.
+    day = datetime(2001, 1, 1, tzinfo=UTC) + timedelta(days=int(suffix[:4], 16) % 3000)
+    camera = f"pytest-cam-{suffix}"
+    with session_scope() as session:
+        person = enroll_identity(session, display_name=f"pytest-act-{suffix}", image_bytes=_jpeg(99),
+                                 embedder=get_embedder(settings), model_name=settings.embedding_model_name)
+        person_id = str(person)
+        visit = Event(request_id=f"pytest-v-{suffix}", device_id="pytest", camera_name=camera, event_type=EventType.FACE_RECOGNITION,
+                      observed_at=day + timedelta(hours=9, minutes=5), recognition_status=RecognitionStatus.MATCHED,
+                      raw_s3_key=key, metadata_json={"visit_id": "v", "unknown_track_count": 0, "identities": [
+                          {"identity_id": person_id, "display_name": f"pytest-act-{suffix}", "max_similarity": 0.97}]})
+        stranger = Event(request_id=f"pytest-s-{suffix}", device_id="pytest", camera_name=camera, event_type=EventType.FACE_RECOGNITION,
+                         observed_at=day + timedelta(hours=11), recognition_status=RecognitionStatus.UNKNOWN,
+                         raw_s3_key=f"pytest/{suffix}-gone.jpg", metadata_json={"visit_id": "w", "unknown_track_count": 2})
+        session.add_all([visit, stranger])
+        session.flush()
+        visit_id, stranger_id = str(visit.id), str(stranger.id)
+    client = TestClient(create_app())
+
+    def get(path: str, **params: str):
+        answer = client.get(path, headers=_admin(), params=params)
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    try:
+        view = get("/dashboard/api/overview", since=day.isoformat(), hours="24")
+        assert view["totals"] | {"people_registered": 0} == {
+            "visits": 2, "known_visits": 1, "stranger_visits": 1, "strangers": 2, "people_seen": 1, "people_registered": 0}
+        assert (view["hours"][9]["known"], view["hours"][11]["strangers"], sum(h["known"] for h in view["hours"])) == (1, 1, 1)
+
+        assert [e["event_id"] for e in get("/dashboard/api/events", camera=camera)] == [stranger_id, visit_id]
+        assert [e["event_id"] for e in get("/dashboard/api/events", camera=camera, who="strangers")] == [stranger_id]
+        assert [e["event_id"] for e in get("/dashboard/api/events", identity_id=person_id)] == [visit_id]
+        assert get("/dashboard/api/events", camera=camera, until=(day + timedelta(hours=10)).isoformat())[0]["event_id"] == visit_id
+        assert camera in get("/dashboard/api/cameras")
+        sheet = client.get("/dashboard/api/events.csv", headers=_admin(), params={"camera": camera}).text
+        assert f"pytest-act-{suffix},0.97,0" in sheet and sheet.count("\n") == 3
+
+        [mine] = [p for p in get("/dashboard/api/people") if p["identity_id"] == person_id]
+        assert (mine["visits"], mine["photos"], mine["last_seen"]) == (1, 1, (day + timedelta(hours=9, minutes=5)).isoformat())
+
+        # "Not this person": no longer seen there, until it is undone.
+        wrong = client.put(f"/dashboard/api/events/{visit_id}/wrong/{person_id}", headers=_admin()).json()
+        assert wrong["people"][0]["rejected"]
+        assert [p["visits"] for p in get("/dashboard/api/people") if p["identity_id"] == person_id] == [0]
+        assert get("/dashboard/api/overview", since=day.isoformat(), hours="24")["totals"]["people_seen"] == 0
+        assert client.put(f"/dashboard/api/events/{visit_id}/wrong/{person_id}", headers=_admin()).status_code == 200  # twice is once
+        assert not client.delete(f"/dashboard/api/events/{visit_id}/wrong/{person_id}", headers=_admin()).json()["people"][0]["rejected"]
+        assert client.put(f"/dashboard/api/events/{stranger_id}/wrong/{person_id}", headers=_admin()).status_code == 422
+
+        # Reviewed unknown visitors leave the list to review.
+        assert client.put(f"/dashboard/api/events/{stranger_id}/done", headers=_admin()).json()["ignored"]
+        assert get("/dashboard/api/events", camera=camera, who="strangers", new_only="true") == []
+        client.delete(f"/dashboard/api/events/{stranger_id}/done", headers=_admin())
+        assert len(get("/dashboard/api/events", camera=camera, who="strangers", new_only="true")) == 1
+
+        # Photos: whole, small, and gone after the retention time.
+        whole = client.get(f"/dashboard/api/events/{visit_id}/photo", headers=_admin())
+        assert whole.headers["content-type"] == "image/jpeg" and whole.content == _picture()
+        small = client.get(f"/dashboard/api/events/{visit_id}/photo?size=small", headers=_admin()).content
+        assert cv2.imdecode(np.frombuffer(small, np.uint8), cv2.IMREAD_COLOR).shape[:2] == (320, 480)
+        gone = client.get(f"/dashboard/api/events/{stranger_id}/photo", headers=_admin())
+        assert gone.status_code == 404 and "kept" in gone.text
+        assert client.get(f"/dashboard/api/events/{uuid.uuid4()}", headers=_admin()).status_code == 404
+    finally:
+        with session_scope() as session:
+            for event in session.query(Event).filter(Event.camera_name == camera):
+                session.delete(event)
+        s3.delete_object(Bucket=settings.s3_bucket_raw, Key=key)
+        client.delete(f"/identities/{person_id}", headers=_admin())
+
+
+@pytest.mark.integration
+def test_groups_decide_alerts_and_settings_apply_everywhere() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from fr_core import live_settings
+    from fr_core.db.models import AppSetting, Event, EventType, Identity, Notification, RecognitionStatus
+    from fr_core.notifications import persist_and_dispatch_notification
+    from fr_core.notifications.dispatcher import LogNotificationDispatcher
+    from fr_ingest.deps import get_app_settings, get_s3_client_cached
+
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    s3 = get_s3_client_cached(settings.s3_endpoint, settings.s3_access_key, settings.s3_secret_key)
+    client = TestClient(create_app())
+    with session_scope() as session:
+        before = {row.key: row.value for row in session.query(AppSetting)}
+        person = str(enroll_identity(session, display_name=f"pytest-group-{suffix}", image_bytes=_jpeg(77),
+                                     embedder=get_embedder(settings), model_name=settings.embedding_model_name))
+    camera = f"pytest-alerts-{suffix}"
+
+    def visit(minute: int, *, strangers: int = 0) -> str:
+        with session_scope() as session:
+            event = Event(request_id=f"pytest-{suffix}-{minute}", device_id="pytest", camera_name=camera,
+                          event_type=EventType.FACE_RECOGNITION, raw_s3_key="",
+                          observed_at=datetime.now(UTC) - timedelta(minutes=60 - minute),
+                          recognition_status=RecognitionStatus.MATCHED,
+                          metadata_json={"visit_id": str(minute), "unknown_track_count": strangers, "identities": [
+                              {"identity_id": person, "display_name": f"pytest-group-{suffix}", "max_similarity": 0.9}]})
+            session.add(event)
+            session.flush()
+            persist_and_dispatch_notification(session, event_id=event.id, settings=settings,
+                                              dispatcher=LogNotificationDispatcher())
+            return str(event.id)
+
+    def sent(event_id: str) -> tuple[str, list[str]]:
+        with session_scope() as session:
+            note = session.query(Notification).filter(Notification.event_id == uuid.UUID(event_id)).one()
+            return note.status.value, note.payload_json["categories"]
+
+    def put(path: str, body: dict) -> dict:
+        answer = client.put(path, headers=_admin(), json=body)
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    started = client.get("/dashboard/api/alerts", headers=_admin(), params={"since": datetime.now(UTC).isoformat()}).json()["now"]
+    try:
+        put("/dashboard/api/settings", {"alerts": live_settings.DEFAULT_ALERTS})
+        plain = visit(1)
+        assert sent(plain) == ("sent", ["known"])
+
+        assert put(f"/dashboard/api/people/{person}/group", {"group": "blocked"})["group"] == "blocked"
+        blocked = visit(2)
+        assert sent(blocked) == ("sent", ["blocked"])
+
+        put(f"/dashboard/api/people/{person}/group", {"group": "staff"})
+        quiet = visit(3)
+        assert sent(quiet) == ("suppressed", ["staff"])
+        with_stranger = visit(4, strangers=1)
+        assert sent(with_stranger) == ("sent", ["staff", "unknown"])  # the stranger is alerted
+
+        # The pop-ups: only the blocked visit, with sound, still as blocked although they are staff now.
+        alerts = client.get("/dashboard/api/alerts", headers=_admin(), params={"since": started}).json()["alerts"]
+        mine = [(a["event_id"], a["categories"], a["sound"]) for a in alerts if a["camera_name"] == camera]
+        assert mine == [(blocked, ["blocked"], True)]
+        assert [p["group"] for p in alerts[0]["people"]] == ["staff"]  # their group now
+
+        # A pop-up rule changed applies to the alerts still to be shown.
+        put("/dashboard/api/settings", {"alerts": {"staff": {"popup": True}}})
+        alerts = client.get("/dashboard/api/alerts", headers=_admin(), params={"since": started}).json()["alerts"]
+        assert [a["event_id"] for a in alerts if a["camera_name"] == camera] == [with_stranger, quiet, blocked]
+
+        rows = client.get("/dashboard/api/events", headers=_admin(), params={"camera": camera, "group": "staff"}).json()
+        assert len(rows) == 4 and all(p["group"] == "staff" for r in rows for p in r["people"])
+        assert client.get("/dashboard/api/events", headers=_admin(), params={"camera": camera, "group": "vip"}).json() == []
+        [me] = [p for p in client.get("/dashboard/api/people", headers=_admin()).json() if p["identity_id"] == person]
+        assert (me["group"], me["has_photo"]) == ("staff", False)
+
+        # "Use the server's values" removes the changes instead of storing copies.
+        assert client.delete("/dashboard/api/settings", headers=_admin()).json()["alerts"]["staff"]["popup"] is False
+        with session_scope() as session:
+            assert session.query(AppSetting).count() == 0
+
+        # Strictness and photo retention: stored, read by every process, and given to the photo storage.
+        changed = put("/dashboard/api/settings", {"match_min_similarity": 0.95, "frame_retention_days": 12})
+        assert (changed["match_min_similarity"], changed["frame_retention_days"]) == (0.95, 12)
+        live_settings.forget()
+        assert get_app_settings().match_min_similarity == 0.95
+        rules = s3.get_bucket_lifecycle_configuration(Bucket=settings.s3_bucket_raw)["Rules"]
+        assert [r["Expiration"]["Days"] for r in rules if r["ID"] == "fr-delete-old-frames"] == [12]
+
+        # The face photo is shown, and deleted with the person.
+        key = f"people/{person}/face.jpg"
+        s3.put_object(Bucket=settings.s3_bucket_raw, Key=key, Body=_picture())
+        with session_scope() as session:
+            session.get(Identity, uuid.UUID(person)).primary_s3_key = key
+        shown = client.get(f"/dashboard/api/people/{person}/photo", headers=_admin())
+        assert shown.status_code == 200 and shown.content == _picture()
+        assert client.delete(f"/identities/{person}", headers=_admin()).status_code == 200
+        with pytest.raises(Exception, match="Not Found|NoSuchKey|404"):
+            s3.head_object(Bucket=settings.s3_bucket_raw, Key=key)
+        with session_scope() as session:
+            assert session.get(Identity, uuid.UUID(person)).primary_s3_key is None
+        assert client.get(f"/dashboard/api/people/{person}/photo", headers=_admin()).status_code == 404
+    finally:
+        # Settings first, on their own: whatever else fails, no test value stays in force.
+        with session_scope() as session:
+            session.query(AppSetting).delete()
+            for key, value in before.items():
+                session.add(AppSetting(key=key, value=value))
+        with session_scope() as session:
+            for event in session.query(Event).filter(Event.camera_name == camera):
+                session.query(Notification).filter(Notification.event_id == event.id).delete()
+                session.delete(event)
+        live_settings.forget()
+        from fr_core.retention import apply_frame_retention
+
+        apply_frame_retention(s3, get_app_settings())
+        client.delete(f"/identities/{person}", headers=_admin())
+
+
+@pytest.mark.integration
+def test_the_overview_counts_in_the_database_as_the_rows_say() -> None:
+    """The overview is counted by the database; it must agree with each row of Activity, also in unusual cases."""
+    from datetime import UTC, datetime, timedelta
+
+    from sqlalchemy import delete
+
+    from fr_core.db.models import Event, EventType, Feedback, FeedbackType, Identity, RecognitionStatus
+    from fr_ingest import history
+
+    suffix = uuid.uuid4().hex[:8]
+    day = datetime(2001, 6, 1, tzinfo=UTC) + timedelta(days=int(suffix[:4], 16) % 3000)
+    camera = f"pytest-count-{suffix}"
+    with session_scope() as session:
+        people = [Identity(display_name=f"pytest-count-{suffix}-{n}") for n in range(3)]
+        session.add_all(people)
+        session.flush()
+        a, b, c = (str(p.id) for p in people)
+
+        def event(n: int, hour: int, status: RecognitionStatus, meta, matched=None) -> Event:
+            return Event(request_id=f"pytest-count-{suffix}-{n}", device_id="pytest", camera_name=camera,
+                         event_type=EventType.FACE_RECOGNITION, observed_at=day + timedelta(hours=hour, minutes=n),
+                         recognition_status=status, raw_s3_key="", matched_identity_id=matched, metadata_json=meta)
+
+        events = [
+            event(1, 0, RecognitionStatus.MATCHED, {"visit_id": "v1", "unknown_track_count": 0,
+                                                    "identities": [{"identity_id": a}, {"identity_id": b}]}),
+            event(2, 0, RecognitionStatus.MATCHED, {"visit_id": "v2", "unknown_track_count": 3,
+                                                    "identities": [{"identity_id": c}]}),  # known and strangers
+            event(3, 5, RecognitionStatus.MATCHED, None, matched=people[0].id),  # an old single photo
+            event(4, 5, RecognitionStatus.MATCHED, {"identities": "broken"}, matched=people[1].id),
+            event(5, 6, RecognitionStatus.UNKNOWN, {}),  # a single photo of a stranger
+            event(6, 6, RecognitionStatus.UNKNOWN, {"visit_id": "", "unknown_track_count": 4}),  # no visit: status counts
+            event(7, 23, RecognitionStatus.MATCHED, {"visit_id": "v7", "identities": [{"identity_id": b}, {"x": 1}, "y"]}),
+            event(8, 23, RecognitionStatus.MATCHED, {"visit_id": "v8", "identities": [{"identity_id": c}]}),  # rejected below
+            event(9, 12, RecognitionStatus.MATCHED, {"visit_id": "v9", "identities": []}),  # nobody left
+        ]
+        session.add_all(events)
+        session.flush()
+        session.add(Feedback(event_id=events[7].id, identity_id=people[2].id, feedback_type=FeedbackType.REJECT_MATCH,
+                             actor=history.ACTOR))
+        session.add(Feedback(event_id=events[0].id, identity_id=people[1].id, feedback_type=FeedbackType.REJECT_MATCH,
+                             actor="somebody else"))  # not the dashboard's: does not count
+    try:
+        with session_scope() as session:
+            view = history.overview(session, day, 24)
+            rows = history.list_events(session, history.Filters(camera=camera), limit=100)
+        # What each row says, counted as the overview's rules say.
+        want = {"visits": 0, "known_visits": 0, "stranger_visits": 0, "strangers": 0}
+        hours = [{"known": 0, "strangers": 0} for _ in range(24)]
+        seen: set[str] = set()
+        for row in rows:
+            hour = int((datetime.fromisoformat(row["observed_at"]) - day).total_seconds() // 3600)
+            named = {p["identity_id"] for p in row["people"] if not p["rejected"]}
+            want["visits"] += 1
+            if row["strangers"]:
+                want["stranger_visits"] += 1
+                want["strangers"] += row["strangers"]
+                hours[hour]["strangers"] += 1
+            elif named:
+                want["known_visits"] += 1
+                hours[hour]["known"] += 1
+            seen |= named
+        assert len(rows) == 9
+        assert {k: view["totals"][k] for k in want} == want == {"visits": 9, "known_visits": 4, "stranger_visits": 3, "strangers": 5}
+        assert view["totals"]["people_seen"] == len(seen) == 3
+        assert [{k: h[k] for k in ("known", "strangers")} for h in view["hours"]] == hours
+    finally:
+        with session_scope() as session:
+            session.execute(delete(Event).where(Event.camera_name == camera))
+            session.execute(delete(Identity).where(Identity.display_name.like(f"pytest-count-{suffix}%")))

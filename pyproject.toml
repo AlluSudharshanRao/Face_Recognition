@@ -44,7 +44,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 fr_ops = ["*.sha256"]
-fr_ingest = ["static/*"]
+fr_ingest = ["static/*", "static/dashboard/*"]
 
 [tool.setuptools.package-dir]
 "" = "src"
