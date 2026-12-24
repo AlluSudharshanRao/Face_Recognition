@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, text
 
 from fr_core.db.models import Identity
+from fr_core import live_settings
 from fr_core.embeddings import erasure
 from fr_core.embeddings.erasure import ERASED_NAME
 from fr_core.embeddings.ledger import read_removals
@@ -88,6 +89,8 @@ def test_erasing_a_person_removes_every_trace(door, monkeypatch: pytest.MonkeyPa
     def fail(*_args: object) -> None:
         raise RuntimeError("storage down")
 
+    with session_scope() as session:
+        live_settings.set_groups(session, uuid.UUID(alice), ["blocked"])
     path = f"/identities/{alice}?erase=true"
     with monkeypatch.context() as broken:
         broken.setattr("fr_core.embeddings.erasure.delete_photos", fail)
@@ -97,6 +100,8 @@ def test_erasing_a_person_removes_every_trace(door, monkeypatch: pytest.MonkeyPa
     assert (response.status_code, response.json()["display_name"], response.json()["status"]) == (200, ERASED_NAME, "inactive")
 
     assert _rows_with(name) == 0
+    with session_scope() as session:
+        assert live_settings.groups_of(session, [alice]) == {alice: []}  # no "Blocked" next to "Erased person"
     assert _photos(door.device) == set(others)  # every frame with her, and the whole visit, is gone
     assert not any(name in cameras.get(k).decode() for k in cameras.scan_iter("fr:camera:*"))
     assert not any(alice in cameras.get(k).decode() for k in cameras.scan_iter("fr:visit:*"))

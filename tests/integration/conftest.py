@@ -6,6 +6,7 @@ import uuid
 import pytest
 import redis
 from confluent_kafka.admin import AdminClient, NewTopic
+from sqlalchemy import select
 
 from fr_core.settings import get_settings
 from fr_ingest.deps import reset_cached_clients_for_tests
@@ -15,6 +16,30 @@ from fr_ingest.deps import reset_cached_clients_for_tests
 def leave_photo_expiry_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     """Workers started by tests must not change how long the developer's own photos are kept."""
     monkeypatch.setattr("fr_worker.worker.apply_frame_retention", lambda *_args: None)
+
+
+@pytest.fixture(autouse=True)
+def forget_test_people():
+    """Stop recognising the people a test added, so that a later test's photo cannot be matched to them.
+
+    Many tests register somebody with one of a few hundred made-up photos; left behind, they are found for
+    another test's photo of the same kind, and that test fails now and then.
+    """
+    from datetime import UTC, datetime
+
+    started = datetime.now(UTC)
+    yield
+    from fr_core.db.models import Identity, IdentityStatus
+    from fr_core.embeddings.store import deactivate_identity
+    from fr_worker.db import session_scope
+
+    with session_scope() as session:
+        added = list(session.scalars(
+            select(Identity.id).where(Identity.status == IdentityStatus.ACTIVE, Identity.created_at >= started,
+                                      Identity.display_name.like("pytest-%"))))
+    for identity_id in added:
+        with session_scope() as session:
+            deactivate_identity(session, identity_id)
 
 
 @pytest.fixture

@@ -438,7 +438,7 @@ def test_the_overview_counts_in_the_database_as_the_rows_say() -> None:
 
 
 @pytest.mark.integration
-def test_groups_can_be_added_moved_hidden_and_deleted() -> None:
+def test_groups_can_be_added_moved_hidden_and_deleted(monkeypatch: pytest.MonkeyPatch) -> None:
     from datetime import UTC, datetime, timedelta
 
     from sqlalchemy import delete
@@ -502,6 +502,9 @@ def test_groups_can_be_added_moved_hidden_and_deleted() -> None:
             f"pytest Family {suffix}", True, False, False, 0)
         made.append(family["key"])
         call("POST", "/dashboard/api/groups", {"name": f"PYTEST family {suffix}"}, status=422)  # the same name
+        with monkeypatch.context() as racing:  # given twice at the same moment: both checks passed, the database refuses
+            racing.setattr(live_settings, "_name_taken", lambda *args, **kwargs: False)
+            assert "already" in call("POST", "/dashboard/api/groups", {"name": f"PYTEST family {suffix}"}, status=422)["detail"]
         ignored = call("POST", "/dashboard/api/groups", {"name": f"pytest Ignored {suffix}", "hidden": True}, status=201)[-1]
         made.append(ignored["key"])
 
@@ -509,6 +512,15 @@ def test_groups_can_be_added_moved_hidden_and_deleted() -> None:
         answer = call("PUT", f"/dashboard/api/people/{asha}/groups", {"groups": [ignored["key"], family["key"]]})
         assert answer["groups"] == [family["key"], ignored["key"]] and answer["group"] == family["key"]
         call("PUT", f"/dashboard/api/people/{ravi}/groups", {"groups": ["nope"]}, status=422)
+        # One group at a time keeps the others, even given twice.
+        call("PUT", f"/dashboard/api/people/{ravi}/groups", {"groups": ["staff"]})
+        assert call("PUT", f"/dashboard/api/people/{ravi}/groups/vip")["groups"] == ["vip", "staff"]
+        assert call("PUT", f"/dashboard/api/people/{ravi}/groups/vip")["groups"] == ["vip", "staff"]
+        call("PUT", f"/dashboard/api/people/{ravi}/groups/g-nothere", status=422)
+        assert call("DELETE", f"/dashboard/api/people/{ravi}/groups/staff") == {
+            "identity_id": ravi, "display_name": f"pytest-groups-{suffix}-ravi", "groups": ["vip"], "group": "vip"}
+        assert call("DELETE", f"/dashboard/api/people/{ravi}/groups/vip")["groups"] == []
+        call("DELETE", f"/dashboard/api/people/{uuid.uuid4()}/groups/vip", status=404)
         first = visit(1, asha)
         assert sent(first) == ("suppressed", [family["key"]])  # Family: a pop-up, nothing sent
         assert shown() == [first]  # also in a hidden group, but Family comes first: not hidden
@@ -568,6 +580,7 @@ def test_groups_can_be_added_moved_hidden_and_deleted() -> None:
         call("PATCH", "/dashboard/api/groups/blocked", {"position": 2}, status=422)
         call("PATCH", f"/dashboard/api/groups/{family['key']}", {"position": 0}, status=422)
         call("DELETE", "/dashboard/api/groups/blocked", status=422)
+        call("PATCH", "/dashboard/api/groups/blocked", {"hidden": True}, status=422)
         call("PATCH", "/dashboard/api/groups/g-nothere", {"name": "x"}, status=404)
 
         # Deleted: its people are left in their other groups, and alerts made with it lose it.

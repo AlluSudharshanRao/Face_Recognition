@@ -23,9 +23,11 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Path as PathPart
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from redis.exceptions import RedisError
 
 from fr_core import camera_lag, live_settings
@@ -642,12 +644,16 @@ def add_dashboard(
         return rows
 
     def _put_in_groups(identity_id: uuid.UUID, keys: list[str]) -> dict[str, Any]:
+        return _change_groups_of(identity_id, lambda session: live_settings.set_groups(session, identity_id, keys))
+
+    def _change_groups_of(identity_id: uuid.UUID, change: Callable[[Any], Any]) -> dict[str, Any]:
         with session_scope() as session:
             identity = session.get(Identity, identity_id)
             if identity is None or identity.status != IdentityStatus.ACTIVE:
                 raise HTTPException(status_code=404, detail="identity not found")
             try:
-                groups = live_settings.set_groups(session, identity_id, keys)
+                change(session)
+                groups = live_settings.groups_of(session, [identity_id])[str(identity_id)]
             except live_settings.InvalidSetting as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             answer = {"identity_id": str(identity.id), "display_name": identity.display_name, "groups": groups,
@@ -661,6 +667,17 @@ def add_dashboard(
         """Put somebody in exactly these groups (none: in no group). The alert rules use them."""
         _check_group_keys(body.groups)
         return _put_in_groups(identity_id, body.groups)
+
+    # One group at a time, so that a change made meanwhile by somebody else on another screen is kept.
+    @app.put("/dashboard/api/people/{identity_id}/groups/{key}", dependencies=operator)
+    def add_to_group(identity_id: uuid.UUID, key: str = PathPart(pattern=live_settings.GROUP_KEY_PATTERN)) -> dict[str, Any]:
+        """Put somebody in this group too; their other groups stay."""
+        return _change_groups_of(identity_id, lambda session: live_settings.add_to_group(session, identity_id, key))
+
+    @app.delete("/dashboard/api/people/{identity_id}/groups/{key}", dependencies=operator)
+    def remove_from_group(identity_id: uuid.UUID, key: str = PathPart(pattern=live_settings.GROUP_KEY_PATTERN)) -> dict[str, Any]:
+        """Take somebody out of this group; their other groups stay."""
+        return _change_groups_of(identity_id, lambda session: live_settings.remove_from_group(session, identity_id, key))
 
     @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
     def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:
@@ -684,6 +701,8 @@ def add_dashboard(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except LookupError as exc:
             raise HTTPException(status_code=404, detail="group not found") from exc
+        except IntegrityError as exc:  # the same name given at the same moment: the database refused the second
+            raise HTTPException(status_code=422, detail="there is a group with that name already") from exc
         live_settings.forget()
         with _overviews_lock:
             _overviews.clear()  # hidden or not: the counts may change

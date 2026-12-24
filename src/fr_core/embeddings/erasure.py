@@ -7,11 +7,11 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import String, cast, or_, select, text
+from sqlalchemy import String, cast, delete, or_, select, text
 from sqlalchemy.orm import Session
 
 from fr_core.db.locks import lock_history_for_erasing
-from fr_core.db.models import AuditLog, Event, Identity, Notification, PersonConsent
+from fr_core.db.models import AuditLog, Event, Identity, IdentityGroup, Notification, PersonConsent
 from fr_core.visit.aggregate import RedisVisitStore, VisitAggregate, confirmed_identities, summary_text
 from fr_core.voting.store import RedisVotingStore
 
@@ -140,6 +140,8 @@ def anonymise(session: Session, identity: Identity, found: _History | None = Non
     """
     identity.display_name = ERASED_NAME
     identity.notes = identity.metadata_json = identity.primary_s3_key = None
+    # Which groups they were in says something about them too: past visits must not show it.
+    session.execute(delete(IdentityGroup).where(IdentityGroup.identity_id == identity.id))
     # The consent record stays, as proof of what was agreed and withdrawn, but without notes about them.
     for consent in session.scalars(select(PersonConsent).where(PersonConsent.identity_id == identity.id)):
         consent.notes = None

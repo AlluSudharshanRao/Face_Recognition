@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from fr_core.db.models import (
@@ -317,7 +318,10 @@ def update_group(session: Session, key: str, changes: dict[str, Any], *, actor: 
         if _name_taken(session, name, but=key):
             raise InvalidSetting(f"there is a group called {name} already")
         row.name = name
-    for flag, value in _flags(changes).items():
+    flags = _flags(changes)
+    if key == FIRST and flags.get("hidden"):
+        raise InvalidSetting("the Blocked group cannot be hidden")
+    for flag, value in flags.items():
         setattr(row, flag, value)
     if "position" in changes:
         position = changes["position"]
@@ -396,9 +400,16 @@ def add_to_group(session: Session, identity_id: uuid.UUID, key: str) -> None:
     """Somebody's other groups stay."""
     if session.get(PersonGroup, key) is None:
         raise InvalidSetting(f"there is no group {key}")
-    if session.get(IdentityGroup, (identity_id, key)) is None:
-        session.add(IdentityGroup(identity_id=identity_id, group_key=key))
-        session.flush()
+    # Added twice at the same moment (two people clicking): the second changes nothing instead of failing.
+    session.execute(insert(IdentityGroup).values(identity_id=identity_id, group_key=key).on_conflict_do_nothing())
+    session.flush()
+
+
+def remove_from_group(session: Session, identity_id: uuid.UUID, key: str) -> None:
+    """Somebody's other groups stay; not being in it already is fine."""
+    session.execute(delete(IdentityGroup).where(IdentityGroup.identity_id == identity_id,
+                                                IdentityGroup.group_key == key))
+    session.flush()
 
 
 def hidden_people_query() -> Any:

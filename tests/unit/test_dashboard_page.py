@@ -398,3 +398,12 @@ def test_people_of_hidden_groups_are_left_out_of_the_live_view(monkeypatch: pyte
     monkeypatch.setattr(live_settings, "hidden_people", lambda session: {"hidden"})
     answer = dashboard._recognise(JPEG, _settings())
     assert [face.get("identity_id") for face in answer["faces"]] == ["shown", None]  # strangers still shown
+
+
+@pytest.mark.unit
+def test_a_group_of_one_person_is_given_by_its_key() -> None:
+    client = _Setup().client
+    person = "00000000-0000-0000-0000-000000000001"
+    for method in ("PUT", "DELETE"):
+        answer = client.request(method, f"/dashboard/api/people/{person}/groups/Not%20a%20key", headers=ADMIN)
+        assert answer.status_code == 422, answer.text

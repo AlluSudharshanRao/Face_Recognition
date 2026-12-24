@@ -327,8 +327,9 @@ function openTab(name) {
   }
   if (name !== "live") stopLive();
   if (name === "home") loadHome();
-  if (name === "people") loadPeople();
-  if (name === "history") loadHistory();
+  // Groups may have been changed by somebody else meanwhile.
+  if (name === "people") loadGroups().catch(() => {}).finally(() => loadPeople());
+  if (name === "history") loadGroups().catch(() => {}).finally(() => loadHistory());
   if (name === "strangers") loadStrangers();
   if (name === "settings") loadSettings();
   if (name === "users") loadUsers();
@@ -2185,15 +2186,17 @@ function groupPicker(person) {
     return el("label", { class: "check" }, box, group.name + (group.hidden ? " (hidden)" : ""));
   }));
   if (!groupList.length) choices.append(el("span", { class: "muted" }, "No groups yet: add them on Settings."));
-  choices.addEventListener("change", async () => {
-    const wanted = [...choices.querySelectorAll("input:checked")].map((box) => box.value);
+  // One group at a time: groups somebody else gave them meanwhile, even ones this page has not seen, stay.
+  choices.addEventListener("change", async (event) => {
+    const box = event.target;
     try {
-      const answer = await api(`/dashboard/api/people/${person.identity_id}/groups`, {
-        method: "PUT", body: JSON.stringify({ groups: wanted }),
-      });
+      const answer = await api(`/dashboard/api/people/${person.identity_id}/groups/${encodeURIComponent(box.value)}`,
+        { method: box.checked ? "PUT" : "DELETE" });
       person.groups = answer.groups;
       person.group = answer.group;
+      if (answer.groups.some((key) => !groupOf(key))) await loadGroups().catch(() => {});
       showChosen();
+      for (const each of choices.querySelectorAll("input")) each.checked = answer.groups.includes(each.value);
       say("people-message", answer.groups.length
         ? `${person.display_name} is now in ${answer.groups.map(groupName).join(", ")}.`
         : `${person.display_name} is in no group now.`, "success");
@@ -2346,6 +2349,7 @@ function showUnread() {
 
 function showToast(alert) {
   const main = alert.categories[0];
+  if (!["known", "unknown"].includes(main) && !groupOf(main)) loadGroups().catch(() => {});  // a group added since
   const named = alert.people.find((p) => !p.rejected && p.display_name);
   const camera = el("span", { class: "face-box" });
   if (alert.has_photo) {
@@ -2531,7 +2535,7 @@ function fillGroups() {
     }
     const hidden = el("input", { type: "checkbox", "aria-label": `Hide ${group.name}` });
     hidden.checked = group.hidden;
-    hidden.disabled = !admin;
+    hidden.disabled = !admin || group.first;  // Blocked is never hidden
     hidden.addEventListener("change", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { hidden: hidden.checked },
       hidden.checked ? `${group.name} is hidden: no alerts, and left out of Activity, the overview and the live view.` : `${group.name} is shown again.`));
     const actions = el("td", { class: "actions" });
@@ -2792,6 +2796,8 @@ const ACTIONS = [
   [/^POST \/dashboard\/api\/search$/, "Searched by photo"],
   [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/group$/, "Changed a person's group"],
   [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/groups$/, "Changed a person's groups"],
+  [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/groups\/\{key\}$/, "Put a person in a group"],
+  [/^DELETE \/dashboard\/api\/people\/\{identity_id\}\/groups\/\{key\}$/, "Took a person out of a group"],
   [/^POST \/dashboard\/api\/groups$/, "Added a group"],
   [/^PATCH \/dashboard\/api\/groups\/\{key\}$/, "Changed a group"],
   [/^DELETE \/dashboard\/api\/groups\/\{key\}$/, "Deleted a group"],
