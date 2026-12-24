@@ -18,6 +18,22 @@ The Face Recognition Console is a web page for running the system without writin
 
 Open the API's address in a browser: it leads to `/dashboard`. Locally that is `http://localhost:8000`, in the [production installation](run-in-production.md) `https://localhost:8443`.
 
+## Finding your way
+
+The pages are listed on the left, in five groups:
+
+- **Watch:** Overview, Live view and Alerts;
+- **Review:** Activity and Unknown visitors;
+- **Find and check:** Search by photo, Check a photo and Check a video (operators and administrators);
+- **People:** People and Groups;
+- **Admin:** Settings, and for administrators Accounts and the Access record.
+
+Each page starts with its title, a line on what it is for, and its main buttons on the right. Longer explanations are folded under *How this works*. On a phone or a narrow window the list of pages opens from the menu button at the top left.
+
+Colours mean the same everywhere: green a known person, red an unknown person or Blocked, amber VIP and warnings, teal Staff, violet the groups you add. Gold marks where you are and the main button of a page.
+
+**Light or dark:** the round button at the top right switches between *Match computer*, *Light* and *Dark*; *Your account* has the same choice. It is kept on that computer and browser.
+
 ## Sign in
 
 Sign in with your user name and password. The first time, you sign in with a first password from your administrator and then choose your own: at least 10 characters. After 30 minutes without using the dashboard, or 12 hours at most, you are signed out. Ten wrong passwords in a few minutes [lock the address out](../configuration.md#request-limits) for a while.
@@ -55,22 +71,22 @@ Point at it to see each part.
 
 The first page shows today:
 
-- **Visits today**, and how many of them had known people only;
-- **Known people seen today**, each person counted once however often they came;
-- **Visits with unknown people**, and how many unknown people were in them;
-- **Known people**: everybody added, and how long camera photos are kept.
+- **Visits**, and how many of them had known people only;
+- **Known people seen**, each person counted once however often they came;
+- **With unknown people**: visits with unknown people, and how many unknown people were in them. The tile turns red when there are any;
+- **People registered**: everybody added, and how long camera photos are kept.
 
 **Visits by hour** shows each hour of today as a bar: green for visits with known people only, red and striped for visits with unknown people. Each visit counts once, in the hour of its last photo. Point at a bar for the numbers, or press *Show as a table*.
 
 Visits of nobody but people in hidden groups are not counted, and neither are those people.
 
-**Latest activity** shows the last eight visits with their photos. Click one to open it. The page updates itself every 15 seconds.
+**Latest visits** shows the last eight visits with their photos. Click one to open it. The page updates itself every 15 seconds.
 
 "Today" is the day of the computer the page is open on.
 
 ## Activity
 
-Everything the cameras saw, newest first by the camera's time. There is one line per visit, not per photo: somebody is reported once several photos agree, and not again for a few minutes. A single photo checked on the dashboard therefore often adds no line here; a video does.
+Everything the cameras saw, newest first by the camera's time, under a heading for each day (*Today*, *Yesterday*, then the date). There is one line per visit, not per photo: somebody is reported once several photos agree, and not again for a few minutes. A single photo checked on the dashboard therefore often adds no line here; a video does.
 
 Narrow the list down with:
 
@@ -81,7 +97,7 @@ Narrow the list down with:
 - **From** and **Until:** a range of days;
 - **Show hidden groups:** shown when a group is hidden. Visits of nobody but people in hidden groups are left out unless this is ticked. Visits with somebody else, or with an unknown person, are always shown.
 
-*Clear* removes the filters. *Show more* loads the next 50.
+The filters in use are shown under them as chips: click a chip's *×* to take that filter away, or *Clear all* for every one. *Show more* loads the next 50.
 
 **Download as a spreadsheet** saves what the filters show as a CSV file, at most 10,000 visits. Excel and Google Sheets open it with names in any language. A name that starts with `=`, `+`, `-` or `@` gets a `'` in front, so that a spreadsheet does not run it as a formula.
 
@@ -228,12 +244,17 @@ A clip the browser cannot play is still checked; only its preview is hidden.
 
 ## People
 
-The list shows the known people by name, 100 at a time, with the number of reference photos, their visits, when they were last and first seen, and when they were added. *Show more* loads the next 100; next to the title is how many there are. *Search by name* looks through all of them, also those not shown yet.
+The list shows the known people, 100 at a time, with their groups, consent, number of reference photos, visits, when they were last seen (point at it for when they were first seen) and when they were added. *Show more* loads the next 100; next to the title is how many there are. Above the list:
+
+- **Search by name** looks through all of them, also those not shown yet;
+- **All groups** shows only the people of one group, or those *In no group*;
+- **By name** changes the order: *Seen most recently*, *Most visits* or *Added most recently* first.
+
+*Add a person* and *Add from a ZIP file* at the top right open a form above the list. In each row:
 
 - **Add a person:** a name and one or more photos with only that person on them. The first adds them, the others are added to them. If the face or the name is known already, the page says so; tick *A different person* to add a second person with that name.
 - **History:** their visits in Activity.
-- **Add photo:** another photo of them, for example with glasses.
-- **Remove:** they are no longer identified and their face data is deleted. Tick the box to also delete their camera photos and their name in Activity. This cannot be undone.
+- **⋯** opens their other actions: *Consent*, *Add a photo* (another photo of them, for example with glasses) and *Remove…*: they are no longer identified and their face data is deleted. Tick the box to also delete their camera photos and their name in Activity. This cannot be undone.
 
 Visits marked *Not this person* do not count for them.
 
@@ -246,7 +267,7 @@ Click somebody's *Groups* and tick the groups they belong to; somebody can be in
 - **Staff:** people who come every day. By default nothing: their visits are recorded, but nobody is alerted;
 - **No group:** everybody else. By default the alert is sent, without a pop-up.
 
-Administrators add, rename, order, hide and delete groups on *Settings* (see below). Somebody in several groups gets the alerts of the first of them in that order: a person in both Blocked and Staff is treated as blocked.
+Administrators add, rename, order, hide and delete groups on the *Groups* page (see below). Somebody in several groups gets the alerts of the first of them in that order: a person in both Blocked and Staff is treated as blocked.
 
 A visit with several people gets every alert that applies to one of them: a staff member with an unknown person still alerts about the unknown person. *Activity* can show the visits of one group.
 
@@ -254,13 +275,13 @@ A visit with several people gets every alert that applies to one of them: a staf
 
 When somebody is added, the face from their first photo is kept as a small photo (256 pixels). It is shown in the list, in the visit window and in pop-ups. It is not used for recognition. It is deleted when the person is removed.
 
-People added before this existed have no registered photo; *Add photo* keeps one.
+People added before this existed have no registered photo; *Add a photo* keeps one.
 
 ## Consent
 
 Recognising somebody's face uses their biometric data. India's Digital Personal Data Protection Act (DPDP), like the GDPR, asks for their consent, and for a record of it. The *Consent* column of People shows whether it is recorded; a notice above the list counts the people without.
 
-- **Record it:** *Consent* in their row: how they gave it (signed a form, online or in an app, said so, another way), for what, and notes such as a form number. Or choose how when you add them.
+- **Record it:** *Consent* under *⋯* in their row: how they gave it (signed a form, online or in an app, said so, another way), for what, and notes such as a form number. Or choose how when you add them.
 - **The record:** every entry, newest first, with who recorded it. Entries are never changed.
 - **Withdrawn:** *They withdrew consent…* removes them at once: their face data, photos and name in Activity, as *Remove* with *Also delete their camera photos* does. The consent record stays, without notes, as proof.
 
@@ -285,7 +306,7 @@ Click a time or a face to see that photo, with a box on the face and the camera'
 
 ## Add many people from a ZIP file
 
-On People, *Add many people from a ZIP file*:
+On People, *Add from a ZIP file*:
 
 - put each person's photos in a folder with their name: `Asha Rao/1.jpg`, `Asha Rao/2.jpg`; or name each photo after the person: `Asha Rao.jpg`, `Asha Rao 2.jpg`;
 - JPEG or PNG, one face per photo; at most 500 photos and 200 MB;
@@ -296,10 +317,14 @@ Somebody already known by that name and face gets the new photos. The answer lis
 
 ## Settings
 
-Only administrators can change settings. Settings changed here apply to every camera and every worker within a few seconds, without a restart. They are kept in the database, and replace the server's own values from its `.env` file. *Use the server's values* removes the changes, so that the `.env` file decides again.
+Only administrators can change settings. Settings changed here apply to every camera and every worker within a few seconds, without a restart. They are kept in the database, and replace the server's own values from its `.env` file. *Save changes* stays at the bottom of the screen; *Use the server's values* removes the changes, so that the `.env` file decides again. The menu beside them goes to each part.
+
+The **Groups** page lists:
 
 - **Groups:** every group, in order, with how many people are in it. Type in a name to rename it; *↑* and *↓* change the order (Blocked always stays first); *Add group* adds one at the end, with no alerts; *Delete* removes a group, and its people stay in their other groups, or in none, with their visits kept. At most 50 groups, each with its own name (case does not count).
 - **Hidden** groups are for people to ignore, such as family at home. Their people raise no alert, not even a pop-up, and are left out of Activity, the overview and the live view (no box is drawn around them). Their visits are still recorded: tick *Show hidden groups* in Activity to see them. A visit with them and somebody else is shown for the other person, and a stranger with them is still alerted. Somebody in a hidden group and a group above it, such as Blocked, is treated as that group, and is not hidden. Blocked itself cannot be hidden.
+Settings has:
+
 - **Alerts:** for each group and for people in no group or unknown, whether there is a pop-up, a sound, and whether the alert is sent. Ticking *Sound* ticks *Pop-up* too. A hidden group's rules are kept but greyed out until it is shown again. *Use the server's values* resets the rules of Blocked, VIP, Staff, people in no group and unknown people; the groups you added keep theirs.
 - **Match needed to name somebody:** `MATCH_MIN_SIMILARITY`, as a percentage. Higher gives fewer wrong names but more people shown as unknown. It applies to new photos; visits already recorded keep their names.
 - **Keep camera photos for:** `FRAME_RETENTION_DAYS`. The photo storage deletes older photos itself, once a day. 0 keeps them forever.

@@ -600,3 +600,65 @@ def test_groups_can_be_added_moved_hidden_and_deleted(monkeypatch: pytest.Monkey
             client.delete(f"/identities/{person}", headers=_admin())
         with session_scope() as session:
             session.execute(delete(Identity).where(Identity.display_name.like(f"pytest-groups-{suffix}%")))
+
+
+@pytest.mark.integration
+def test_people_can_be_shown_by_group_and_in_another_order() -> None:
+    from datetime import UTC, datetime, timedelta
+
+    from fr_core.db.models import Event, EventType, RecognitionStatus
+
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    prefix = f"pytest-order-{suffix}"
+    client = TestClient(create_app())
+    ids: dict[str, str] = {}
+    # Added in this order, so that each order puts them differently.
+    for who, seed in (("bob", 41), ("cara", 42), ("anna", 43)):
+        with session_scope() as session:
+            ids[who] = str(enroll_identity(session, display_name=f"{prefix}-{who}", image_bytes=_jpeg(seed),
+                                           embedder=get_embedder(settings), model_name=settings.embedding_model_name))
+    day = datetime(2031, 5, 6, tzinfo=UTC)
+    made: list[uuid.UUID] = []
+    group = None
+
+    def names(**params: str) -> tuple[list[str], int]:
+        answer = client.get("/dashboard/api/people", headers=_admin(), params={"search": prefix, "limit": "10", **params})
+        assert answer.status_code == 200, answer.text
+        return [p["display_name"].rsplit("-", 1)[1] for p in answer.json()], int(answer.headers["X-Total-Count"])
+
+    try:
+        # Bob twice, early; Cara once, later; Anna never.
+        for minute, who in ((1, "bob"), (2, "bob"), (30, "cara")):
+            with session_scope() as session:
+                event = Event(request_id=f"{prefix}-{minute}", device_id="pytest", camera_name=prefix,
+                              event_type=EventType.FACE_RECOGNITION, raw_s3_key="", observed_at=day + timedelta(minutes=minute),
+                              recognition_status=RecognitionStatus.MATCHED,
+                              metadata_json={"visit_id": str(minute), "identities": [
+                                  {"identity_id": ids[who], "display_name": who, "max_similarity": 0.9}]})
+                session.add(event)
+                session.flush()
+                made.append(event.id)
+        groups = client.post("/dashboard/api/groups", headers=_admin(), json={"name": f"pytest Order {suffix}"})
+        assert groups.status_code == 201, groups.text
+        group = groups.json()[-1]["key"]
+        for who in ("anna", "cara"):
+            assert client.put(f"/dashboard/api/people/{ids[who]}/groups/{group}", headers=_admin()).status_code == 200
+
+        assert names() == (["anna", "bob", "cara"], 3)
+        assert names(sort="recent") == (["cara", "bob", "anna"], 3)
+        assert names(sort="visits") == (["bob", "cara", "anna"], 3)
+        assert names(sort="added") == (["anna", "cara", "bob"], 3)
+        assert names(group=group) == (["anna", "cara"], 2)
+        assert names(group=group, sort="recent", limit="1") == (["cara"], 2)
+        assert names(group="_none") == (["bob"], 1)
+        for wrong in ({"sort": "age"}, {"group": "Not a key"}, {"group": "none!"}):
+            assert client.get("/dashboard/api/people", headers=_admin(), params=wrong).status_code == 422, wrong
+    finally:
+        with session_scope() as session:
+            for event_id in made:
+                event = session.get(Event, event_id)
+                if event is not None:
+                    session.delete(event)
+        if group:
+            client.delete(f"/dashboard/api/groups/{group}", headers=_admin())

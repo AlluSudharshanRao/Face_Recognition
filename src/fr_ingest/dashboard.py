@@ -631,15 +631,19 @@ def add_dashboard(
                                     description="Only people whose name holds this."),
         limit: int | None = Query(default=None, ge=1, le=500, description="One page of this many; all if left out."),
         offset: int = Query(default=0, ge=0, description="People to skip, for the next page."),
+        group: str | None = Query(default=None, pattern=f"^(?:{live_settings.GROUP_KEY_PATTERN[1:-1]}|{history.NO_GROUP})$",
+                                  description=f"Only people in this group; {history.NO_GROUP}: in no group."),
+        sort: str = Query(default="name", pattern=f"^(?:{'|'.join(history.PEOPLE_SORTS)})$",
+                          description="name, recent (seen most recently first), visits (most first) or added (newest first)."),
         settings: AppSettings = Depends(get_app_settings),
     ) -> list[dict[str, Any]]:
         """Registered people with photos, visits, and when they were seen first and last, by name.
 
-        ``X-Total-Count`` says how many people there are (who match ``search``), for pages.
+        ``X-Total-Count`` says how many people there are (who match ``search`` and ``group``), for pages.
         """
         with session_scope() as session:
             rows, total = history.people(session, model_name=get_embedder(settings).model_name, search=search,
-                                         limit=limit, offset=offset)
+                                         limit=limit, offset=offset, group=group, sort=sort)
         response.headers["X-Total-Count"] = str(total)
         return rows
 

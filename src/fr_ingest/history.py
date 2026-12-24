@@ -308,22 +308,59 @@ GROUP BY s.identity_id
 """
 
 
+# The orders the People list can be shown in, and the group filter for people in no group (not a group key).
+PEOPLE_SORTS = ("name", "recent", "visits", "added")
+NO_GROUP = "_none"
+
+
 def people(
     session: Session, *, model_name: str, search: str | None = None, limit: int | None = None, offset: int = 0,
+    group: str | None = None, sort: str = "name",
 ) -> tuple[list[dict[str, Any]], int]:
     """Registered people with their number of photos, visits, and when they were seen first and last.
 
-    By name; ``search`` keeps those whose name holds it. With ``limit``, one page: only its people are
-    counted, so that a page costs the same with 20 people as with 20,000. Also returns how many there are.
+    By name; ``search`` keeps those whose name holds it, ``group`` those in that group (``NO_GROUP``: in
+    none). ``sort`` is one of ``PEOPLE_SORTS``: by name, the most recently seen first, the most visits first,
+    or the latest added first. With ``limit``, one page: only its people are counted, so that a page costs the
+    same with 20 people as with 20,000. Also returns how many there are.
     """
-    from fr_core.db.models import IdentityEmbedding
+    from fr_core.db.models import (
+        EventPerson,
+        Feedback,
+        FeedbackType,
+        IdentityEmbedding,
+        IdentityGroup,
+    )
 
+    if sort not in PEOPLE_SORTS:
+        raise ValueError(f"unknown order {sort!r}")
     wanted = select(Identity).where(Identity.status == IdentityStatus.ACTIVE)
     if search and search.strip():
         pattern = "%" + search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         wanted = wanted.where(func.lower(Identity.display_name).like(pattern, escape="\\"))
+    member = select(IdentityGroup.identity_id).where(IdentityGroup.identity_id == Identity.id)
+    if group == NO_GROUP:
+        wanted = wanted.where(~member.exists())
+    elif group:
+        wanted = wanted.where(member.where(IdentityGroup.group_key == group).exists())
     total = session.scalar(select(func.count()).select_from(wanted.subquery())) or 0
-    wanted = wanted.order_by(func.lower(Identity.display_name), Identity.id)
+    by_name = (func.lower(Identity.display_name), Identity.id)
+    if sort in ("recent", "visits"):
+        # Counted as in _SEEN: a visit somebody said was not this person does not count.
+        rejected = select(Feedback.id).where(
+            Feedback.event_id == EventPerson.event_id, Feedback.identity_id == EventPerson.identity_id,
+            Feedback.feedback_type == FeedbackType.REJECT_MATCH,
+        )
+        visits = (
+            select(EventPerson.identity_id, func.count().label("visits"), func.max(EventPerson.observed_at).label("last"))
+            .where(~rejected.exists()).group_by(EventPerson.identity_id).subquery()
+        )
+        key = visits.c.last if sort == "recent" else visits.c.visits
+        wanted = wanted.outerjoin(visits, visits.c.identity_id == Identity.id).order_by(key.desc().nulls_last(), *by_name)
+    elif sort == "added":
+        wanted = wanted.order_by(Identity.created_at.desc(), Identity.id)
+    else:
+        wanted = wanted.order_by(*by_name)
     if limit is not None:
         wanted = wanted.limit(limit).offset(offset)
     identities = list(session.scalars(wanted))

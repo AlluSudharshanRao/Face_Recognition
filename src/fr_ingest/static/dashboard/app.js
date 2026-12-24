@@ -17,6 +17,7 @@ const ALERT_POLL_MS = 4000;
 const SOUND_KEY = "fr-alert-sound";
 // The groups are named on the Settings page; these three are there to begin with, and keep their colours.
 const BUILT_IN_GROUPS = ["blocked", "vip", "staff"];
+const NO_GROUP = "_none";  // the People list's choice of people in no group: never a group's key
 let groupList = [];  // every group, the most urgent first, as /dashboard/api/groups gives them
 
 function groupOf(key) {
@@ -50,12 +51,14 @@ async function loadGroups() {
 
 // The lists to choose a group from: Activity's filter and the ZIP import.
 function fillGroupChoices() {
-  for (const [id, first] of [["filter-group", "Any group"], ["import-group", "No group"]]) {
+  for (const [id, first, last] of [["filter-group", "Any group"], ["import-group", "No group"],
+    ["people-group", "All groups", [NO_GROUP, "In no group"]]]) {
     const select = $(id);
     const before = select.value;
     select.replaceChildren(el("option", { value: "" }, first),
-      ...groupList.map((group) => el("option", { value: group.key }, group.name + (group.hidden ? " (hidden)" : ""))));
-    select.value = groupList.some((group) => group.key === before) ? before : "";
+      ...groupList.map((group) => el("option", { value: group.key }, group.name + (group.hidden ? " (hidden)" : ""))),
+      ...(last ? [el("option", { value: last[0] }, last[1])] : []));
+    select.value = groupList.some((group) => group.key === before) || (last && before === last[0]) ? before : "";
   }
   $("filter-hidden-box").hidden = !groupList.some((group) => group.hidden);
   if ($("filter-hidden-box").hidden) $("filter-hidden").checked = false;
@@ -175,6 +178,7 @@ function showForRole() {
   document.body.classList.toggle("can-admin", can("admin"));
   $("account-name").textContent = me ? me.display_name : "";
   $("account-role").textContent = me ? ROLE_NAMES[me.role] : "";
+  $("account-initials").textContent = me ? initials(me.display_name) : "";
   for (const input of $("settings-form").querySelectorAll("input")) input.disabled = !can("admin");
 }
 
@@ -183,7 +187,8 @@ function signedOut(message = "") {
   stopAlerts();
   me = null;
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = true;
+  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = $("menu-toggle").hidden = true;
+  showNav(false);
   sessionStorage.removeItem(TOKEN_KEY);
   $("app").hidden = $("new-password").hidden = true;
   $("sign-out").hidden = true;
@@ -204,15 +209,16 @@ async function start() {
   if (me.must_change_password) return askNewPassword();
   $("sign-in").hidden = $("new-password").hidden = true;
   $("app").hidden = false;
-  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = false;
+  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = $("menu-toggle").hidden = false;
   showForRole();
   showSoundSetting();
   try {
     await loadGroups();
   } catch { /* the names of groups are shown once they can be read */ }
   startAlerts();
-  const tab = document.querySelector(`nav [data-tab="${currentTab}"]`);
-  openTab(tab && tab.offsetParent !== null ? currentTab : "home");
+  // A page this role cannot see is not opened again after signing in as somebody else.
+  const tab = document.querySelector(`#sidebar [data-tab="${currentTab}"]`);
+  openTab(tab && getComputedStyle(tab).display !== "none" ? currentTab : "home");
 }
 
 $("account-form").addEventListener("submit", async (event) => {
@@ -289,6 +295,7 @@ $("account-open").addEventListener("click", () => {
   $("account-username").textContent = me.via === "account" ? me.username : "None: signed in with the access key";
   $("account-role-name").textContent = ROLE_NAMES[me.role];
   $("account-password").hidden = me.via !== "account";
+  for (const radio of $("theme-choice").querySelectorAll("input")) radio.checked = radio.value === themeChoice();
   $("account-dialog").showModal();
 });
 $("account-close").addEventListener("click", () => $("account-dialog").close());
@@ -321,24 +328,71 @@ let currentTab = "home";
 
 function openTab(name) {
   currentTab = name;
-  for (const tab of document.querySelectorAll("nav [role=tab]")) {
-    tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+  for (const tab of document.querySelectorAll("#sidebar [data-tab]")) {
+    if (tab.dataset.tab === name) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
     $("tab-" + tab.dataset.tab).hidden = tab.dataset.tab !== name;
   }
+  showNav(false);
+  window.scrollTo({ top: 0 });
   if (name !== "live") stopLive();
   if (name === "home") loadHome();
   // Groups may have been changed by somebody else meanwhile.
   if (name === "people") loadGroups().catch(() => {}).finally(() => loadPeople());
   if (name === "history") loadGroups().catch(() => {}).finally(() => loadHistory());
   if (name === "strangers") loadStrangers();
-  if (name === "settings") loadSettings();
+  if (name === "settings" || name === "groups") loadSettings();
   if (name === "users") loadUsers();
   if (name === "access") loadAccess();
 }
 
-for (const tab of document.querySelectorAll("nav [role=tab]")) {
+for (const tab of document.querySelectorAll("#sidebar [data-tab]")) {
   tab.addEventListener("click", () => openTab(tab.dataset.tab));
 }
+$("nav-alerts").addEventListener("click", () => { showNav(false); $("alerts-open").click(); });
+
+// On a narrow screen the pages are in a list that slides in from the menu button.
+function showNav(open) {
+  document.body.classList.toggle("nav-open", open);
+  $("menu-toggle").setAttribute("aria-expanded", String(open));
+  $("scrim").hidden = !open;
+}
+$("menu-toggle").addEventListener("click", () => showNav(!document.body.classList.contains("nav-open")));
+$("scrim").addEventListener("click", () => showNav(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (document.body.classList.contains("nav-open")) showNav(false);
+  for (const open of document.querySelectorAll("details.row-menu[open], details.group-picker[open]")) open.open = false;
+});
+
+// ---- Light and dark ----
+
+const THEME_KEY = "fr-theme";
+const THEME_NAMES = { system: "Match computer", light: "Light", dark: "Dark" };
+const darkComputer = window.matchMedia("(prefers-color-scheme: dark)");
+
+function themeChoice() {
+  const chosen = document.documentElement.dataset.themeChoice;
+  return chosen in THEME_NAMES ? chosen : "system";
+}
+
+function useTheme(chosen) {
+  const root = document.documentElement;
+  root.dataset.themeChoice = chosen;
+  root.dataset.theme = chosen === "dark" || (chosen === "system" && darkComputer.matches) ? "dark" : "light";
+  try { localStorage.setItem(THEME_KEY, chosen); } catch { /* kept until the page closes */ }
+  $("theme-label").textContent = THEME_NAMES[chosen];
+  $("theme-toggle").title = `Appearance: ${THEME_NAMES[chosen]}. Click to change.`;
+  if (lastHours.length && !$("tab-home").hidden) drawChart(lastHours);  // the chart's colours are drawn in
+}
+// Match computer, then Light, then Dark.
+$("theme-toggle").addEventListener("click", () => {
+  const order = ["system", "light", "dark"];
+  useTheme(order[(order.indexOf(themeChoice()) + 1) % order.length]);
+});
+$("theme-choice").addEventListener("change", (event) => useTheme(event.target.value));
+darkComputer.addEventListener("change", () => { if (themeChoice() === "system") useTheme("system"); });
+$("theme-label").textContent = THEME_NAMES[themeChoice()];
 document.addEventListener("click", (event) => {
   const go = event.target.closest("[data-go]");
   if (go) openTab(go.dataset.go);
@@ -399,7 +453,7 @@ function drawBoxes(g, width, height, faces, label) {
     if (!Array.isArray(face.bbox) || face.bbox.length !== 4) continue;
     const [x1, y1, x2, y2] = face.bbox;
     const kind = faceKind(face);
-    const colour = style.getPropertyValue("--" + kind).trim();
+    const colour = style.getPropertyValue("--box-" + kind).trim();
     g.strokeStyle = colour;
     g.lineWidth = line;
     g.setLineDash(kind === "unclear" ? [line * 3, line * 2] : []);
@@ -1273,9 +1327,11 @@ async function uploadPhoto(path, file, fields = {}) {
 const PEOPLE_PAGE = 100;
 const PICK_MAX = 50;
 
-async function findPeople(search, { limit = PICK_MAX, offset = 0, onHeaders } = {}) {
+async function findPeople(search, { limit = PICK_MAX, offset = 0, onHeaders, group = "", sort = "name" } = {}) {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (search) query.set("search", search);
+  if (group) query.set("group", group);
+  if (sort !== "name") query.set("sort", sort);
   return api(`/dashboard/api/people?${query}`, { onHeaders });
 }
 
@@ -1315,10 +1371,11 @@ let peopleAsked = 0;
 async function loadPeople({ keepMessage = false, more = false } = {}) {
   const mine = ++peopleAsked;
   const search = $("people-search").value.trim();
+  const group = $("people-group").value;
   let list;
   let total = 0;
   try {
-    list = await findPeople(search, { limit: PEOPLE_PAGE, offset: more ? peopleShown : 0,
+    list = await findPeople(search, { limit: PEOPLE_PAGE, offset: more ? peopleShown : 0, group, sort: $("people-sort").value,
       onHeaders: (headers) => { total = Number(headers.get("X-Total-Count")) || 0; } });
   } catch (error) {
     return say("people-message", explain(error), "error");
@@ -1331,9 +1388,11 @@ async function loadPeople({ keepMessage = false, more = false } = {}) {
   const left = total - peopleShown;
   $("people-more").hidden = left <= 0;
   $("people-more").textContent = `Show ${Math.min(left, PEOPLE_PAGE)} more`;
-  if (!total) say("people-message", search ? `Nobody's name has “${search}” in it.` : "No people added yet.");
+  const inGroup = group === NO_GROUP ? " in no group" : group ? ` in ${groupName(group)}` : "";
+  if (!total) say("people-message", search ? `Nobody${inGroup} has “${search}” in their name.` : inGroup ? `Nobody${inGroup}.` : "No people added yet.");
   else if (!keepMessage) say("people-message", "");
-  $("people-count").textContent = total ? `${peopleShown.toLocaleString()} of ${total.toLocaleString()}` : "";
+  $("people-count").textContent = !total ? "" : peopleShown < total
+    ? `${peopleShown.toLocaleString()} of ${total.toLocaleString()}` : total.toLocaleString();
   if (!more) showConsentMissing();
 }
 
@@ -1348,8 +1407,8 @@ async function showConsentMissing() {
   }
   note.hidden = !missing;
   note.textContent = missing === 1
-    ? "1 person has no consent recorded. Record it with Consent in their row."
-    : `${missing.toLocaleString()} people have no consent recorded. Record it with Consent in their row.`;
+    ? "1 person has no consent recorded. Record it from ⋯ in their row."
+    : `${missing.toLocaleString()} people have no consent recorded. Record it from ⋯ in their row.`;
 }
 
 function personRow(person) {
@@ -1367,21 +1426,30 @@ function personRow(person) {
       say("people-message", explain(error), "error");
     }
   });
+  const lastSeen = timeCell(person.last_seen);
+  lastSeen.classList.add("when", "opt");
+  if (person.first_seen) lastSeen.title = `Last seen ${fullTime.format(new Date(person.last_seen))}\nFirst seen ${fullTime.format(new Date(person.first_seen))}`;
+  const added = timeCell(person.registered_at);
+  added.classList.add("when", "opt", "added");
+  // The less used actions are in a list that opens from ⋯.
+  const menu = el("details", { class: "row-menu", "data-needs": "operator" },
+    el("summary", { "aria-label": `More for ${person.display_name}`, title: "More" }, "⋯"),
+    el("div", { class: "menu" },
+      el("button", { type: "button", onclick: () => { menu.open = false; openConsent(person); } }, "Consent"),
+      el("button", { type: "button", onclick: () => { menu.open = false; picker.click(); } }, "Add a photo"),
+      el("button", { type: "button", class: "destructive", "data-needs": "admin",
+        onclick: () => { menu.open = false; askToRemove(person); } }, "Remove…")));
   return el("tr", {},
     el("td", {}, el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name))),
     el("td", {}, groupPicker(person)),
     el("td", {}, consentChip(person)),
-    el("td", {}, String(person.photos)),
-    el("td", {}, String(person.visits)),
-    timeCell(person.last_seen),
-    timeCell(person.first_seen),
-    timeCell(person.registered_at),
+    el("td", { class: "num opt" }, String(person.photos)),
+    el("td", { class: "num visits", "data-label": person.visits === 1 ? "visit" : "visits" }, String(person.visits)),
+    lastSeen,
+    added,
     el("td", { class: "actions" },
-      el("button", { class: "quiet", onclick: () => showPersonHistory(person) }, "History"),
-      el("button", { class: "quiet", "data-needs": "operator", onclick: () => openConsent(person) }, "Consent"),
-      el("button", { class: "quiet", "data-needs": "operator", onclick: () => picker.click() }, "Add photo"),
-      el("button", { class: "quiet", "data-needs": "admin", onclick: () => askToRemove(person) }, "Remove"),
-      picker));
+      el("button", { class: "quiet small-button", onclick: () => showPersonHistory(person) }, "History"),
+      menu, picker));
 }
 
 const CONSENT_METHODS = { written: "Signed a form", digital: "Agreed online", verbal: "Said so", other: "Another way" };
@@ -1496,6 +1564,23 @@ $("import-form").addEventListener("submit", async (event) => {
 });
 
 $("people-search").addEventListener("input", later(() => loadPeople()));
+$("people-group").addEventListener("change", () => loadPeople());
+$("people-sort").addEventListener("change", () => loadPeople());
+
+// Adding people opens above the list, one way at a time.
+function showPeoplePanel(id, open) {
+  for (const [panel, button] of [["people-add", "people-add-open"], ["people-import", "people-import-open"]]) {
+    const shown = panel === id && open;
+    $(panel).hidden = !shown;
+    $(button).setAttribute("aria-expanded", String(shown));
+  }
+  if (open) $(id).querySelector("input, select").focus();
+}
+$("people-add-open").addEventListener("click", () => showPeoplePanel("people-add", $("people-add").hidden));
+$("people-import-open").addEventListener("click", () => showPeoplePanel("people-import", $("people-import").hidden));
+for (const close of document.querySelectorAll("[data-close]")) {
+  close.addEventListener("click", () => showPeoplePanel(close.dataset.close, false));
+}
 $("people-more").addEventListener("click", () => loadPeople({ more: true }));
 
 function showPersonHistory(person) {
@@ -1935,14 +2020,15 @@ async function loadHome() {
   $("tile-visits").textContent = t.visits;
   $("tile-visits-sub").textContent = `${t.known_visits} with known people only`;
   $("tile-people").textContent = t.people_seen;
-  $("tile-people-sub").textContent = "unique people";
+  $("tile-people-sub").textContent = "each counted once";
   $("tile-strangers").textContent = t.stranger_visits;
+  $("tile-strangers").closest(".tile").classList.toggle("none", !t.stranger_visits);
   $("tile-strangers-sub").textContent = t.strangers === 1 ? "1 unknown person" : `${t.strangers} unknown people`;
   $("tile-registered").textContent = t.people_registered;
-  $("tile-registered-sub").textContent = `camera photos kept for ${view.photo_days} days`;
+  $("tile-registered-sub").textContent = view.photo_days ? `camera photos kept ${view.photo_days} days` : "camera photos kept for good";
   drawChart(view.hours);
   $("latest").replaceChildren(...view.latest.map(eventCard));
-  if (!view.latest.length) $("latest").replaceChildren(el("p", { class: "muted" }, "Nothing yet. Visitors appear here once a camera sends photos."));
+  if (!view.latest.length) $("latest").replaceChildren(el("p", { class: "muted" }, "No visits yet today. They appear here as cameras send photos."));
   homeTimer = setTimeout(() => { if (currentTab === "home" && !document.hidden && !$("event-dialog").open) loadHome(); }, 15000);
 }
 
@@ -2081,6 +2167,7 @@ async function loadHistory({ more = false } = {}) {
     }
   }
   if (mine !== historyAsked) return;
+  if (!more) showHistoryChips();
   const offset = more ? historyShown : 0;
   const query = historyQuery();
   query.set("limit", String(PAGE));
@@ -2093,12 +2180,56 @@ async function loadHistory({ more = false } = {}) {
     return;
   }
   if (mine !== historyAsked) return;
-  const cards = rows.map(eventCard);
+  const cards = byDay(rows, more);
   if (more) $("history").append(...cards);
   else $("history").replaceChildren(...cards);
   historyShown = offset + rows.length;
   say("history-message", historyShown ? "" : "Nothing found.");
   $("history-more").hidden = rows.length < PAGE;
+}
+
+// The visits under a heading for each day: Today, Yesterday, then the date.
+const dayName = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" });
+const shortDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric" });
+let historyDay = "";  // the day of the last visit shown, so that the next page goes on under it
+
+function dayLabel(iso) {
+  const day = new Date(iso);
+  day.setHours(0, 0, 0, 0);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const daysAgo = Math.round((today - day) / 86400000);
+  if (daysAgo === 0) return "Today";
+  if (daysAgo === 1) return "Yesterday";
+  return dayName.format(day) + (day.getFullYear() === today.getFullYear() ? "" : `, ${day.getFullYear()}`);
+}
+
+function byDay(rows, more) {
+  if (!more) historyDay = "";
+  const shown = [];
+  for (const row of rows) {
+    const label = dayLabel(row.observed_at);
+    if (label !== historyDay) shown.push(el("h3", { class: "day-head" }, (historyDay = label)));
+    shown.push(eventCard(row));
+  }
+  return shown;
+}
+
+// The filters in use, each with a button that takes it away.
+function showHistoryChips() {
+  const chips = [];
+  const add = (text, clear) => chips.push(el("button", { type: "button", class: "filter-chip", "aria-label": `Stop filtering by ${text}`,
+    onclick: () => { clear(); loadHistory(); } }, text, el("span", { "aria-hidden": "true" }, "×")));
+  const chosen = (id) => $(id).selectedOptions[0]?.textContent || "";
+  if ($("filter-who").value !== "all") add(chosen("filter-who"), () => { $("filter-who").value = "all"; });
+  if ($("filter-person").value) add(chosen("filter-person"), () => { $("filter-person").value = ""; $("filter-person-search").value = ""; });
+  if ($("filter-group").value) add(chosen("filter-group"), () => { $("filter-group").value = ""; });
+  if ($("filter-camera").value) add(chosen("filter-camera"), () => { $("filter-camera").value = ""; });
+  const date = (id) => shortDate.format(new Date(`${$(id).value}T00:00`));
+  if ($("filter-since").value) add(`From ${date("filter-since")}`, () => { $("filter-since").value = ""; });
+  if ($("filter-until").value) add(`Until ${date("filter-until")}`, () => { $("filter-until").value = ""; });
+  if ($("filter-hidden").checked) add("Hidden groups shown", () => { $("filter-hidden").checked = false; });
+  $("history-chips").replaceChildren(...chips);
 }
 
 // Typing a name only narrows the list of people; choosing one of them changes what is shown.
@@ -2185,7 +2316,7 @@ function groupPicker(person) {
     box.disabled = !can("operator");
     return el("label", { class: "check" }, box, group.name + (group.hidden ? " (hidden)" : ""));
   }));
-  if (!groupList.length) choices.append(el("span", { class: "muted" }, "No groups yet: add them on Settings."));
+  if (!groupList.length) choices.append(el("span", { class: "muted" }, "No groups yet: add them on the Groups page."));
   // One group at a time: groups somebody else gave them meanwhile, even ones this page has not seen, stay.
   choices.addEventListener("change", async (event) => {
     const box = event.target;
@@ -2210,7 +2341,7 @@ function groupPicker(person) {
 
 // An open list of groups closes when somebody clicks elsewhere.
 document.addEventListener("click", (event) => {
-  for (const open of document.querySelectorAll("details.group-picker[open]")) {
+  for (const open of document.querySelectorAll("details.group-picker[open], details.row-menu[open]")) {
     if (!open.contains(event.target)) open.open = false;
   }
 });
@@ -2342,8 +2473,8 @@ async function pollAlerts(state) {
 function showUnread() {
   const badge = $("alerts-count");
   const count = alerting ? alerting.unread : 0;
-  badge.hidden = !count;
-  badge.textContent = String(count);
+  badge.hidden = $("nav-alerts-count").hidden = !count;
+  badge.textContent = $("nav-alerts-count").textContent = String(count);
   $("alerts-open").setAttribute("aria-label", count ? `Alerts, ${count} new` : "Alerts");
 }
 
@@ -2571,9 +2702,26 @@ $("group-add").addEventListener("submit", (event) => {
   event.preventDefault();
   const name = $("group-add-name").value.trim();
   if (!name) return;
-  changeGroups("/dashboard/api/groups", "POST", { name }, `${name} added, at the end of the list. Put people in it on the People page.`)
+  changeGroups("/dashboard/api/groups", "POST", { name }, `${name} added at the end of the list. Put people in it on the People page.`)
     .then(() => { if (groupList.some((group) => group.name === name)) $("group-add-name").value = ""; });
 });
+
+// The menu of Settings' sections: goes to one, and shows which one is on screen.
+for (const button of document.querySelectorAll(".settings-nav [data-section]")) {
+  button.addEventListener("click", () => $(button.dataset.section).scrollIntoView({
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" }));
+}
+if ("IntersectionObserver" in window) {
+  const sectionWatcher = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      for (const button of document.querySelectorAll(".settings-nav [data-section]")) {
+        button.classList.toggle("here", button.dataset.section === entry.target.id);
+      }
+    }
+  }, { rootMargin: "-80px 0px -60% 0px" });
+  for (const section of document.querySelectorAll("#settings-form > section")) sectionWatcher.observe(section);
+}
 
 // Removes the changes, so that a later change of the server's .env file applies again.
 $("settings-reset").addEventListener("click", () => saveSettings(null, "The server's values are used again."));

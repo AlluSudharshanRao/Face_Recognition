@@ -5,29 +5,38 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Face Recognition Console</title>
   <link rel="stylesheet" href="/dashboard/app.css">
+  <!-- Sets light or dark before anything is drawn, so the page never flashes the other one. -->
+  <script src="/dashboard/theme.js"></script>
   <script src="/dashboard/app.js" defer></script>
 </head>
 <body>
-  <header>
-    <h1>Face Recognition Console</h1>
+  <header class="topbar">
+    <button id="menu-toggle" class="icon-button" aria-controls="sidebar" aria-expanded="false" aria-label="Show the pages" hidden>
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>
+    </button>
+    <h1 class="brand"><span class="mark" aria-hidden="true"></span><span class="brand-name">Face Recognition</span> <span class="brand-soft">Console</span></h1>
     <ul id="health" aria-label="System status"></ul>
-    <button id="alerts-open" class="quiet" hidden>Alerts <span id="alerts-count" class="badge" hidden></span></button>
-    <button id="sound-toggle" class="quiet" aria-pressed="true" hidden>Sound on</button>
-    <button id="account-open" class="quiet" hidden><span id="account-name"></span> <span id="account-role" class="role"></span></button>
-    <button id="sign-out" class="quiet" hidden>Sign out</button>
+    <div class="top-actions">
+      <button id="theme-toggle" class="pill" type="button" aria-label="Appearance"><span class="theme-icon" aria-hidden="true"></span><span id="theme-label">Match computer</span></button>
+      <button id="alerts-open" class="pill" hidden>Alerts <span id="alerts-count" class="badge" hidden></span></button>
+      <button id="sound-toggle" class="pill" aria-pressed="true" hidden>Sound on</button>
+      <button id="account-open" class="pill account" hidden><span class="initials" id="account-initials" aria-hidden="true"></span><span id="account-name"></span> <span id="account-role" class="role"></span></button>
+      <button id="sign-out" class="pill" hidden>Sign out</button>
+    </div>
   </header>
 
-  <section id="sign-in" class="card narrow" hidden>
-    <h2>Sign in</h2>
+  <section id="sign-in" class="card narrow welcome" hidden>
+    <p class="eyebrow">Welcome back</p>
+    <h2 class="page-title">Sign in</h2>
     <form id="account-form" class="stack">
       <label>User name <input id="username" autocomplete="username" autocapitalize="none" spellcheck="false" required></label>
       <label>Password <input id="password" type="password" autocomplete="current-password" required></label>
       <button class="primary">Sign in</button>
     </form>
-    <p class="hint">After 30 minutes without using the dashboard you are signed out. Your administrator gives you an account; forgotten passwords are reset by them.</p>
+    <p class="hint">You are signed out after 30 minutes without use. Your administrator gives you an account and resets forgotten passwords.</p>
     <details id="key-sign-in">
       <summary>Sign in with the access key instead</summary>
-      <p class="hint">For setting up the system: the key is <code>ADMIN_API_TOKEN</code> on the server, and works as an administrator. You stay signed in until you close this tab. Give everybody else an account.</p>
+      <p class="hint">For setting up the system: the key is <code>ADMIN_API_TOKEN</code> on the server, and works as an administrator until you close this tab. Give everybody else an account.</p>
       <form id="sign-in-form" class="stack">
         <label>Access key <input id="token" type="password" autocomplete="off" required></label>
         <button>Sign in with the key</button>
@@ -36,9 +45,10 @@
     <p id="sign-in-error" class="error" role="alert"></p>
   </section>
 
-  <section id="new-password" class="card narrow" hidden>
-    <h2>Choose your own password</h2>
-    <p>You signed in with a first password from your administrator. Choose one only you know: at least 10 characters.</p>
+  <section id="new-password" class="card narrow welcome" hidden>
+    <p class="eyebrow">One more step</p>
+    <h2 class="page-title">Choose your own password</h2>
+    <p class="hint">You signed in with a first password from your administrator. Choose one only you know: at least 10 characters.</p>
     <form id="new-password-form" class="stack">
       <input autocomplete="username" id="new-password-user" hidden>
       <label>Current password <input id="new-password-current" type="password" autocomplete="current-password" required></label>
@@ -53,60 +63,81 @@
   </section>
 
   <main id="app" hidden>
-    <nav role="tablist">
-      <button role="tab" data-tab="home" aria-selected="true">Overview</button>
-      <button role="tab" data-tab="live" aria-selected="false">Live view</button>
-      <button role="tab" data-tab="history" aria-selected="false">Activity</button>
-      <button role="tab" data-tab="strangers" aria-selected="false">Unknown visitors</button>
-      <button role="tab" data-tab="people" aria-selected="false">People</button>
-      <button role="tab" data-tab="photo" aria-selected="false" data-needs="operator">Check a photo</button>
-      <button role="tab" data-tab="video" aria-selected="false" data-needs="operator">Check a video</button>
-      <button role="tab" data-tab="search" aria-selected="false" data-needs="operator">Search by photo</button>
-      <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
-      <button role="tab" data-tab="users" aria-selected="false" data-needs="admin">Accounts</button>
-      <button role="tab" data-tab="access" aria-selected="false" data-needs="admin">Access record</button>
-    </nav>
+    <nav id="sidebar" aria-label="Pages">
+      <p class="nav-group">Watch</p>
+      <button class="nav-item" data-tab="home" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/></svg>Overview</button>
+      <button class="nav-item" data-tab="live"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="4" width="9" height="8" rx="1.5"/><path d="M10.5 7l4-2.2v6.4l-4-2.2"/></svg>Live view</button>
+      <button class="nav-item" id="nav-alerts" type="button"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 11V7a4 4 0 018 0v4l1.2 1.5H2.8zM6.5 14h3"/></svg>Alerts <span id="nav-alerts-count" class="badge" hidden></span></button>
 
-    <section id="tab-home" role="tabpanel" class="tab">
+      <p class="nav-group">Review</p>
+      <button class="nav-item" data-tab="history"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 4h8M5.5 8h8M5.5 12h8"/><circle cx="2.5" cy="4" r=".6"/><circle cx="2.5" cy="8" r=".6"/><circle cx="2.5" cy="12" r=".6"/></svg>Activity</button>
+      <button class="nav-item" data-tab="strangers"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5" r="3"/><path d="M2.5 14.5c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/></svg>Unknown visitors</button>
+
+      <p class="nav-group" data-needs="operator">Find and check</p>
+      <button class="nav-item" data-tab="search" data-needs="operator"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>Search by photo</button>
+      <button class="nav-item" data-tab="photo" data-needs="operator"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M1.5 11l4-4 3 3 2-2 4 4"/></svg>Check a photo</button>
+      <button class="nav-item" data-tab="video" data-needs="operator"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6.5 5.8v4.4L10.3 8z"/></svg>Check a video</button>
+
+      <p class="nav-group">People</p>
+      <button class="nav-item" data-tab="people"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5.5" r="2.5"/><path d="M1.5 13.5c.4-2.4 2.1-3.7 4.5-3.7s4.1 1.3 4.5 3.7"/><path d="M10.5 3.2a2.5 2.5 0 010 4.6M12.2 9.9c1.3.5 2.1 1.7 2.3 3.6"/></svg>People</button>
+      <button class="nav-item" data-tab="groups"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 2.5h5.5l6.5 6.5-5 5-6.5-6.5z"/><circle cx="5" cy="5.5" r="1"/></svg>Groups</button>
+
+      <p class="nav-group">Admin</p>
+      <button class="nav-item" data-tab="settings"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h7M12 4h2M2 12h2M7 12h7M2 8h3M8 8h6"/><circle cx="10.5" cy="4" r="1.5"/><circle cx="5.5" cy="12" r="1.5"/><circle cx="6.5" cy="8" r="1.5"/></svg>Settings</button>
+      <button class="nav-item" data-tab="users" data-needs="admin"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="5" cy="8" r="3"/><path d="M8 8h6.5M12 8v2.5M14 8v2"/></svg>Accounts</button>
+      <button class="nav-item" data-tab="access" data-needs="admin"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.5l5.5 2v4c0 3.3-2.3 5.8-5.5 7-3.2-1.2-5.5-3.7-5.5-7v-4z"/><path d="M5.5 8l1.8 1.8L10.8 6.3"/></svg>Access record</button>
+    </nav>
+    <div id="scrim" class="scrim" hidden></div>
+
+    <div class="content">
+
+    <section id="tab-home" class="tab">
+      <header class="page-head">
+        <div><h2 class="page-title">Overview</h2><p class="page-sub">Today at every camera. Updates every 15 seconds.</p></div>
+        <div class="page-actions">
+          <button class="quiet" data-go="history">View activity</button>
+          <button class="primary" data-go="photo" data-needs="operator">Check a photo</button>
+        </div>
+      </header>
       <div class="tiles">
-        <div class="tile"><span class="tile-label">Visits today</span><strong id="tile-visits">–</strong><span class="tile-sub" id="tile-visits-sub"></span></div>
-        <div class="tile"><span class="tile-label">Known people seen today</span><strong id="tile-people">–</strong><span class="tile-sub" id="tile-people-sub"></span></div>
-        <div class="tile"><span class="tile-label">Visits with unknown people</span><strong id="tile-strangers">–</strong><span class="tile-sub" id="tile-strangers-sub"></span></div>
-        <div class="tile"><span class="tile-label">Known people</span><strong id="tile-registered">–</strong><span class="tile-sub" id="tile-registered-sub"></span></div>
+        <div class="tile"><span class="tile-label">Visits</span><strong id="tile-visits">–</strong><span class="tile-sub" id="tile-visits-sub"></span></div>
+        <div class="tile"><span class="tile-label">Known people seen</span><strong id="tile-people">–</strong><span class="tile-sub" id="tile-people-sub"></span></div>
+        <div class="tile attention"><span class="tile-label">With unknown people</span><strong id="tile-strangers">–</strong><span class="tile-sub" id="tile-strangers-sub"></span></div>
+        <div class="tile"><span class="tile-label">People registered</span><strong id="tile-registered">–</strong><span class="tile-sub" id="tile-registered-sub"></span></div>
       </div>
-      <div class="card">
-        <div class="result-head">
-          <h2>Visits by hour, today</h2>
-          <button id="chart-as-table" class="quiet" aria-pressed="false">Show as a table</button>
+      <div class="split">
+        <div class="card">
+          <div class="result-head">
+            <h3>Visits by hour</h3>
+            <button id="chart-as-table" class="quiet small-button" aria-pressed="false">Show as a table</button>
+          </div>
+          <p class="legend"><span class="swatch known"></span> known people only <span class="swatch stranger"></span> with unknown people</p>
+          <div class="chart-wrap">
+            <div id="chart" class="chart"></div>
+            <div id="chart-tip" class="chart-tip" role="tooltip" hidden></div>
+          </div>
+          <table id="chart-table" hidden>
+            <thead><tr><th>Hour</th><th>Known people only</th><th>With unknown people</th></tr></thead>
+            <tbody></tbody>
+          </table>
+          <p id="home-message" role="status"></p>
         </div>
-        <p class="legend"><span class="swatch known"></span> known people only <span class="swatch stranger"></span> with unknown people</p>
-        <div class="chart-wrap">
-          <div id="chart" class="chart"></div>
-          <div id="chart-tip" class="chart-tip" role="tooltip" hidden></div>
+        <div class="card">
+          <div class="result-head">
+            <h3>Latest visits</h3>
+            <button class="link" data-go="history">See all</button>
+          </div>
+          <div id="latest" class="event-list compact"></div>
         </div>
-        <table id="chart-table" hidden>
-          <thead><tr><th>Hour</th><th>Known people only</th><th>With unknown people</th></tr></thead>
-          <tbody></tbody>
-        </table>
-        <p id="home-message" role="status"></p>
-      </div>
-      <div class="card">
-        <div class="result-head">
-          <h2>Latest activity</h2>
-          <button class="quiet" data-go="history">View all activity</button>
-        </div>
-        <div id="latest" class="event-grid"></div>
       </div>
     </section>
 
-    <section id="tab-live" role="tabpanel" class="tab" hidden>
+    <section id="tab-live" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Live view</h2><p class="page-sub">Names everyone in front of this computer's camera, several times a second.</p></div>
+        <div class="page-actions"><p id="live-timing" class="timing" aria-live="off"></p></div>
+      </header>
       <div class="card">
-        <div class="result-head">
-          <h2>Live view</h2>
-          <p id="live-timing" class="timing" aria-live="off"></p>
-        </div>
-        <p>Identifies everyone in front of this computer's camera, several times a second. Click a red box to add that person, or a green box to add another photo of them.</p>
-        <p class="hint">Nothing is recorded unless <strong>Record to Activity</strong> is on. Then one picture a second with a face in it is handled like a real camera's, as camera "Live view": visits appear in Activity and on the Overview, and alerts are sent. The pictures are kept like other camera photos.</p>
         <div class="row">
           <button id="live-start" class="primary">Start the camera</button>
           <button id="live-stop" hidden>Stop</button>
@@ -114,6 +145,10 @@
           <label class="check" data-needs="operator"><input id="live-record" type="checkbox" autocomplete="off"> Record to Activity</label>
           <span id="live-recording" class="recording" role="status" hidden></span>
         </div>
+        <details class="help">
+          <summary>How this works</summary>
+          <p>Click a red box to add that person, or a green box to add another photo of them. Nothing is recorded unless <strong>Record to Activity</strong> is on. Then one picture a second with a face in it is handled like a real camera's, as camera "Live view": visits appear in Activity and on the Overview, alerts are sent, and the pictures are kept like other camera photos.</p>
+        </details>
         <p id="live-message" role="status"></p>
         <p id="live-status" aria-live="off"></p>
         <div id="live-stage" class="stage" hidden>
@@ -125,10 +160,11 @@
       </div>
     </section>
 
-    <section id="tab-photo" role="tabpanel" class="tab" hidden>
+    <section id="tab-photo" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Check a photo</h2><p class="page-sub">See who is in a photo. It is handled exactly like a camera's, under the camera "Dashboard".</p></div>
+      </header>
       <div class="card">
-        <h2>Check a photo</h2>
-        <p>The photo is processed exactly like one from a camera, so the response time shown is real. It appears in Activity under the camera "Dashboard".</p>
         <div class="drop" id="photo-drop">
           <p>Drop a photo here, or</p>
           <div class="row">
@@ -146,7 +182,7 @@
       </div>
       <div class="card" id="photo-result" hidden>
         <div class="result-head">
-          <h2 id="photo-title">Result</h2>
+          <h3 id="photo-title">Result</h3>
           <p id="photo-timing" class="timing"></p>
         </div>
         <p id="photo-status" role="status"></p>
@@ -157,18 +193,19 @@
       </div>
     </section>
 
-    <section id="tab-video" role="tabpanel" class="tab" hidden>
+    <section id="tab-video" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Check a video</h2><p class="page-sub">See who is in a clip, and when each person is on screen. Short clips work best.</p></div>
+      </header>
       <div class="card">
-        <h2>Check a video</h2>
-        <p>Short clips work best. Frames are taken from the clip at regular intervals and checked as one visit.</p>
         <div class="drop" id="video-drop">
           <p>Drop a video here, or</p>
           <label class="button primary">Choose a video<input id="video-file" type="file" accept="video/*" hidden></label>
         </div>
       </div>
       <div class="card" id="video-refs-card">
-        <h2>Look for these people <span class="muted">(optional)</span></h2>
-        <p>Add photos of the people to look for, before or after choosing the video. Everybody seen in the video is compared with them, and the result says who matches and when they are on screen. The photos are only used for this: they are not kept, and nobody is added to People.</p>
+        <h3>Look for these people <span class="muted">(optional)</span></h3>
+        <p class="hint">Add photos of the people to look for, before or after choosing the video. The result says who matches and when they are on screen. The photos are used only for this: they are not kept, and nobody is added to People.</p>
         <div id="video-refs" class="refs"></div>
         <div class="row">
           <button id="video-ref-add" type="button" class="quiet">Add another person</button>
@@ -178,7 +215,7 @@
       </div>
       <div class="card" id="video-result" hidden>
         <div class="result-head">
-          <h2>Result</h2>
+          <h3>Result</h3>
           <p id="video-timing" class="timing"></p>
         </div>
         <p id="video-status" role="status"></p>
@@ -198,12 +235,19 @@
       </div>
     </section>
 
-    <section id="tab-people" role="tabpanel" class="tab" hidden>
-      <div class="card" data-needs="operator">
-        <h2>Add a person</h2>
-        <form id="register-form" class="stack">
+    <section id="tab-people" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">People <span id="people-count" class="count"></span></h2><p class="page-sub">Everyone the cameras can name.</p></div>
+        <div class="page-actions" data-needs="operator">
+          <button id="people-import-open" class="quiet" aria-expanded="false" aria-controls="people-import">Add from a ZIP file</button>
+          <button id="people-add-open" class="primary" aria-expanded="false" aria-controls="people-add">Add a person</button>
+        </div>
+      </header>
+      <div class="card panel" id="people-add" data-needs="operator" hidden>
+        <div class="result-head"><h3>Add a person</h3><button type="button" class="link" data-close="people-add">Close</button></div>
+        <form id="register-form" class="form-grid">
           <label>Name <input id="register-name" maxlength="200" required></label>
-          <label>Photos of their face (one person per photo) <input id="register-files" type="file" accept="image/*" multiple required></label>
+          <label>Photos of their face, one person per photo <input id="register-files" type="file" accept="image/*" multiple required></label>
           <label>How they gave consent <select id="register-consent">
             <option value="">Not recorded yet</option>
             <option value="written">Signed a form</option>
@@ -211,15 +255,15 @@
             <option value="verbal">Said so (verbal)</option>
             <option value="other">Another way</option>
           </select></label>
-          <label class="check"><input id="register-separate" type="checkbox"> A different person, even if the name or face is already known</label>
-          <button class="primary">Add person</button>
+          <label class="check wide"><input id="register-separate" type="checkbox"> A different person, even if the name or face is already known</label>
+          <div class="row wide"><button class="primary">Add person</button></div>
         </form>
         <p id="register-message" role="status"></p>
       </div>
-      <details class="card" data-needs="operator">
-        <summary><h2>Add many people from a ZIP file</h2></summary>
-        <p>Put each person's photos in a folder with their name (<code>Asha Rao/1.jpg</code>, <code>Asha Rao/2.jpg</code>), or name each photo after the person (<code>Asha Rao.jpg</code>, <code>Asha Rao 2.jpg</code>). JPEG or PNG, one face per photo, at most 500 photos and 200 MB. Somebody already known gets the new photos.</p>
-        <form id="import-form" class="stack">
+      <div class="card panel" id="people-import" data-needs="operator" hidden>
+        <div class="result-head"><h3>Add many people from a ZIP file</h3><button type="button" class="link" data-close="people-import">Close</button></div>
+        <p class="hint">One folder per person, named after them (<code>Asha Rao/1.jpg</code>), or each photo named after the person (<code>Asha Rao.jpg</code>, <code>Asha Rao 2.jpg</code>). JPEG or PNG, one face per photo, at most 500 photos and 200 MB. Somebody already known gets the new photos.</p>
+        <form id="import-form" class="form-grid">
           <label>ZIP file <input id="import-file" type="file" accept=".zip,application/zip" required></label>
           <label>How they gave consent <select id="import-consent" required>
             <option value="written">Signed a form</option>
@@ -230,47 +274,76 @@
           <label>Put them in a group <select id="import-group">
             <option value="">No group</option>
           </select></label>
-          <label class="check"><input id="import-confirm" type="checkbox" required> Everybody in this file agreed to be recognised, and I can show how</label>
-          <button class="primary">Add them</button>
+          <label class="check wide"><input id="import-confirm" type="checkbox" required> Everybody in this file agreed to be recognised, and I can show how</label>
+          <div class="row wide"><button class="primary">Add them</button></div>
         </form>
         <p id="import-message" role="status"></p>
         <div id="import-report"></div>
-      </details>
+      </div>
       <div class="card">
-        <div class="result-head">
-          <h2>Known people <span id="people-count" class="muted"></span></h2>
-          <div class="row">
-            <input id="people-search" type="search" placeholder="Search by name" aria-label="Search by name">
-            <button id="people-refresh" class="quiet">Refresh</button>
-          </div>
+        <div class="toolbar">
+          <input id="people-search" type="search" placeholder="Search by name" aria-label="Search by name">
+          <select id="people-group" aria-label="Show the people of a group">
+            <option value="">All groups</option>
+          </select>
+          <select id="people-sort" aria-label="Order">
+            <option value="name">By name</option>
+            <option value="recent">Seen most recently</option>
+            <option value="visits">Most visits</option>
+            <option value="added">Added most recently</option>
+          </select>
+          <button id="people-refresh" class="quiet">Refresh</button>
         </div>
         <p id="people-message" role="status"></p>
         <p id="consent-missing" class="warning" hidden></p>
-        <table>
-          <thead><tr><th>Name</th><th>Groups</th><th>Consent</th><th>Photos</th><th>Visits</th><th>Last seen</th><th>First seen</th><th>Added</th><th></th></tr></thead>
+        <table class="people-table">
+          <thead><tr><th>Name</th><th>Groups</th><th>Consent</th><th class="num opt">Photos</th><th class="num">Visits</th><th class="opt">Last seen</th><th class="opt added">Added</th><th><span class="sr-only">Actions</span></th></tr></thead>
           <tbody id="people"></tbody>
         </table>
         <button id="people-more" class="quiet" hidden>Show more</button>
       </div>
     </section>
 
-    <section id="tab-history" role="tabpanel" class="tab" hidden>
-      <div class="card">
-        <div class="result-head">
-          <h2>Activity</h2>
-          <div class="row">
-            <button id="history-export" class="quiet">Download as a spreadsheet</button>
-            <button id="history-refresh" class="quiet">Refresh</button>
-          </div>
+    <section id="tab-groups" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Groups</h2><p class="page-sub">Sort people into groups. The order decides whose alerts come first.</p></div>
+      </header>
+      <div class="card stack" id="groups-card">
+        <div class="table-scroll">
+          <table class="groups-table">
+            <thead><tr><th>Group</th><th class="num">People</th><th>Order</th><th>Hidden</th><th><span class="sr-only">Actions</span></th></tr></thead>
+            <tbody id="groups-list"></tbody>
+          </table>
         </div>
-        <form id="history-filters" class="filters">
+        <form id="group-add" class="row" data-needs="admin">
+          <input id="group-add-name" type="text" maxlength="40" required placeholder="New group, for example Family" autocomplete="off" aria-label="Name of the new group">
+          <button class="primary">Add group</button>
+        </form>
+        <p id="groups-message" role="status"></p>
+        <details class="help">
+          <summary>How groups work</summary>
+          <p>Put people in groups on the People page; a person can be in several. Somebody in several groups gets the alerts of the highest of them, and Blocked always stays first. A <strong>hidden</strong> group's people raise no alert and are left out of Activity, the Overview and the live view. Their visits are still recorded: <em>Show hidden groups</em> in Activity shows them. Each group's alerts are set in Settings.</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="tab-history" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Activity</h2><p class="page-sub">Every visit, newest first. Click one to see the photo.</p></div>
+        <div class="page-actions">
+          <button id="history-export" class="quiet" data-needs="operator">Download as a spreadsheet</button>
+          <button id="history-refresh" class="quiet">Refresh</button>
+        </div>
+      </header>
+      <div class="card">
+        <form id="history-filters" class="toolbar filters">
           <label>Who <select id="filter-who">
             <option value="all">Everyone</option>
             <option value="known">Known people</option>
             <option value="strangers">With unknown people</option>
           </select></label>
-          <label>Person <input id="filter-person-search" type="search" placeholder="Find by name" aria-label="Find a person by name">
-            <select id="filter-person"><option value="">Anybody</option></select></label>
+          <label class="two">Person <span class="person-find"><input id="filter-person-search" type="search" placeholder="Find by name" aria-label="Find a person by name">
+            <select id="filter-person" aria-label="Person"><option value="">Anybody</option></select></span></label>
           <label>Group <select id="filter-group">
             <option value="">Any group</option>
           </select></label>
@@ -278,96 +351,111 @@
           <label>From <input id="filter-since" type="date"></label>
           <label>Until <input id="filter-until" type="date"></label>
           <label class="check" id="filter-hidden-box" hidden><input id="filter-hidden" type="checkbox"> Show hidden groups</label>
-          <button type="reset" class="quiet">Clear</button>
+          <button type="reset" class="link">Clear all</button>
         </form>
-        <p class="hint">Newest first. Each line is one visit: a person is reported once several photos agree, and not again for a few minutes. Click a line to view the photo.</p>
+        <div id="history-chips" class="filter-chips" aria-label="Filters in use"></div>
+        <p class="hint">Each line is one visit: a person is reported once several photos agree, and not again for a few minutes.</p>
         <p id="history-message" role="status"></p>
         <div id="history" class="event-list"></div>
         <button id="history-more" class="quiet" hidden>Show more</button>
       </div>
     </section>
 
-    <section id="tab-strangers" role="tabpanel" class="tab" hidden>
+    <section id="tab-strangers" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Unknown visitors</h2><p class="page-sub">Visits with someone not known, newest first. Open one to add the person or mark it reviewed.</p></div>
+        <div class="page-actions"><label class="check"><input id="strangers-all" type="checkbox"> Show reviewed</label></div>
+      </header>
       <div class="card">
-        <div class="result-head">
-          <h2>Unknown visitors to review</h2>
-          <label class="check"><input id="strangers-all" type="checkbox"> Show reviewed</label>
-        </div>
-        <p class="hint">Visits with someone who is not known, newest first. Open one to view the photo, then click a red box to add that person, or mark the visit as reviewed.</p>
         <p id="strangers-message" role="status"></p>
         <div id="strangers" class="event-grid"></div>
         <button id="strangers-more" class="quiet" hidden>Show more</button>
       </div>
     </section>
-    <section id="tab-settings" role="tabpanel" class="tab" hidden>
-      <div class="card stack" id="groups-card">
-        <h2>Groups</h2>
-        <p class="hint">Put people in groups on the People page; a person can be in several. The order matters: somebody in several groups gets the alerts of the highest of them. Blocked stays first. A <strong>hidden</strong> group's people raise no alert and are left out of Activity, the overview and the live view. Their visits are still recorded: <em>Show hidden groups</em> in Activity shows them.</p>
-        <div class="table-scroll">
-          <table class="groups-table">
-            <thead><tr><th>Group</th><th>People</th><th>Order</th><th>Hidden</th><th></th></tr></thead>
-            <tbody id="groups-list"></tbody>
-          </table>
-        </div>
-        <form id="group-add" class="row" data-needs="admin">
-          <label>New group <input id="group-add-name" type="text" maxlength="40" required placeholder="For example Family" autocomplete="off"></label>
-          <button class="primary">Add group</button>
+
+    <section id="tab-settings" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Settings</h2><p class="page-sub">Alerts, recognition and how long things are kept. Applies to every camera.</p></div>
+      </header>
+      <div class="settings-layout">
+        <nav class="settings-nav" aria-label="Settings sections">
+          <button type="button" data-section="settings-sec-alerts">Alerts</button>
+          <button type="button" data-section="settings-sec-match">Recognition</button>
+          <button type="button" data-section="settings-sec-photos">Camera photos</button>
+          <button type="button" data-section="settings-sec-unknown">Unknown visitors</button>
+          <button type="button" data-section="settings-sec-server">Set on the server</button>
+        </nav>
+        <form id="settings-form" class="stack">
+          <section class="card" id="settings-sec-alerts">
+            <h3>Alerts</h3>
+            <p class="hint">What happens when each kind of visitor is seen. Alerts are sent to <span id="settings-channel"></span>.</p>
+            <div class="table-scroll">
+              <table class="rules">
+                <thead><tr><th>Visitor</th><th>Pop-up</th><th>Sound</th><th>Send alert</th></tr></thead>
+                <tbody id="settings-alerts"></tbody>
+              </table>
+            </div>
+            <p class="hint">A visit with several people gets every alert that applies to one of them. Groups are set on the Groups page; a hidden group has no alerts.</p>
+          </section>
+
+          <section class="card" id="settings-sec-match">
+            <h3>Recognition</h3>
+            <label>Match needed to name somebody
+              <span class="unit"><input id="settings-match" type="number" min="20" max="99" step="1" required> %</span></label>
+            <p class="hint">Higher: fewer wrong names, more people shown as unknown. Server default: <span id="settings-match-env"></span>.</p>
+          </section>
+
+          <section class="card" id="settings-sec-photos">
+            <h3>Camera photos</h3>
+            <label>Keep camera photos for
+              <span class="unit"><input id="settings-days" type="number" min="0" max="3650" step="1" required> days</span></label>
+            <p class="hint">0 keeps them forever. Visits stay in Activity without their photo. Server default: <span id="settings-days-env"></span> days.</p>
+          </section>
+
+          <section class="card" id="settings-sec-unknown">
+            <h3>Unknown visitors</h3>
+            <label>Delete visits of unknown people after
+              <span class="unit"><input id="settings-unknown" type="number" min="0" max="3650" step="1" required> days</span></label>
+            <p class="hint">Their visits, photos and face data go, checked once an hour. 0 keeps them forever. Server default: <span id="settings-unknown-env"></span> days.</p>
+          </section>
+
+          <section class="card" id="settings-sec-server">
+            <h3>Set on the server</h3>
+            <p class="hint">Changed in the server's <code>.env</code> file, then a restart.</p>
+            <dl id="settings-fixed" class="facts"></dl>
+          </section>
+
+          <div class="save-bar">
+            <div class="row" data-needs="admin">
+              <button class="primary">Save changes</button>
+              <button type="button" id="settings-reset" class="quiet">Use the server's values</button>
+            </div>
+            <p class="hint only-without" data-without="admin">Only an administrator can change these.</p>
+            <p id="settings-message" role="status"></p>
+          </div>
         </form>
-        <p id="groups-message" role="status"></p>
       </div>
-      <form id="settings-form" class="card stack">
-        <h2>Alerts</h2>
-        <p class="hint">For each kind of visitor: show a pop-up on this dashboard, play a sound with it, and send the alert to <span id="settings-channel"></span>. A visit with several people gets every alert that applies to one of them. Groups are set above; a hidden group has no alerts.</p>
-        <table class="rules">
-          <thead><tr><th>Visitor</th><th>Pop-up</th><th>Sound</th><th>Send alert</th></tr></thead>
-          <tbody id="settings-alerts"></tbody>
-        </table>
-
-        <h2>Recognition</h2>
-        <label>Match needed to name somebody
-          <span class="unit"><input id="settings-match" type="number" min="20" max="99" step="1" required> %</span></label>
-        <p class="hint">Higher: fewer wrong names, but more people shown as unknown. Lower: the opposite. The server's own value is <span id="settings-match-env"></span>.</p>
-
-        <h2>Camera photos</h2>
-        <label>Keep camera photos for
-          <span class="unit"><input id="settings-days" type="number" min="0" max="3650" step="1" required> days</span></label>
-        <p class="hint">0 keeps them forever. The photo storage deletes older ones once a day; the visits stay in Activity, without their photo. The server's own value is <span id="settings-days-env"></span> days.</p>
-
-        <h2>Unknown visitors</h2>
-        <label>Delete visits of unknown people after
-          <span class="unit"><input id="settings-unknown" type="number" min="0" max="3650" step="1" required> days</span></label>
-        <p class="hint">Their visits, photos and face data are deleted, once an hour. In a visit with a known person too, only the unknown people's face data goes. 0 keeps them forever. The server's own value is <span id="settings-unknown-env"></span> days.</p>
-
-        <h2>Set on the server</h2>
-        <p class="hint">These are changed in the server's <code>.env</code> file, followed by a restart.</p>
-        <dl id="settings-fixed" class="facts"></dl>
-
-        <div class="row" data-needs="admin">
-          <button class="primary">Save</button>
-          <button type="button" id="settings-reset" class="quiet">Use the server's values</button>
-        </div>
-        <p class="hint only-without" data-without="admin">Only an administrator can change these.</p>
-        <p id="settings-message" role="status"></p>
-      </form>
     </section>
 
-    <section id="tab-search" role="tabpanel" class="tab" hidden>
+    <section id="tab-search" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Search by photo</h2><p class="page-sub">Find who a face looks like, and every visit with a face like it, the most alike first.</p></div>
+      </header>
       <div class="card">
-        <h2>Search by photo</h2>
-        <p>Choose a photo of somebody: you see who they look like among the known people, and the visits where a face like theirs was seen, the most alike first. Faces are kept for this from each visit until the visit is deleted.</p>
         <div class="row">
           <label class="button primary">Choose a photo<input id="search-file" type="file" accept="image/jpeg,image/png" hidden></label>
+          <span class="hint">Faces are kept for this from each visit until the visit is deleted.</span>
         </div>
         <p id="search-message" role="status"></p>
       </div>
       <div class="card" id="search-result" hidden>
         <div class="result-head">
-          <h2>Found</h2>
+          <h3>Found</h3>
           <canvas id="search-face" class="face-crop" width="96" height="96"></canvas>
         </div>
-        <h3>Known people who look like this</h3>
+        <h4>Known people who look like this</h4>
         <ul id="search-people" class="faces"></ul>
-        <h3>Visits with a face like this</h3>
+        <h4>Visits with a face like this</h4>
         <p class="hint" id="search-hint"></p>
         <div id="search-events" class="event-list"></div>
         <figure class="picture moment" id="search-moment" hidden>
@@ -377,10 +465,13 @@
       </div>
     </section>
 
-    <section id="tab-users" role="tabpanel" class="tab" hidden>
+    <section id="tab-users" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Accounts</h2><p class="page-sub">Who can sign in, and what each of them may do.</p></div>
+      </header>
       <div class="card">
-        <h2>Add an account</h2>
-        <form id="user-form" class="filters">
+        <h3>Add an account</h3>
+        <form id="user-form" class="toolbar filters">
           <label>User name <input id="user-username" autocomplete="off" autocapitalize="none" spellcheck="false" pattern="[a-zA-Z0-9._-]{3,60}" required></label>
           <label>Name <input id="user-name" maxlength="200" autocomplete="off" required></label>
           <label>Role <select id="user-role">
@@ -391,40 +482,49 @@
           <label>First password <input id="user-password" type="password" autocomplete="new-password" minlength="10" required></label>
           <button class="primary">Add account</button>
         </form>
-        <p class="hint"><strong>Viewer:</strong> looks at the overview, activity, people, alerts and the live view. <strong>Operator:</strong> also adds people, checks photos and videos, records consent, reviews visits, searches by photo and downloads activity. <strong>Administrator:</strong> also removes people, changes settings, manages accounts and reads the access record. Each person chooses their own password at their first sign-in.</p>
+        <dl class="roles">
+          <dt>Viewer</dt><dd>Looks at the Overview, Activity, people, alerts and the live view.</dd>
+          <dt>Operator</dt><dd>Also adds people, checks photos and videos, records consent, reviews visits, searches by photo and downloads activity.</dd>
+          <dt>Administrator</dt><dd>Also removes people, changes settings and groups, manages accounts and reads the access record.</dd>
+        </dl>
+        <p class="hint">Each person chooses their own password when they first sign in.</p>
         <p id="user-message" role="status"></p>
       </div>
       <div class="card">
-        <h2>Accounts</h2>
-        <table>
-          <thead><tr><th>Name</th><th>User name</th><th>Role</th><th>Last sign-in</th><th>Status</th><th></th></tr></thead>
-          <tbody id="users"></tbody>
-        </table>
+        <h3>Accounts</h3>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>Name</th><th>User name</th><th>Role</th><th>Last sign-in</th><th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead>
+            <tbody id="users"></tbody>
+          </table>
+        </div>
       </div>
     </section>
 
-    <section id="tab-access" role="tabpanel" class="tab" hidden>
+    <section id="tab-access" class="tab" hidden>
+      <header class="page-head">
+        <div><h2 class="page-title">Access record</h2><p class="page-sub">Who signed in, changed something, or looked at photos and visits, newest first. Kept for good.</p></div>
+        <div class="page-actions"><button id="access-refresh" class="quiet">Refresh</button></div>
+      </header>
       <div class="card">
-        <div class="result-head">
-          <h2>Access record</h2>
-          <button id="access-refresh" class="quiet">Refresh</button>
-        </div>
-        <form id="access-filters" class="filters">
+        <form id="access-filters" class="toolbar filters">
           <label>Who <input id="access-actor" placeholder="User name" autocapitalize="none" spellcheck="false"></label>
           <label>From <input id="access-since" type="date"></label>
           <label>Until <input id="access-until" type="date"></label>
           <label class="check"><input id="access-changes" type="checkbox"> Changes only</label>
-          <button type="reset" class="quiet">Clear</button>
+          <button type="reset" class="link">Clear all</button>
         </form>
-        <p class="hint">Who signed in, changed something, looked at photos or the list of visits, or downloaded it, newest first. Also what was refused. Kept for good.</p>
         <p id="access-message" role="status"></p>
-        <table class="access">
-          <thead><tr><th>When</th><th>Who</th><th>What</th><th>Result</th><th>From</th></tr></thead>
-          <tbody id="access"></tbody>
-        </table>
+        <div class="table-scroll">
+          <table class="access">
+            <thead><tr><th>When</th><th>Who</th><th>What</th><th>Result</th><th>From</th></tr></thead>
+            <tbody id="access"></tbody>
+          </table>
+        </div>
         <button id="access-more" class="quiet" hidden>Show more</button>
       </div>
     </section>
+    </div>
   </main>
 
   <div id="toasts" aria-live="assertive"></div>
@@ -434,7 +534,7 @@
       <h2 id="alerts-title">Alerts today</h2>
       <button id="alerts-close" class="quiet">Close</button>
     </div>
-    <p class="hint">Visits the alert rules show as a pop-up, newest first. Change which ones in Settings.</p>
+    <p class="hint">Visits shown as a pop-up, newest first. Choose which ones in Settings.</p>
     <p id="alerts-message" role="status"></p>
     <div id="alerts-list" class="event-list"></div>
   </dialog>
@@ -489,7 +589,7 @@
       <h2 id="consent-title">Consent of <span id="consent-name"></span></h2>
       <button id="consent-close" class="quiet">Close</button>
     </div>
-    <form id="consent-form" class="filters">
+    <form id="consent-form" class="toolbar filters">
       <label>How they gave consent <select id="consent-method">
         <option value="written">Signed a form</option>
         <option value="digital">Agreed online or in an app</option>
@@ -501,10 +601,12 @@
       <button class="primary">Record consent</button>
     </form>
     <p id="consent-message" role="status"></p>
-    <table>
-      <thead><tr><th>When</th><th>What</th><th>How</th><th>For</th><th>Notes</th><th>Recorded by</th></tr></thead>
-      <tbody id="consent-entries"></tbody>
-    </table>
+    <div class="table-scroll">
+      <table>
+        <thead><tr><th>When</th><th>What</th><th>How</th><th>For</th><th>Notes</th><th>Recorded by</th></tr></thead>
+        <tbody id="consent-entries"></tbody>
+      </table>
+    </div>
     <div class="row">
       <button id="consent-withdraw" class="danger">They withdrew consent…</button>
     </div>
@@ -519,6 +621,12 @@
         <dt>User name</dt><dd id="account-username"></dd>
         <dt>Role</dt><dd id="account-role-name"></dd>
       </dl>
+      <fieldset class="segmented" id="theme-choice">
+        <legend>Appearance</legend>
+        <label><input type="radio" name="theme" value="system"> Match computer</label>
+        <label><input type="radio" name="theme" value="light"> Light</label>
+        <label><input type="radio" name="theme" value="dark"> Dark</label>
+      </fieldset>
       <div class="row">
         <button id="account-password" class="primary">Change my password</button>
         <button id="account-close" class="quiet">Close</button>
