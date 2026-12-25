@@ -169,6 +169,23 @@ def _largest_face(embedder: Any, photo: bytes, max_faces: int) -> tuple[Any, int
     return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]) if f.bbox else 0), len(faces)
 
 
+def _flag_other_people(used: list[tuple[dict[str, Any], Any, dict[str, Any]]], match: float) -> None:
+    """Note a photo that looks like none of the other photos given for its person: perhaps somebody else.
+
+    ``used`` is (person, face, the photo's entry) for each photo with a face. Such a photo is still used
+    (with two photos, which one is wrong cannot be told), but the page says so.
+    """
+    for person, face, entry in used:
+        others = [np.asarray(f.embedding, dtype=np.float32) for who, f, _ in used if who is person and f is not face]
+        if not others:
+            continue
+        mine = np.asarray(face.embedding, dtype=np.float32)
+        alike = max(float(np.dot(mine, o) / ((np.linalg.norm(mine) * np.linalg.norm(o)) or 1.0)) for o in others)
+        if alike < match:
+            words = "looks like none of the other photos of this person: check it is the same person"
+            entry["problem"] = f"{entry['problem']}; {words}" if entry["problem"] else words
+
+
 def compare_with_visit(
     event_id: uuid.UUID, photos: list[tuple[str, str, bytes]], settings: AppSettings,
 ) -> dict[str, Any]:
@@ -182,6 +199,7 @@ def compare_with_visit(
     lowest = max(SEARCH_FLOOR, match - SEARCH_MARGIN)
     people: dict[str, dict[str, Any]] = {}
     faces = []  # (person, embedding): found before the database is opened, so as not to hold a connection meanwhile
+    used: list[tuple[dict[str, Any], Any, dict[str, Any]]] = []
     for label, name, photo in photos:
         person = people.setdefault(label, {"label": label, "photos": [], "best": {}})
         face, count = _largest_face(embedder, photo, settings.embed_max_faces_per_frame)
@@ -189,8 +207,11 @@ def compare_with_visit(
             person["photos"].append({"file": name, "used": False, "problem": "no face was found in this photo"})
             continue
         note = f"{count} faces in it; the largest was used" if count > 1 else None
-        person["photos"].append({"file": name, "used": True, "problem": note})
+        entry = {"file": name, "used": True, "problem": note}
+        person["photos"].append(entry)
         faces.append((person, face))
+        used.append((person, face, entry))
+    _flag_other_people(used, match)
     with session_scope() as session:
         event = session.get(Event, event_id)
         meta = event.metadata_json if event is not None and isinstance(event.metadata_json, dict) else {}

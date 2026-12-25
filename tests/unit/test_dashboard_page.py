@@ -241,10 +241,11 @@ def test_a_spreadsheet_cannot_run_what_a_name_says() -> None:
     row = {"observed_at": "2026-12-22T10:00:00+00:00", "camera_name": "=HYPERLINK(\"x\")", "strangers": 1,
            "event_id": "e1", "people": [
                {"display_name": "+cmd", "similarity": 0.91, "rejected": False},
-               {"display_name": "Bob", "similarity": 0.95, "rejected": True}]}
+               {"display_name": "Bob", "similarity": 0.95, "rejected": True}],
+           "things": [{"name": "dog", "most_at_once": 2}, {"name": "car", "most_at_once": 1}]}
     lines = as_csv([row]).splitlines()
-    assert lines[0].startswith("time,camera,recognised")
-    assert lines[1] == "2026-12-22T10:00:00+00:00,\"'=HYPERLINK(\"\"x\"\")\",'+cmd,0.91,1,Bob,e1"
+    assert lines[0].startswith("time,camera,recognised") and lines[0].endswith(",event id,animals and things")
+    assert lines[1] == "2026-12-22T10:00:00+00:00,\"'=HYPERLINK(\"\"x\"\")\",'+cmd,0.91,1,Bob,e1,dog x2; car"
 
 
 @pytest.mark.unit
@@ -393,6 +394,7 @@ def test_people_of_hidden_groups_are_left_out_of_the_live_view(monkeypatch: pyte
             {"bbox": [10, 0, 19, 9], "matched": True, "identity_id": "hidden"},
             {"bbox": [20, 0, 29, 9], "matched": False}]
     monkeypatch.setattr(dashboard, "_faces_in", lambda photo, settings: ([object()] * 3, "m"))
+    monkeypatch.setattr(dashboard, "_things_in", lambda photo, settings, faces: [])
     monkeypatch.setattr(dashboard, "match_faces", lambda session, faces, **kw: [dict(r) for r in rows])
     monkeypatch.setattr(dashboard, "session_scope", contextlib.nullcontext)
     monkeypatch.setattr(live_settings, "hidden_people", lambda session: {"hidden"})

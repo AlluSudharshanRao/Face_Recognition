@@ -7,7 +7,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from botocore.exceptions import BotoCoreError, ClientError
 from confluent_kafka import TIMESTAMP_NOT_AVAILABLE, Consumer, KafkaException, Message, Producer
@@ -16,6 +16,9 @@ from fr_core import camera_lag, event_faces, live_settings, retention, strangers
 from fr_core.db.locks import lock_history_for_saving
 from fr_core.db.warm_up import warm_up
 from fr_core.db.models import AuditStatus
+from fr_core.detection import ObjectDetector, Thing, get_detector, things_in
+from fr_core.detection.kinds import sort_key
+from fr_core.detection.voting import ThingVoter, build_thing_voter
 from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import Embedder, FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.matching import match_faces
@@ -40,7 +43,12 @@ from fr_core.voting.types import SeenFace, VoteDecision, VoteResult
 from fr_worker import db
 from fr_worker.deps import build_consumer, build_producer, get_app_settings, get_s3_client
 from fr_worker.errors import describe_error, is_retryable, is_temporary_queue_error
-from fr_worker.events import persist_committed_event, persist_visit_event
+from fr_worker.events import (
+    persist_committed_event,
+    persist_thing_event,
+    persist_visit_event,
+    thing_event_request_id,
+)
 from fr_ingest.logging_setup import configure_logging
 from fr_core.observability.metrics import (
     record_photos_waiting,
@@ -57,10 +65,12 @@ logger = logging.getLogger("fr_worker")
 STAGE_FETCH = "stage4.worker"
 STAGE_MATCH = "stage5.match"
 STAGE_VOTING = "stage6.voting"
+STAGE_THINGS = "stage6.things"  # things reported from a photo without a visit
 STAGE_NOTIFY = "stage7.notify"
 STAGE_FAILED = "worker.failed"
 
 VISIT_SWEEP_INTERVAL_S = 5.0
+_FROM_SETTINGS = object()  # process_incoming's detector: the one the settings say
 # Old unknown visitors and audit rows are looked for this often (and soon after the worker starts).
 STRANGER_SWEEP_INTERVAL_S = 3600.0
 # They are deleted beside the cameras' photos, not between them: for this long at a time, and again after
@@ -128,6 +138,7 @@ def _write_no_face_match(
     *,
     model_name: str,
     reason: str,
+    things: list[Thing] | None = None,
 ) -> None:
     db.write_audit(
         session,
@@ -146,12 +157,19 @@ def _write_no_face_match(
             "unclear_count": 0,
             "model_name": model_name,
             "reason": reason,
+            "things": [t.as_dict() for t in things or []],
         },
     )
 
 
 def _write_match(
-    session: Any, incoming: FrameIncomingMessage, rows: list[dict[str, Any]], *, model_name: str, min_similarity: float,
+    session: Any,
+    incoming: FrameIncomingMessage,
+    rows: list[dict[str, Any]],
+    *,
+    model_name: str,
+    min_similarity: float,
+    things: list[Thing] | None = None,
 ) -> None:
     """Audit every face. The top-level match is the largest recognised face, not just the largest."""
     recognised = [row for row in rows if row["matched"]]
@@ -165,6 +183,7 @@ def _write_match(
         "unknown_count": sum(1 for row in rows if not row["matched"] and row["clear"]),
         "unclear_count": sum(1 for row in rows if not row["matched"] and not row["clear"]),
         "faces": rows,
+        "things": [t.as_dict() for t in things or []],
     }
     if recognised:
         detail.update({key: recognised[0][key] for key in ("identity_id", "display_name", "similarity")})
@@ -232,6 +251,7 @@ def _apply_visit_aggregation(
     visit_store: VisitStore,
     dispatcher: NotificationDispatcher | None = None,
     partition: int | None = None,
+    things: list[Thing] | None = None,
 ) -> tuple[dict[str, Any], VisitAggregate | None]:
     """Accumulate faces into a visit; finalize once on visit_end or max frames.
 
@@ -259,6 +279,7 @@ def _apply_visit_aggregation(
         s3_key=incoming.s3_key,
         timestamp_ms=incoming.timestamp_ms,
         faces=faces,
+        things=[t.as_dict() for t in things or []],
         ttl_seconds=settings.visit_redis_ttl_seconds,
         iou_threshold=settings.visit_track_iou_threshold,
         emb_threshold=settings.visit_track_emb_threshold,
@@ -449,6 +470,71 @@ def _apply_temporal_voting(
     return decisions
 
 
+def _thing_rows(kinds: list[str], things: list[Thing], timestamp_ms: int) -> list[dict[str, Any]]:
+    """The kinds due a report, as a visit's event lists them, from this one photo."""
+    rows = []
+    for kind in sorted(kinds, key=sort_key):
+        found = [t for t in things if t.kind == kind]
+        best = max(found, key=lambda t: t.confidence)
+        rows.append({
+            "kind": kind, "category": best.category, "most_at_once": len(found), "frames": 1,
+            "best_confidence": round(best.confidence, 3), "best_frame": 0, "best_bbox": best.as_dict()["bbox"],
+            "first_ts_ms": timestamp_ms, "last_ts_ms": timestamp_ms,
+        })
+    return rows
+
+
+def _apply_thing_voting(
+    incoming: FrameIncomingMessage,
+    *,
+    settings: AppSettings,
+    session: Any,
+    things: list[Thing],
+    voter: ThingVoter,
+    dispatcher: NotificationDispatcher | None = None,
+) -> list[str]:
+    """Report the things this camera has now seen often enough: one event and notification.
+
+    Returns the kinds reported; the caller marks them with ``voter.finalize`` after the commit.
+    """
+    due = voter.record(incoming.device_id, incoming.camera_name, incoming.request_id, incoming.timestamp_ms, things)
+    if not due:
+        return []
+    rows = _thing_rows(due, things, incoming.timestamp_ms)
+    event_id, created = persist_thing_event(session, incoming, things=rows)
+    _dispatch_notification(
+        incoming.model_copy(update={"request_id": thing_event_request_id(incoming.request_id)}),
+        settings=settings, session=session, event_id=event_id, dispatcher=dispatcher,
+    )
+    db.write_audit(
+        session,
+        request_id=incoming.request_id,
+        stage=STAGE_THINGS,
+        status=AuditStatus.SUCCEEDED,
+        message=f"reported {', '.join(due)}",
+        detail_json={"event_id": str(event_id), "event_created": created, "kinds": due},
+    )
+    return due
+
+
+def _finish_saved_things(
+    incoming: FrameIncomingMessage, *, settings: AppSettings, session: Any, dispatcher: NotificationDispatcher | None,
+) -> list[str]:
+    """The things a saved photo reported, its notification sent if it is missing; their kinds."""
+    if not db.already_succeeded(session, request_id=incoming.request_id, stage=STAGE_THINGS):
+        return []
+    detail = db.successful_audit_detail(session, request_id=incoming.request_id, stage=STAGE_THINGS)
+    if not detail.get("event_id"):
+        return []
+    request_id = thing_event_request_id(incoming.request_id)
+    if not db.already_succeeded(session, request_id=request_id, stage=STAGE_NOTIFY):
+        _dispatch_notification(
+            incoming.model_copy(update={"request_id": request_id}),
+            settings=settings, session=session, event_id=uuid.UUID(str(detail["event_id"])), dispatcher=dispatcher,
+        )
+    return list(detail.get("kinds") or [])
+
+
 def _finish_saved_frame(
     incoming: FrameIncomingMessage,
     *,
@@ -496,20 +582,28 @@ def process_incoming(
     visit_store: VisitStore | None = None,
     dispatcher: NotificationDispatcher | None = None,
     partition: int | None = None,
+    detector: ObjectDetector | None | object = _FROM_SETTINGS,
+    thing_voter: ThingVoter | None = None,
 ) -> None:
     """Fetch object from S3, embed, match, vote, and notify on committed events.
 
     InsightFace embedding runs **outside** the DB session so connections are not
     held during CPU-heavy work. When ``visit_id`` is set, skip per-frame voting and
     aggregate faces until ``visit_end`` (or max frames), then notify once.
+
+    Things and animals are looked for beside the faces (``detector``; None: not looked for). In a visit
+    they are part of its event; from a camera without visits, ``thing_voter`` decides when to report them.
     """
     settings = live_settings.effective(settings, db.session_scope)  # as changed on the dashboard
     embedder = embedder or get_embedder(settings)
     voter = voter or build_voter(settings)
     visit_store = visit_store or build_visit_store(settings)
+    finder = get_detector(settings) if detector is _FROM_SETTINGS else cast("ObjectDetector | None", detector)
     is_visit = _has_visit(incoming)
+    votes_things = finder is not None and not is_visit
     closed_visit: VisitAggregate | None = None
     committed: list[str] = []
+    reported_kinds: list[str] = []
     body: bytes | None = None
 
     with db.session_scope() as session:
@@ -518,6 +612,8 @@ def process_incoming(
             closed_visit = _finish_saved_frame(
                 incoming, settings=settings, session=session, visit_store=visit_store, dispatcher=dispatcher,
             )
+            if votes_things:
+                reported_kinds = _finish_saved_things(incoming, settings=settings, session=session, dispatcher=dispatcher)
         else:
             body = _fetch_frame_body(incoming, settings=settings, s3=s3, session=session)
 
@@ -527,6 +623,10 @@ def process_incoming(
             faces = embedder.embed_all(body, max_faces=settings.embed_max_faces_per_frame)
         except FaceNotFoundError as exc:
             faces, no_face_reason = [], str(exc)
+        things = things_in(finder, body, [face.bbox for face in faces])
+        if things:  # the kinds ignored on the dashboard are as if they were not there
+            rules = live_settings.cached_thing_rules(db.session_scope)
+            things = [thing for thing in things if not live_settings.ignored(thing, rules)]
 
         model_name = embedder.model_name
         with db.session_scope() as session:
@@ -546,9 +646,10 @@ def process_incoming(
             if rows:
                 _write_match(
                     session, incoming, rows, model_name=model_name, min_similarity=settings.match_min_similarity,
+                    things=things,
                 )
             else:
-                _write_no_face_match(session, incoming, model_name=model_name, reason=no_face_reason)
+                _write_no_face_match(session, incoming, model_name=model_name, reason=no_face_reason, things=things)
 
             if is_visit:
                 visit_detail, closed_visit = _apply_visit_aggregation(
@@ -559,6 +660,7 @@ def process_incoming(
                     visit_store=visit_store,
                     dispatcher=dispatcher,
                     partition=partition,
+                    things=things,
                 )
                 if closed_visit is not None:
                     committed.append(visit_detail["vote_result"])
@@ -578,12 +680,23 @@ def process_incoming(
                     status=AuditStatus.SUCCEEDED, message="no usable face; no vote recorded",
                     detail_json={"vote_result": "no_face"},
                 )
+            if votes_things and things:  # photos without things are not counted: no need to ask Redis
+                thing_voter = thing_voter or build_thing_voter(settings)
+                reported_kinds = _apply_thing_voting(
+                    incoming, settings=settings, session=session, things=things, voter=thing_voter,
+                    dispatcher=dispatcher,
+                )
 
     # Everything is saved now, so it is safe to stop this visit or these people reporting again.
     if closed_visit is not None:
         mark_finalized(visit_store, closed_visit, ttl_seconds=settings.visit_redis_ttl_seconds)
     if not is_visit and (committed or body is None):
         voter.finalize(incoming.device_id, incoming.camera_name, incoming.request_id)
+    if reported_kinds:
+        thing_voter = thing_voter or build_thing_voter(settings)
+        thing_voter.finalize(incoming.device_id, incoming.camera_name, reported_kinds, incoming.timestamp_ms)
+        if body is not None:
+            record_worker_event_committed("things_reported", settings)
     for result in committed:
         record_worker_event_committed(result, settings)
 

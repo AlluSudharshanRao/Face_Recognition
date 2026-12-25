@@ -13,6 +13,11 @@ categories says so. An alert that is not sent is still recorded, as ``suppressed
 
 A hidden group raises no alert whatever its rules, and its people are left out of Activity, the
 overview and the live view; their visits are still recorded.
+
+Things and animals have rules too, per category (Animals, Vehicles...) and, where it differs, per kind
+(a cat among the animals): the same pop-up, sound and send, and ``ignore``. An ignored kind is as if it
+were not there: not saved with the photo or the visit, not shown on the live view, and no alert. A
+visit is alerted when one of its people or one of its things says so.
 """
 
 from __future__ import annotations
@@ -41,6 +46,8 @@ from fr_core.db.models import (
     PersonGroup,
     RecognitionStatus,
 )
+from fr_core.detection.kinds import ANIMAL, BY_KEY, CARRIED, PERSON, VEHICLE
+from fr_core.detection.kinds import CATEGORIES as THING_CATEGORIES
 from fr_core.settings import AppSettings
 
 logger = logging.getLogger("fr_core.live_settings")
@@ -62,10 +69,20 @@ DEFAULT_ALERTS: dict[str, dict[str, bool]] = {
     "unknown": {"popup": False, "sound": False, "send": True},
 }
 
+# The rules of things and animals: those of their category, unless their kind has its own.
+THING_FLAGS = ("ignore", *RULES)
+_WATCH = {"ignore": False, "popup": True, "sound": False, "send": True}
+_KEEP = {"ignore": False, "popup": False, "sound": False, "send": True}  # tagged and sent, as a known person
+_IGNORE = {"ignore": True, "popup": False, "sound": False, "send": False}
+DEFAULT_THING_ALERTS: dict[str, dict[str, bool]] = {
+    category: dict(_WATCH if category in (ANIMAL, PERSON) else _KEEP if category in (VEHICLE, CARRIED) else _IGNORE)
+    for category in THING_CATEGORIES
+}
+
 # What can be changed, and within which limits.
 MATCH_LIMITS = (0.2, 0.99)
 RETENTION_LIMITS = (0, 3650)
-KEYS = ("alerts", "match_min_similarity", "frame_retention_days", "unknown_retention_days")
+KEYS = ("alerts", "thing_alerts", "match_min_similarity", "frame_retention_days", "unknown_retention_days")
 _NUMBERS = ("match_min_similarity", "frame_retention_days", "unknown_retention_days")
 
 CACHE_SECONDS = 5.0
@@ -126,6 +143,36 @@ def alert_rules(values: dict[str, Any], known_groups: list[Group]) -> dict[str, 
     return rules
 
 
+def thing_alerts(values: dict[str, Any]) -> dict[str, dict[str, dict[str, bool]]]:
+    """The rules of things as set: every category's (the defaults with what was changed), and the kinds' own."""
+    stored_ = values.get("thing_alerts")
+    changed: dict[str, Any] = stored_ if isinstance(stored_, dict) else {}
+    categories: dict[str, Any] = changed["categories"] if isinstance(changed.get("categories"), dict) else {}
+    kinds: dict[str, Any] = changed["kinds"] if isinstance(changed.get("kinds"), dict) else {}
+    return {
+        "categories": {
+            category: {flag: bool((categories.get(category) or {}).get(flag, value)) for flag, value in default.items()}
+            for category, default in DEFAULT_THING_ALERTS.items()
+        },
+        "kinds": {
+            kind: {flag: bool(rules.get(flag, False)) for flag in THING_FLAGS}
+            for kind, rules in kinds.items() if kind in BY_KEY and isinstance(rules, dict)
+        },
+    }
+
+
+def thing_rules(values: dict[str, Any]) -> dict[str, dict[str, bool]]:
+    """The rules in force for every kind: its own, or its category's."""
+    set_ = thing_alerts(values)
+    return {key: set_["kinds"].get(key) or set_["categories"][kind.category] for key, kind in BY_KEY.items()}
+
+
+def ignored(thing: dict[str, Any] | Any, rules: dict[str, dict[str, bool]]) -> bool:
+    """Whether a thing (a dict, or one the detector found) is to be left out. A kind not known is kept."""
+    kind = thing.get("kind") if isinstance(thing, dict) else getattr(thing, "kind", None)
+    return bool(rules.get(str(kind), {}).get("ignore", False))
+
+
 def rules_now(session: Session) -> tuple[dict[str, dict[str, bool]], list[str]]:
     """The rules in force and the categories' order, read from the database."""
     known = groups(session)
@@ -136,6 +183,7 @@ def current(settings: AppSettings, values: dict[str, Any], known_groups: list[Gr
     """Every changeable setting with its value in force."""
     return {
         "alerts": alert_rules(values, known_groups),
+        "thing_alerts": thing_alerts(values),
         "match_min_similarity": float(values.get("match_min_similarity", settings.match_min_similarity)),
         "frame_retention_days": int(values.get("frame_retention_days", settings.frame_retention_days)),
         "unknown_retention_days": int(values.get("unknown_retention_days", settings.unknown_retention_days)),
@@ -169,6 +217,8 @@ def validate(changes: dict[str, Any], group_keys: Iterable[str] | None = None) -
             if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
                 raise InvalidSetting(f"unknown visitors are kept between {low} and {high} days (0 = forever)")
             clean[key] = value
+        elif key == "thing_alerts":
+            clean[key] = _valid_thing_alerts(value)
         else:
             if not isinstance(value, dict):
                 raise InvalidSetting("alert rules are given for each group, known and unknown")
@@ -183,6 +233,45 @@ def validate(changes: dict[str, Any], group_keys: Iterable[str] | None = None) -
                     raise InvalidSetting(f"each alert rule is {', '.join(RULES)} set to true or false")
             clean[key] = {category: dict(rules) for category, rules in value.items()}
     return clean
+
+
+def _valid_thing_alerts(value: Any) -> dict[str, Any]:
+    """``categories``: some flags per category; ``kinds``: all four flags per kind, or null to follow its category."""
+    if not isinstance(value, dict) or set(value) - {"categories", "kinds"}:
+        raise InvalidSetting("the rules of things are given by categories and by kinds")
+    flags_wrong = f"each rule of a thing is {', '.join(THING_FLAGS)} set to true or false"
+    categories = value.get("categories", {})
+    kinds = value.get("kinds", {})
+    if not isinstance(categories, dict) or not isinstance(kinds, dict):
+        raise InvalidSetting("the rules of things are given by categories and by kinds")
+    for category, rules in categories.items():
+        if category not in DEFAULT_THING_ALERTS:
+            raise InvalidSetting(f"there is no category of things called {category}")
+        if not isinstance(rules, dict) or set(rules) - set(THING_FLAGS) or not all(isinstance(f, bool) for f in rules.values()):
+            raise InvalidSetting(flags_wrong)
+    for kind, rules in kinds.items():
+        if kind not in BY_KEY:
+            raise InvalidSetting(f"there is no kind of thing called {kind}")
+        if rules is not None and (not isinstance(rules, dict) or set(rules) != set(THING_FLAGS)
+                                  or not all(isinstance(f, bool) for f in rules.values())):
+            raise InvalidSetting(f"a kind's own rules give all of {', '.join(THING_FLAGS)}, or null to follow its category")
+    return {"categories": {c: dict(r) for c, r in categories.items()},
+            "kinds": {k: dict(r) if r is not None else None for k, r in kinds.items()}}
+
+
+def _merged_thing_alerts(before: Any, change: dict[str, Any]) -> dict[str, Any]:
+    """What was stored, with ``change`` over it: a kind given null follows its category again."""
+    before = before if isinstance(before, dict) else {}
+    categories = dict(before.get("categories") or {})
+    for category, rules in change.get("categories", {}).items():
+        categories[category] = {**DEFAULT_THING_ALERTS[category], **(categories.get(category) or {}), **rules}
+    kinds = dict(before.get("kinds") or {})
+    for kind, rules in change.get("kinds", {}).items():
+        if rules is None:
+            kinds.pop(kind, None)
+        else:
+            kinds[kind] = rules
+    return {"categories": categories, "kinds": kinds}
 
 
 def save(session: Session, changes: dict[str, Any], *, actor: str) -> None:
@@ -204,6 +293,9 @@ def save(session: Session, changes: dict[str, Any], *, actor: str) -> None:
             merged = {c: {**DEFAULT_ALERTS[c], **(before.get(c) or {}), **loose.get(c, {})} for c in LOOSE
                       if c in loose or c in before}
             changes["alerts"] = merged
+    if "thing_alerts" in changes:
+        kept = session.get(AppSetting, "thing_alerts")
+        changes["thing_alerts"] = _merged_thing_alerts(kept.value if kept is not None else None, changes["thing_alerts"])
     for key, value in changes.items():
         row = session.get(AppSetting, key)
         if row is None:
@@ -239,6 +331,17 @@ def effective(settings: AppSettings, open_session: Callable[[], AbstractContextM
     When the database cannot be read, the last values read are used, or else the environment's:
     cameras keep being served while the database is down.
     """
+    values = _cached(open_session)
+    update = {key: values[key] for key in _NUMBERS if key in values}
+    return settings.model_copy(update=update) if update else settings
+
+
+def cached_thing_rules(open_session: Callable[[], AbstractContextManager[Session]]) -> dict[str, dict[str, bool]]:
+    """The rules of things in force, read as ``effective`` reads the settings (at most every few seconds)."""
+    return thing_rules(_cached(open_session))
+
+
+def _cached(open_session: Callable[[], AbstractContextManager[Session]]) -> dict[str, Any]:
     now = time.monotonic()
     with _cache_lock:
         fresh = now - _cache["at"] < CACHE_SECONDS
@@ -251,8 +354,7 @@ def effective(settings: AppSettings, open_session: Callable[[], AbstractContextM
             logger.warning("dashboard settings could not be read; using the last ones", exc_info=True)
         with _cache_lock:
             _cache["at"], _cache["values"] = now, values
-    update = {key: values[key] for key in _NUMBERS if key in values}
-    return settings.model_copy(update=update) if update else settings
+    return values
 
 
 # ---- Groups and the people in them ----
@@ -455,11 +557,28 @@ def categories(
     return sorted((c for c in found if c in rank), key=rank.__getitem__)
 
 
-def decide(found: list[str], rules: dict[str, dict[str, bool]]) -> dict[str, bool]:
-    """Whether a visit in these categories gets a pop-up, a sound, and is sent.
+def decide(
+    found: list[str], rules: dict[str, dict[str, bool]],
+    things: Iterable[dict[str, Any]] = (), thing_rules_: dict[str, dict[str, bool]] | None = None,
+) -> dict[str, bool]:
+    """Whether a visit in these categories, with these things, gets a pop-up, a sound, and is sent.
 
-    A visit with nobody in it (only unclear faces) is sent as before, without a pop-up.
+    Any of its people or its things can ask for each. A visit with nobody and nothing in it (only
+    unclear faces, or things that are ignored) is sent as before, without a pop-up.
     """
-    if not found:
+    watched = [
+        (thing_rules_ or {})[str(t.get("kind"))] for t in things
+        if isinstance(t, dict) and str(t.get("kind")) in (thing_rules_ or {}) and not ignored(t, thing_rules_ or {})
+    ]
+    if not found and not watched:
         return {"popup": False, "sound": False, "send": True}
-    return {rule: any(rules.get(category, {}).get(rule, False) for category in found) for rule in RULES}
+    return {
+        rule: any(rules.get(category, {}).get(rule, False) for category in found) or any(w[rule] for w in watched)
+        for rule in RULES
+    }
+
+
+def alerting_things(things: Iterable[dict[str, Any]], thing_rules_: dict[str, dict[str, bool]], rule: str) -> list[dict[str, Any]]:
+    """The things whose rules ask for ``rule`` (popup, sound or send), in the order given."""
+    return [t for t in things if isinstance(t, dict) and not ignored(t, thing_rules_)
+            and thing_rules_.get(str(t.get("kind")), {}).get(rule, False)]

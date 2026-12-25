@@ -752,6 +752,23 @@ Found while fixing those:
 | GitHub's code scanning: the dashboard's own files were served from a path built from the address asked for | The name was checked against the folder's files before use, so nothing else could be reached, but the path still came from the request | The file is taken from the folder's own listing; the name only picks one | `tests/unit/test_dashboard_page.py` (names that try to leave the folder) |
 | GitHub's code scanning: a ZIP import showed the text of any error from reading a photo, also from libraries | Every `ValueError` was shown as the problem | Only our own messages are shown (`PhotoProblem`, unusable photo, no face); anything else shows *the photo could not be read* and goes to the log | `tests/unit/test_accounts_unit.py` |
 
+### Found while adding animals and things
+
+| Problem | Root cause | Fix | Test |
+| ------- | -------- | --- | ---- |
+| A visit with only a dog in it, or one in which the camera saw nothing the models know, was counted as an unknown visitor: on *Unknown visitors*, and deleted with them after `UNKNOWN_RETENTION_DAYS` | Every visit with no recognised face was `unknown` | A visit with no face at all has the status `no_face`: kept and sent with its photos, not an unknown visitor. A visit with an unclear face stays unknown | `test_a_visit_with_only_a_dog_is_no_unknown_visitor_and_is_found_by_its_kind`, `test_a_visit_in_which_nothing_was_recognised_is_kept_but_not_an_unknown_visit`, `test_a_visit_with_an_unclear_face_and_a_dog_stays_an_unknown_visit` |
+| A parked car or a potted plant would be named in every visit, and could raise every alert | All 80 kinds are kept | Rules per category and per kind; most everyday things are ignored to begin with. An ignored kind is dropped in the worker right after it is found, and from the live view | `tests/unit/test_thing_rules.py`, `test_the_rules_of_things_decide_their_alerts_and_are_kept_with_the_settings` |
+| A staff member (no alerts) with a dog would not have raised the dog's alert | Alerts were decided by the people only | A visit alerts if one of its people or one of its things asks for it; the pop-up says which (`alert_by`) | `test_thing_rules.py` (`decide`) |
+| The button to follow a category read *Like animalskinds (10)*, and kinds were in lower case | The name was read from the row's text, which also holds its *Kinds* button | Each row keeps its name in its data | Checked in a browser |
+| A screen reader read a tag only as *Animals*, not which animal | The tag's label was the category | *Dog: animals* | Checked in a browser |
+| The visit window said *face* for the line of a thing | One hint for every line | *picture* for things | Checked in a browser |
+| The type checker found code that took the saved times of things for granted | Data read back from a visit's JSON was used without checking its shape | Checked before use; a visit without them shows no times | `mypy`, `tests/unit/test_things_on_screen.py` |
+| On a phone, *Settings* was wider than the screen and cut off on the right | A grid column is as wide as its widest content, here a table, unless told otherwise | Columns `minmax(0, 1fr)`; a table scrolls inside its card | Every page measured at 375 pixels: none scrolls sideways |
+| On a phone, *Groups* and *Accounts* made the browser zoom the whole page out | A label for screen readers in a table heading is placed absolutely; with no positioned parent, it was placed against the page, outside the table's scroll box | The scroll box is the label's positioned parent (`position: relative`) | Same measurement |
+| On a phone, Activity's *Last 30 days* was off the side of the screen | Five buttons in one row are wider than a phone | Three a row on narrow screens | Checked in a browser |
+| *Look for these people* in *Check a video* used a photo of somebody else among a person's photos without a word, so that it found that other person too | Each photo was only compared with the video | Each photo is also compared with the other photos of its person; one that looks like none of them is named: *check it is the same person* | `test_a_reference_photo_of_somebody_else_is_pointed_out`, and checked in a browser |
+| Integration tests run beside the running app left test visits and people in its database | The tests and the running worker read the same Kafka topic and wrote to the same database | Tests run on a scratch database and topics of their own, or with the worker stopped ([troubleshooting](troubleshooting.md#tests)) | Documented; the test data was deleted |
+
 ---
 
 ## Summary table
@@ -825,6 +842,11 @@ Found while fixing those:
 | * | Deleting old unknown visitors made cameras 12 s late | Own thread, small batches by new indexes, waits for the cameras |
 | * | People page sent 6 MB | 100 at a time, search on the server |
 | * | Cameras 13 s late after a restart | `pg_prewarm` and the worker's warm-up |
+| 5 | A visit with only a dog counted as an unknown visitor | Status `no_face` |
+| * | A parked car named in every visit | Rules per kind and category; most everyday things ignored to begin with |
+| * | Dashboard wider than a phone | `minmax(0, 1fr)` columns, tables scroll in their card |
+| * | A wrong reference photo used without a word | Compared with the person's other photos, and named |
+| * | Tests wrote into the running app's data | Scratch database and topics, or the worker stopped |
 
 ---
 

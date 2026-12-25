@@ -61,7 +61,7 @@ flowchart LR
 | Edge | Capture JPEG + metadata; call ingestion | ESP32-CAM, HTTPS client |
 | Ingestion API | Auth (JWT when enabled), validate JPEG, write raw frame to object store, publish metadata + `s3_key` to queue, return `202 Accepted` | FastAPI (`fr_ingest`) |
 | Queue | Decouple bursty uploads from ML processing | Kafka, Redpanda |
-| ML worker | Fetch → embed → match → vote → event → notify | Python (`fr_worker`) |
+| ML worker | Fetch → embed faces and find things → match → vote → event → notify | Python (`fr_worker`) |
 | Object store | Raw frames, crops, thumbnails, model artifacts | MinIO (local), S3 (cloud) |
 | PostgreSQL + pgvector | Events, identities, embeddings, notifications, audit, feedback | Postgres 16 + pgvector |
 | Redis | Idempotency, sliding vote windows, cooldowns | Redis 7 |
@@ -70,7 +70,7 @@ flowchart LR
 ### 2.3 Primary data flows
 
 1. **Upload path:** Edge → `POST /ingest/frame` → validate → put object in raw bucket → publish JSON to `frames.incoming` → respond `202` + `request_id`.
-2. **Processing path:** Consumer reads message → fetch object by `s3_key` → embed → pgvector search → record vote in Redis → on consensus insert `events` → dispatch notification → write `audit_log` per stage.
+2. **Processing path:** Consumer reads message → fetch object by `s3_key` → embed faces and find things and animals (YOLOX-s) → pgvector search → record vote in Redis → on consensus insert `events` → dispatch notification → write `audit_log` per stage.
 3. **Improvement path (future):** Owner marks correct/wrong → `feedback` stored → thresholds drive re-embedding or retraining. See [Feedback and retraining (planned)](future/feedback-and-retraining.md).
 
 ### 2.4 Source of truth by concern
@@ -106,7 +106,7 @@ Stages 0–8 implement the full local path from configuration through notificati
 | Audit `stage` | Stage | Behavior |
 | ------------- | ----- | -------- |
 | `stage4.worker` | 4 | Fetch JPEG from MinIO |
-| `stage5.match` | 5 | Embed; pgvector search; `matched` true/false |
+| `stage5.match` | 5 | Embed; pgvector search; `matched` true/false; `things` found |
 | `stage6.voting` | 6 | Redis vote; maybe insert `events` |
 | `stage7.notify` | 7 | One notification per new event (log stub) |
 
@@ -127,6 +127,7 @@ Idempotency: each audit stage skips if a prior `succeeded` row exists for the sa
 | Temporal voting + events | Done |
 | Notification persistence (log channel) | Done |
 | Optional InsightFace real embedder (`EMBEDDING_BACKEND=insightface`) | Done |
+| Things and animals (YOLOX-s, 80 kinds), with alert rules per kind | Done — [how-to](how-to/things-and-animals.md) |
 | ONNX sync from `S3_BUCKET_MODELS`, production push/SMS | Not yet |
 | Feedback API, re-embedding loop, model retraining | Schema only — [planned doc](future/feedback-and-retraining.md) |
 | Multi-identity video (doorbell wake → visit) | Phases 1–4 start (stills, visit_id, tracks, `/ingest/video`) — [multi-identity video](future/multi-identity-video.md) |
@@ -148,6 +149,7 @@ Shared library used by ingestion, worker, Alembic, and CLIs.
 | `db/models.py` | ORM models (all core tables) |
 | `db/metadata.py` | SQLAlchemy naming conventions |
 | `embeddings/` | Embedder, enroll, pgvector search |
+| `detection/` | Things and animals: the YOLOX-s detector, the 80 kinds, their categories and names |
 | `voting/` | Temporal voter, Redis store |
 | `notifications/` | Dispatcher + persist helpers |
 | `enroll.py` | CLI to enroll identities |

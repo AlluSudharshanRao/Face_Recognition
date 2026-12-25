@@ -21,6 +21,7 @@ from fr_core import live_settings
 from fr_core.db.models import (
     Event,
     EventPerson,
+    EventThing,
     Feedback,
     FeedbackType,
     Identity,
@@ -29,7 +30,8 @@ from fr_core.db.models import (
     Notification,
     RecognitionStatus,
 )
-from fr_core.visit.aggregate import times_of_track
+from fr_core.detection.kinds import BY_KEY, CATEGORIES, CATEGORY_NAMES, shown, sort_key
+from fr_core.visit.aggregate import thing_times, times_of_track
 
 ACTOR = "dashboard"
 # Cells starting with these are run as formulas by spreadsheet programs.
@@ -47,6 +49,7 @@ class Filters:
     group: str | None = None  # a group's key: visits of somebody now in that group
     include_hidden: bool = False  # visits of nobody but people of hidden groups too
     source: str | None = None  # one of SOURCES: where the visits come from
+    thing: str | None = None  # visits with things: "any", a category ("animal") or a kind ("dog")
 
 
 SOURCES = ("camera", "photo", "video", "live")
@@ -78,6 +81,8 @@ def _conditions(filters: Filters) -> list[Any]:
         where.append(Event.recognition_status == RecognitionStatus.MATCHED)
     elif filters.who == "strangers":
         where.append(_with_strangers())
+    if filters.thing is not None:
+        where.append(_with_thing(filters.thing))
     if filters.since is not None:
         where.append(Event.observed_at >= aware(filters.since))
     if filters.until is not None:
@@ -104,6 +109,34 @@ def _conditions(filters: Filters) -> list[Any]:
             Feedback.event_id == Event.id, Feedback.feedback_type == FeedbackType.IGNORE,
         ).exists())
     return where
+
+
+def thing_choice(value: str) -> bool:
+    """Whether ``value`` can be asked for: "any", a category or a kind the detector knows."""
+    return value == "any" or value in CATEGORIES or value in BY_KEY
+
+
+def _with_thing(value: str) -> Any:
+    """Events with things in them, from the rows the database keeps (migration 0015)."""
+    rows = select(EventThing.event_id).where(EventThing.event_id == Event.id).correlate(Event)
+    if value in CATEGORIES:
+        rows = rows.where(EventThing.category == value)
+    elif value != "any":
+        rows = rows.where(EventThing.kind == value)
+    return rows.exists()
+
+
+def things_seen(session: Session) -> list[dict[str, Any]]:
+    """Each kind of thing seen so far, in how many visits, by category: for Activity's filter."""
+    counts = session.execute(
+        select(EventThing.kind, EventThing.category, func.count()).group_by(EventThing.kind, EventThing.category)
+    ).all()
+    found = [shown({"kind": kind, "category": category}) | {"visits": int(visits)} for kind, category, visits in counts]
+    return sorted(found, key=lambda row: sort_key(row["kind"]))
+
+
+def thing_categories() -> list[dict[str, str]]:
+    return [{"category": key, "name": CATEGORY_NAMES[key]} for key in CATEGORIES]
 
 
 def _from_source(source: str) -> Any:
@@ -168,6 +201,13 @@ def _people(event: Event, name: str | None, rejected: set[str]) -> list[dict[str
     return people
 
 
+def _things(meta: dict[str, Any]) -> list[dict[str, Any]]:
+    """The kinds in an event, animals first: a tag each, such as "dog ×2"."""
+    things = [t for t in meta.get("things") or [] if isinstance(t, dict) and t.get("kind")]
+    return [shown({"kind": t["kind"], "category": t.get("category"), "most_at_once": int(t.get("most_at_once") or 1)})
+            for t in sorted(things, key=lambda t: sort_key(str(t["kind"])))]
+
+
 def _strangers(event: Event) -> int:
     meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
     if meta.get("visit_id"):
@@ -207,6 +247,7 @@ def _row(event: Event, name: str | None, correction: dict[str, Any] | None) -> d
         "unclear": int(meta.get("unclear_face_sightings") or 0),
         "possible": [p.get("display_name") for p in meta.get("possible_identities") or [] if isinstance(p, dict)],
         "summary": meta.get("summary"),
+        "things": _things(meta),
         "has_photo": bool(event.raw_s3_key),
         "ignored": bool((correction or {}).get("ignored")),
         # Kept for the older table: the first person, or None.
@@ -248,7 +289,8 @@ def get_event(session: Session, event_id: uuid.UUID) -> tuple[Event, dict[str, A
         return None
     event, name = row
     found = with_groups(session, [_row(event, name, _corrections(session, [event.id]).get(event.id))])[0]
-    return event, {**found, "seen": seen_in_visit(event)}
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    return event, {**found, "seen": seen_in_visit(event), "things_seen": thing_times(meta) if meta.get("visit_id") else []}
 
 
 def seen_in_visit(event: Event) -> list[dict[str, Any]]:
@@ -498,8 +540,9 @@ def alerts(session: Session, since: datetime, *, limit: int = 50) -> list[dict[s
     pop-up rules are read now, so a change applies to the alerts still to be shown.
     """
     rules, urgency = live_settings.rules_now(session)
+    thing_rules = live_settings.thing_rules(live_settings.stored(session))
     wanted = [category for category in urgency if rules[category]["popup"]]
-    if not wanted:
+    if not wanted and not any(r["popup"] and not r["ignore"] for r in thing_rules.values()):
         return []
     rows = session.execute(
         select(Event, Identity.display_name)
@@ -516,9 +559,12 @@ def alerts(session: Session, since: datetime, *, limit: int = 50) -> list[dict[s
         row = _row(event, name, corrections.get(event.id))
         people = [p["identity_id"] for p in row["people"] if not p["rejected"]]
         kinds = recorded.get(event.id) or live_settings.categories(people, groups, bool(row["strangers"]), urgency)
-        decision = live_settings.decide(kinds, rules)
+        decision = live_settings.decide(kinds, rules, row["things"], thing_rules)
         if decision["popup"]:
-            found.append({**row, "categories": kinds, "sound": decision["sound"], "saved_at": event.created_at.isoformat()})
+            by_people = any(rules.get(category, {}).get("popup") for category in kinds)
+            found.append({**row, "categories": kinds, "sound": decision["sound"], "saved_at": event.created_at.isoformat(),
+                          "alert_by": "people" if by_people else "things",
+                          "thing_alerts": live_settings.alerting_things(row["things"], thing_rules, "popup")})
         if len(found) == limit:
             break
     return with_groups(session, found)
@@ -564,7 +610,8 @@ def _cell(value: Any) -> Any:
 def as_csv(rows: list[dict[str, Any]]) -> str:
     out = io.StringIO()
     writer = csv.writer(out)
-    writer.writerow(["time", "camera", "recognised", "best score", "strangers", "marked wrong", "event id"])
+    # New columns go at the end, so that sheets made from older downloads still line up.
+    writer.writerow(["time", "camera", "recognised", "best score", "strangers", "marked wrong", "event id", "animals and things"])
     for row in rows:
         right = [p for p in row["people"] if not p["rejected"]]
         scores = [p["similarity"] for p in right if isinstance(p.get("similarity"), (int, float))]
@@ -572,5 +619,7 @@ def as_csv(rows: list[dict[str, Any]]) -> str:
             row["observed_at"], row["camera_name"], "; ".join(p["display_name"] or "" for p in right),
             f"{max(scores):.2f}" if scores else "", row["strangers"],
             "; ".join(p["display_name"] or "" for p in row["people"] if p["rejected"]), row["event_id"],
+            "; ".join(f"{t['name']} x{t['most_at_once']}" if t.get("most_at_once", 1) > 1 else t["name"]
+                      for t in row.get("things") or []),
         )])
     return out.getvalue()

@@ -89,6 +89,14 @@ The top-level person is the largest **recognised** face.
 
 `vote_result` values (per-frame path): `pending`, `commit_match`, `commit_unknown`, `cooldown`, `no_face`.
 
+### `stage6.things` — Things reported from a photo without a visit
+
+Written only when the photo led to a report of things or animals (see [Things and animals](../how-to/things-and-animals.md)). The `stage5.match` row of every photo lists what was found in it, as `things`.
+
+```json
+{ "event_id": "...", "event_created": true, "kinds": ["dog", "car"] }
+```
+
 When `visit_id` is set, the same audit stage records visit aggregation instead of temporal votes:
 
 | `vote_result` | Meaning |

@@ -10,6 +10,7 @@ from typing import Any, Protocol
 
 import redis
 
+from fr_core.detection.kinds import phrase, shown, sort_key
 from fr_core.embeddings.similarity import best_cosine
 from fr_core.settings import AppSettings
 
@@ -80,6 +81,7 @@ class VisitAggregate:
     max_unknowns_in_one_frame: int = 0
     unclear_face_sightings: int = 0
     face_frames: int = 0  # frames with at least one readable face
+    things: dict[str, dict[str, Any]] = field(default_factory=dict)  # by kind: see ``_record_things``
     min_matches: int = 1
     finalized: bool = False
     partition: int | None = None
@@ -107,6 +109,7 @@ class VisitAggregate:
             "max_unknowns_in_one_frame": self.max_unknowns_in_one_frame,
             "unclear_face_sightings": self.unclear_face_sightings,
             "face_frames": self.face_frames,
+            "things": dict(self.things),
             "min_matches": self.min_matches,
             "finalized": self.finalized,
             "partition": self.partition,
@@ -131,6 +134,7 @@ class VisitAggregate:
             max_unknowns_in_one_frame=int(data.get("max_unknowns_in_one_frame") or 0),
             unclear_face_sightings=int(data.get("unclear_face_sightings") or 0),
             face_frames=int(data.get("face_frames", data.get("frame_count")) or 0),
+            things=dict(data.get("things") or {}),
             min_matches=int(data.get("min_matches") or 1),
             finalized=bool(data.get("finalized")),
             partition=data.get("partition"),
@@ -359,6 +363,7 @@ def record_frame_faces(
     timestamp_ms: int,
     faces: list[dict[str, Any]],
     ttl_seconds: int,
+    things: list[dict[str, Any]] | None = None,
     iou_threshold: float = 0.25,
     emb_threshold: float = 0.40,
     idle_seconds: int = 60,
@@ -366,7 +371,7 @@ def record_frame_faces(
     min_matches: int = 1,
     partition: int | None = None,
 ) -> VisitAggregate:
-    """Merge one frame's face match rows into the visit aggregate (with tracking)."""
+    """Merge one frame's face match rows, and the things in it, into the visit aggregate (with tracking)."""
     visit_id = visit_id.strip()
     agg = store.load(device_id, visit_id)
     if agg is not None and agg.finalized and request_id not in agg.request_ids:
@@ -423,14 +428,35 @@ def record_frame_faces(
     agg.face_frames += any(_is_readable(face) for face in faces)
     agg.unknown_face_sightings += unknown_in_frame
     agg.max_unknowns_in_one_frame = max(agg.max_unknowns_in_one_frame, unknown_in_frame)
+    _record_things(agg, things or [], timestamp_ms=timestamp_ms, frame=frame)
     store.save(agg, ttl_seconds=max(ttl_seconds, OPEN_VISIT_TTL_SECONDS))
     return agg
+
+
+def _record_things(agg: VisitAggregate, things: list[dict[str, Any]], *, timestamp_ms: int, frame: int) -> None:
+    """Each kind of thing in the visit: how many were in one frame at most, its surest sighting, and in
+    ``seen`` every frame it was in, as [time, frame, how many, surest, its box]."""
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for thing in things:
+        by_kind.setdefault(str(thing["kind"]), []).append(thing)
+    for kind, found in by_kind.items():
+        best = max(found, key=lambda t: float(t["confidence"]))
+        confidence = round(float(best["confidence"]), 3)
+        entry = agg.things.setdefault(kind, {
+            "kind": kind, "category": best["category"], "most_at_once": 0, "frames": 0,
+            "best_confidence": 0.0, "best_frame": frame, "best_bbox": [], "seen": [],
+        })
+        entry["frames"] += 1
+        entry["most_at_once"] = max(entry["most_at_once"], len(found))
+        if confidence > entry["best_confidence"]:
+            entry.update(best_confidence=confidence, best_frame=frame, best_bbox=list(best["bbox"]))
+        entry["seen"].append([timestamp_ms, frame, len(found), confidence, list(best["bbox"])])
 
 
 def mark_finalized(store: VisitStore, aggregate: VisitAggregate, *, ttl_seconds: int) -> VisitAggregate:
     aggregate.finalized = True
     # Only needed until the event is saved, and no names or faces should be kept without need.
-    aggregate.tracks, aggregate.identities = {}, {}
+    aggregate.tracks, aggregate.identities, aggregate.things = {}, {}, {}
     store.save(aggregate, ttl_seconds=ttl_seconds)
     return aggregate
 
@@ -530,14 +556,7 @@ def appearances(
             }
             for row in rows
         ]
-        stretches: list[dict[str, Any]] = []
-        for one in seen:
-            last = stretches[-1] if stretches else None
-            if last is not None and one["frame"] - last["last_frame"] <= _SAME_STRETCH_MAX_FRAMES:
-                last.update(end_ms=one["offset_ms"], last_frame=one["frame"], frames=last["frames"] + 1)
-            else:
-                stretches.append({"start_ms": one["offset_ms"], "end_ms": one["offset_ms"],
-                                  "first_frame": one["frame"], "last_frame": one["frame"], "frames": 1})
+        stretches = _stretches(seen)
         found.append({
             "track_id": track.get("track_id"),
             "identity_id": track.get("identity_id"),
@@ -547,6 +566,67 @@ def appearances(
             "last_ms": seen[-1]["offset_ms"],
             "segments": stretches,
             "sightings": seen,
+        })
+    return found
+
+
+def _stretches(seen: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sightings a few frames apart at most, as one time on screen each."""
+    stretches: list[dict[str, Any]] = []
+    for one in seen:
+        last = stretches[-1] if stretches else None
+        if last is not None and one["frame"] - last["last_frame"] <= _SAME_STRETCH_MAX_FRAMES:
+            last.update(end_ms=one["offset_ms"], last_frame=one["frame"], frames=last["frames"] + 1)
+        else:
+            stretches.append({"start_ms": one["offset_ms"], "end_ms": one["offset_ms"],
+                              "first_frame": one["frame"], "last_frame": one["frame"], "frames": 1})
+    return stretches
+
+
+def thing_times(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """When each kind of thing of a visit was on screen, as ``times_of_track`` for a person; animals first.
+
+    Times count from the visit's first frame, so for a video they are times into the clip. Each time on
+    screen has ``best``: its surest sighting, with how many there were in that frame.
+    """
+    things = [t for t in metadata.get("things") or [] if isinstance(t, dict) and t.get("kind")]
+    sightings = metadata.get("thing_sightings") or {}
+    if not isinstance(sightings, dict):
+        return []
+    rows_at = [int(r[0]) for rows in sightings.values() if isinstance(rows, list) for r in rows if r]
+    start = metadata.get("first_ts_ms")
+    if start is None:
+        start = min(rows_at, default=0)
+    found = []
+    for thing in sorted(things, key=lambda t: sort_key(str(t["kind"]))):
+        rows = sorted((r for r in sightings.get(str(thing["kind"])) or [] if isinstance(r, list) and len(r) >= 2),
+                      key=lambda r: r[1])
+        if not rows:
+            continue
+        seen: list[dict[str, Any]] = [
+            {
+                "offset_ms": max(0, int(row[0]) - int(start)),
+                "timestamp_ms": int(row[0]),
+                "frame": int(row[1]),
+                "count": int(row[2]) if len(row) > 2 else 1,
+                "confidence": row[3] if len(row) > 3 else None,
+                "bbox": list(row[4]) if len(row) > 4 and row[4] else [],
+            }
+            for row in rows
+        ]
+        segments = []
+        for segment in _stretches(seen):
+            within = [s for s in seen if segment["first_frame"] <= s["frame"] <= segment["last_frame"]]
+            best = max(within, key=lambda s: float(s["confidence"] or 0))
+            segments.append({**segment, "best": best, "most_at_once": max(int(s["count"]) for s in within)})
+        found.append({
+            **shown({key: thing.get(key) for key in ("kind", "category", "most_at_once")}),
+            "first_ms": seen[0]["offset_ms"],
+            "last_ms": seen[-1]["offset_ms"],
+            "frames": len(seen),
+            "visit_frames": metadata.get("frame_count"),
+            "segments": segments,
+            "sightings": seen,  # one box a frame: the surest of that kind
         })
     return found
 
@@ -581,6 +661,20 @@ def times_of_track(metadata: dict[str, Any], track_id: str | None) -> dict[str, 
     return None
 
 
+def things_for_event(aggregate: VisitAggregate) -> list[dict[str, Any]]:
+    """The kinds of things in a visit, animals first, without each sighting (see ``thing_sightings``)."""
+    return [
+        {key: value for key, value in entry.items() if key != "seen"}
+        | {"first_ts_ms": entry["seen"][0][0], "last_ts_ms": entry["seen"][-1][0]}
+        for entry in sorted(aggregate.things.values(), key=lambda e: sort_key(e["kind"]))
+        if entry.get("seen")
+    ]
+
+
+def thing_sightings(aggregate: VisitAggregate) -> dict[str, list[list[Any]]]:
+    return {kind: list(entry.get("seen") or []) for kind, entry in aggregate.things.items()}
+
+
 def unknown_track_count(aggregate: VisitAggregate) -> int:
     """Distinct people without a confirmed name."""
     return sum(1 for row in tracks_for_event(aggregate) if not row["confirmed"])
@@ -594,6 +688,7 @@ def visit_summary(aggregate: VisitAggregate) -> str:
             "possible_identities": possible_identities(aggregate),
             "unknown_track_count": unknown_track_count(aggregate),
             "unclear_face_sightings": aggregate.unclear_face_sightings,
+            "things": things_for_event(aggregate),
         },
     )
 
@@ -611,7 +706,19 @@ def summary_text(camera_name: str | None, visit: dict[str, Any]) -> str:
     if unknown:
         possible = ", ".join(name(e) for e in visit.get("possible_identities") or [])
         parts.append(f"{unknown} unknown{'' if unknown == 1 else 's'}" + (f" (possibly {possible})" if possible else ""))
+    things = _things_text(visit.get("things") or [])
     if not parts:
+        if things:
+            unclear = " (and somebody, face not clear enough)" if visit.get("unclear_face_sightings") else ""
+            return f"{things[0].upper()}{things[1:]} at {camera_name}{unclear}"
         what = "somebody, face not clear enough" if visit.get("unclear_face_sightings") else "no faces"
         return f"Visit at {camera_name} ({what})"
-    return f"{' and '.join(parts)} at {camera_name}"
+    return f"{' and '.join(parts)}{f' with {things}' if things else ''} at {camera_name}"
+
+
+def _things_text(things: list[dict[str, Any]]) -> str:
+    """"a dog", "a dog and 2 cars", "a dog, 2 cars, a bicycle +1 more"."""
+    named = [phrase(str(t["kind"]), int(t.get("most_at_once") or 1)) for t in things if t.get("kind")]
+    if len(named) > 3:
+        return f"{', '.join(named[:3])} +{len(named) - 3} more"
+    return " and ".join([", ".join(named[:-1]), named[-1]] if len(named) > 2 else named)
