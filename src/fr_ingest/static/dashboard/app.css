@@ -186,7 +186,7 @@ a { color: var(--accent); }
 .nav-item .badge { margin-left: auto; }
 .scrim { display: none; }
 
-.content { padding: 1.9rem 2.4rem 3.5rem; max-width: 1280px; width: 100%; }
+.content { padding: 1.9rem 2.4rem 3.5rem; width: 100%; min-width: 0; }
 .page-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 0.8rem 1.5rem; margin-bottom: 1.4rem; }
 .page-title { font-size: 1.75rem; font-weight: 500; letter-spacing: -0.012em; line-height: 1.2; }
 .page-sub { color: var(--muted); margin: 0.3rem 0 0; max-width: 62ch; }
@@ -594,10 +594,11 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(2px); }
 .event-text .muted { font-size: 0.82rem; }
 
 /* Chips: what a person or a visit is, always in the same colour. */
-.chips { display: flex; flex-wrap: wrap; gap: 0.3rem; }
+.chips { display: flex; flex-wrap: wrap; gap: 0.3rem; min-width: 0; }
+.chips .chip { white-space: normal; }
 .chip {
   --tone: var(--muted);
-  display: inline-flex; align-items: center; white-space: nowrap;
+  display: inline-flex; align-items: center; white-space: nowrap; max-width: 100%;
   padding: 0.06rem 0.5rem; border-radius: 6px; font-size: 0.78rem; font-weight: 500;
   color: var(--tone); border: 1px solid color-mix(in srgb, var(--tone) 32%, transparent);
   background: color-mix(in srgb, var(--tone) 11%, transparent);
@@ -771,9 +772,10 @@ table.access tr.refused td:nth-child(4) { color: var(--blocked); }
   #app { grid-template-columns: minmax(0, 1fr); }
   #sidebar {
     position: fixed; z-index: 40; left: 0; top: 58px; bottom: 0; height: auto; width: 264px;
-    transform: translateX(-102%); transition: transform 0.2s ease; box-shadow: 20px 0 50px rgb(0 0 0 / 0.35);
+    transform: translateX(-102%); visibility: hidden;
+    transition: transform 0.2s ease, visibility 0.2s, box-shadow 0.2s;
   }
-  body.nav-open #sidebar { transform: none; }
+  body.nav-open #sidebar { transform: none; visibility: visible; box-shadow: 20px 0 50px rgb(0 0 0 / 0.35); }
   body.nav-open .scrim { display: block; position: fixed; inset: 58px 0 0; z-index: 35; background: var(--scrim); }
   .content { padding: 1.25rem 1rem 3rem; }
   .page-title { font-size: 1.45rem; }
