@@ -131,8 +131,18 @@ def _row_counts(connection: psycopg.Connection) -> dict[str, int]:
     }
 
 
-def _is_empty(counts: dict[str, int]) -> bool:
-    return not any(count for table, count in counts.items() if table != "alembic_version")
+# Rows that every new database has: the migrations' version, and the built-in groups (migration 0014).
+_BUILT_IN_GROUPS = ["blocked", "vip", "staff"]
+
+
+def _is_empty(connection: psycopg.Connection) -> bool:
+    """Whether nothing was ever saved here, as in a new installation or one whose disk was lost."""
+    counts = _row_counts(connection)
+    counts.pop("alembic_version", None)
+    if counts.get("person_groups"):
+        row = connection.execute("SELECT count(*) FROM person_groups WHERE key <> ALL(%s)", (_BUILT_IN_GROUPS,)).fetchone()
+        counts["person_groups"] = row[0] if row else 0
+    return not any(counts.values())
 
 
 def _dump(store: Store, target: Path) -> dict[str, int]:
@@ -186,7 +196,7 @@ def make_backup(store: Store) -> Path:
     """Write a backup, restore it into a scratch database to prove it, then delete old ones."""
     with _only_one(store) as server:
         with _connect(store.url) as live:
-            is_empty = _is_empty(_row_counts(live))
+            is_empty = _is_empty(live)
         if is_empty and store.backups():
             # Otherwise "latest" would be a backup of nothing, right after the database was lost.
             raise BackupError("the database is empty although there are backups; restore one of them first")
@@ -316,7 +326,7 @@ def _keep_current(store: Store, server: psycopg.Connection) -> None:
     if not _exists(server, store.live):
         return
     with _connect(store.url) as live:
-        if _is_empty(_row_counts(live)):
+        if _is_empty(live):
             return  # a new installation
     try:
         kept = _write_proven(store, server)
