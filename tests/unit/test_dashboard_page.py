@@ -283,14 +283,17 @@ def test_wrong_filters_are_refused() -> None:
 @pytest.mark.unit
 def test_wrong_settings_and_groups_are_refused_before_anything_is_saved() -> None:
     client = _Setup().client
-    for body in ({"match_min_similarity": 2}, {"frame_retention_days": -3}, {"alerts": {"boss": {}}}, {"x": 1}):
+    for body in ({"match_min_similarity": 2}, {"frame_retention_days": -3}, {"alerts": {"Boss!": {}}}, {"x": 1}):
         answer = client.put("/dashboard/api/settings", headers=ADMIN, json=body)
         assert answer.status_code == 422, body
     assert "between" in client.put("/dashboard/api/settings", headers=ADMIN, json={"match_min_similarity": 2}).text
     person = "6f1c1a44-3f0b-4b39-9d55-3f0b4b399d55"
-    assert client.put(f"/dashboard/api/people/{person}/group", headers=ADMIN, json={"group": "boss"}).status_code == 422
+    assert client.put(f"/dashboard/api/people/{person}/group", headers=ADMIN, json={"group": "Boss!"}).status_code == 422
     assert client.get("/dashboard/api/alerts?since=yesterday", headers=ADMIN).status_code == 422
-    assert client.get("/dashboard/api/events?group=boss", headers=ADMIN).status_code == 422
+    assert client.get("/dashboard/api/events?group=Boss!", headers=ADMIN).status_code == 422
+    assert client.put(f"/dashboard/api/people/{person}/groups", headers=ADMIN, json={"groups": ["ok", "Boss!"]}).status_code == 422
+    assert client.patch("/dashboard/api/groups/Boss!", headers=ADMIN, json={"name": "x"}).status_code == 422
+    assert client.put(f"/dashboard/api/people/{person}/groups", headers=ADMIN, json={"groups": ["g"] * 51}).status_code == 422
 
 
 @pytest.mark.unit
@@ -312,3 +315,95 @@ def test_open_home_pages_share_one_overview_for_ten_seconds(monkeypatch: pytest.
     assert ask("2026-12-21T18:30:00Z")["n"] == 2  # another midnight is counted for itself
     clock["now"] += dashboard.OVERVIEW_SECONDS + 0.1
     assert ask()["n"] == 3  # after 10 s it is counted again
+
+
+@pytest.mark.unit
+def test_the_frames_of_a_visit_are_found_where_the_worker_fetched_them() -> None:
+    from fr_ingest.results import STAGE_FETCH
+    from fr_worker.worker import STAGE_FETCH as WORKERS
+
+    assert STAGE_FETCH == WORKERS
+
+
+@pytest.mark.unit
+def test_a_face_is_cut_out_of_its_frame_with_some_room_around_it() -> None:
+    cv2 = pytest.importorskip("cv2")
+    import numpy as np
+
+    from fr_ingest.dashboard import _face_of
+
+    picture = np.zeros((400, 600, 3), np.uint8)
+    ok, jpeg = cv2.imencode(".jpg", picture)
+    assert ok
+    face = cv2.imdecode(np.frombuffer(_face_of(jpeg.tobytes(), [100, 100, 200, 200]), np.uint8), cv2.IMREAD_COLOR)
+    assert face.shape[:2] == (180, 180)  # 100 pixels and 40 on each side
+    edge = cv2.imdecode(np.frombuffer(_face_of(jpeg.tobytes(), [0, 0, 50, 50]), np.uint8), cv2.IMREAD_COLOR)
+    assert edge.shape[:2] == (70, 70)  # not beyond the picture
+    big = cv2.imdecode(np.frombuffer(_face_of(jpeg.tobytes(), [200, 100, 400, 300]), np.uint8), cv2.IMREAD_COLOR)
+    assert big.shape[:2] == (240, 240)  # 200 pixels and 80 on each side, made smaller
+    outside = cv2.imdecode(np.frombuffer(_face_of(jpeg.tobytes(), [700, 500, 800, 600]), np.uint8), cv2.IMREAD_COLOR)
+    assert outside.shape[:2] == (320, 480)  # a box off the picture: the whole frame, smaller
+    assert _face_of(b"not a photo", [0, 0, 10, 10]) == b"not a photo"
+
+
+@pytest.mark.unit
+def test_a_search_that_found_nothing_looks_up_no_times() -> None:
+    from fr_ingest.dashboard_people import _visit_times
+
+    assert _visit_times(None, []) == {}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("photos", "labels", "problem"),
+    [
+        (21, ["A"] * 21, "at most 20 photos"),
+        (2, ["A"], "one label for each photo"),
+        (1, ["   "], "each label is 1 to 100 characters"),
+        (1, ["x" * 101], "each label is 1 to 100 characters"),
+    ],
+)
+def test_photos_to_look_for_are_checked_before_anything_is_compared(photos: int, labels: list[str], problem: str) -> None:
+    setup = _Setup()
+    answer = setup.client.post(
+        "/dashboard/api/events/00000000-0000-0000-0000-000000000001/compare", headers=ADMIN,
+        files=[("photos", (f"{i}.jpg", JPEG, "image/jpeg")) for i in range(photos)], data={"labels": labels},
+    )
+    assert answer.status_code == 422 and problem in answer.text
+
+
+@pytest.mark.unit
+def test_a_file_that_is_not_a_photo_is_named_in_the_answer() -> None:
+    setup = _Setup()
+    answer = setup.client.post(
+        "/dashboard/api/events/00000000-0000-0000-0000-000000000001/compare", headers=ADMIN,
+        files=[("photos", ("notes.jpg", b"not a photo", "image/jpeg"))], data={"labels": ["Asha"]},
+    )
+    assert answer.status_code == 415 and "notes.jpg" in answer.text
+
+
+@pytest.mark.unit
+def test_people_of_hidden_groups_are_left_out_of_the_live_view(monkeypatch: pytest.MonkeyPatch) -> None:
+    import contextlib
+
+    from fr_core import live_settings
+    from fr_ingest import dashboard
+
+    rows = [{"bbox": [0, 0, 9, 9], "matched": True, "identity_id": "shown"},
+            {"bbox": [10, 0, 19, 9], "matched": True, "identity_id": "hidden"},
+            {"bbox": [20, 0, 29, 9], "matched": False}]
+    monkeypatch.setattr(dashboard, "_faces_in", lambda photo, settings: ([object()] * 3, "m"))
+    monkeypatch.setattr(dashboard, "match_faces", lambda session, faces, **kw: [dict(r) for r in rows])
+    monkeypatch.setattr(dashboard, "session_scope", contextlib.nullcontext)
+    monkeypatch.setattr(live_settings, "hidden_people", lambda session: {"hidden"})
+    answer = dashboard._recognise(JPEG, _settings())
+    assert [face.get("identity_id") for face in answer["faces"]] == ["shown", None]  # strangers still shown
+
+
+@pytest.mark.unit
+def test_a_group_of_one_person_is_given_by_its_key() -> None:
+    client = _Setup().client
+    person = "00000000-0000-0000-0000-000000000001"
+    for method in ("PUT", "DELETE"):
+        answer = client.request(method, f"/dashboard/api/people/{person}/groups/Not%20a%20key", headers=ADMIN)
+        assert answer.status_code == 422, answer.text

@@ -15,8 +15,54 @@ const LIVE_STALE_MS = 1500;
 // New alerts are asked for this often; the server's answer says up to when it looked.
 const ALERT_POLL_MS = 4000;
 const SOUND_KEY = "fr-alert-sound";
-const GROUP_NAMES = { blocked: "Blocked", vip: "VIP", staff: "Staff" };
-const CATEGORY_NAMES = { blocked: "Blocked person", vip: "VIP", staff: "Staff", known: "Known person", unknown: "Unknown person" };
+// The groups are named on the Settings page; these three are there to begin with, and keep their colours.
+const BUILT_IN_GROUPS = ["blocked", "vip", "staff"];
+const NO_GROUP = "_none";  // the People list's choice of people in no group: never a group's key
+let groupList = [];  // every group, the most urgent first, as /dashboard/api/groups gives them
+
+function groupOf(key) {
+  return groupList.find((group) => group.key === key);
+}
+function groupName(key) {
+  return groupOf(key)?.name || "A deleted group";
+}
+function categoryName(key) {
+  if (key === "known") return "Known person";
+  if (key === "unknown") return "Unknown person";
+  if (key === "blocked") return `${groupName(key)} person`;
+  return groupName(key);
+}
+function groupClass(key) {
+  return BUILT_IN_GROUPS.includes(key) ? key : "custom";
+}
+function groupChip(key) {
+  const hidden = groupOf(key)?.hidden;
+  return el("span", { class: `chip group ${groupClass(key)}${hidden ? " hidden" : ""}`, title: hidden ? "A hidden group" : "" },
+    groupName(key));
+}
+function personGroups(person) {
+  return person.groups || (person.group ? [person.group] : []);
+}
+
+async function loadGroups() {
+  groupList = await api("/dashboard/api/groups");
+  fillGroupChoices();
+}
+
+// The lists to choose a group from: Activity's filter and the ZIP import.
+function fillGroupChoices() {
+  for (const [id, first, last] of [["filter-group", "Any group"], ["import-group", "No group"],
+    ["people-group", "All groups", [NO_GROUP, "In no group"]]]) {
+    const select = $(id);
+    const before = select.value;
+    select.replaceChildren(el("option", { value: "" }, first),
+      ...groupList.map((group) => el("option", { value: group.key }, group.name + (group.hidden ? " (hidden)" : ""))),
+      ...(last ? [el("option", { value: last[0] }, last[1])] : []));
+    select.value = groupList.some((group) => group.key === before) || (last && before === last[0]) ? before : "";
+  }
+  $("filter-hidden-box").hidden = !groupList.some((group) => group.hidden);
+  if ($("filter-hidden-box").hidden) $("filter-hidden").checked = false;
+}
 
 const $ = (id) => document.getElementById(id);
 
@@ -132,6 +178,7 @@ function showForRole() {
   document.body.classList.toggle("can-admin", can("admin"));
   $("account-name").textContent = me ? me.display_name : "";
   $("account-role").textContent = me ? ROLE_NAMES[me.role] : "";
+  $("account-initials").textContent = me ? initials(me.display_name) : "";
   for (const input of $("settings-form").querySelectorAll("input")) input.disabled = !can("admin");
 }
 
@@ -140,7 +187,8 @@ function signedOut(message = "") {
   stopAlerts();
   me = null;
   for (const dialog of document.querySelectorAll("dialog[open]")) dialog.close();
-  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = true;
+  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = $("menu-toggle").hidden = true;
+  showNav(false);
   sessionStorage.removeItem(TOKEN_KEY);
   $("app").hidden = $("new-password").hidden = true;
   $("sign-out").hidden = true;
@@ -161,12 +209,16 @@ async function start() {
   if (me.must_change_password) return askNewPassword();
   $("sign-in").hidden = $("new-password").hidden = true;
   $("app").hidden = false;
-  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = false;
+  $("alerts-open").hidden = $("sound-toggle").hidden = $("account-open").hidden = $("menu-toggle").hidden = false;
   showForRole();
   showSoundSetting();
+  try {
+    await loadGroups();
+  } catch { /* the names of groups are shown once they can be read */ }
   startAlerts();
-  const tab = document.querySelector(`nav [data-tab="${currentTab}"]`);
-  openTab(tab && tab.offsetParent !== null ? currentTab : "home");
+  // A page this role cannot see is not opened again after signing in as somebody else.
+  const tab = document.querySelector(`#sidebar [data-tab="${currentTab}"]`);
+  openTab(tab && getComputedStyle(tab).display !== "none" ? currentTab : "home");
 }
 
 $("account-form").addEventListener("submit", async (event) => {
@@ -243,6 +295,7 @@ $("account-open").addEventListener("click", () => {
   $("account-username").textContent = me.via === "account" ? me.username : "None: signed in with the access key";
   $("account-role-name").textContent = ROLE_NAMES[me.role];
   $("account-password").hidden = me.via !== "account";
+  for (const radio of $("theme-choice").querySelectorAll("input")) radio.checked = radio.value === themeChoice();
   $("account-dialog").showModal();
 });
 $("account-close").addEventListener("click", () => $("account-dialog").close());
@@ -275,23 +328,71 @@ let currentTab = "home";
 
 function openTab(name) {
   currentTab = name;
-  for (const tab of document.querySelectorAll("nav [role=tab]")) {
-    tab.setAttribute("aria-selected", String(tab.dataset.tab === name));
+  for (const tab of document.querySelectorAll("#sidebar [data-tab]")) {
+    if (tab.dataset.tab === name) tab.setAttribute("aria-current", "page");
+    else tab.removeAttribute("aria-current");
     $("tab-" + tab.dataset.tab).hidden = tab.dataset.tab !== name;
   }
+  showNav(false);
+  window.scrollTo({ top: 0 });
   if (name !== "live") stopLive();
   if (name === "home") loadHome();
-  if (name === "people") loadPeople();
-  if (name === "history") loadHistory();
+  // Groups may have been changed by somebody else meanwhile.
+  if (name === "people") loadGroups().catch(() => {}).finally(() => loadPeople());
+  if (name === "history") loadGroups().catch(() => {}).finally(() => refreshActivity());
   if (name === "strangers") loadStrangers();
-  if (name === "settings") loadSettings();
+  if (name === "settings" || name === "groups") loadSettings();
   if (name === "users") loadUsers();
   if (name === "access") loadAccess();
 }
 
-for (const tab of document.querySelectorAll("nav [role=tab]")) {
+for (const tab of document.querySelectorAll("#sidebar [data-tab]")) {
   tab.addEventListener("click", () => openTab(tab.dataset.tab));
 }
+$("nav-alerts").addEventListener("click", () => { showNav(false); $("alerts-open").click(); });
+
+// On a narrow screen the pages are in a list that slides in from the menu button.
+function showNav(open) {
+  document.body.classList.toggle("nav-open", open);
+  $("menu-toggle").setAttribute("aria-expanded", String(open));
+  $("scrim").hidden = !open;
+}
+$("menu-toggle").addEventListener("click", () => showNav(!document.body.classList.contains("nav-open")));
+$("scrim").addEventListener("click", () => showNav(false));
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape") return;
+  if (document.body.classList.contains("nav-open")) showNav(false);
+  for (const open of document.querySelectorAll("details.row-menu[open], details.group-picker[open]")) open.open = false;
+});
+
+// ---- Light and dark ----
+
+const THEME_KEY = "fr-theme";
+const THEME_NAMES = { system: "Match computer", light: "Light", dark: "Dark" };
+const darkComputer = window.matchMedia("(prefers-color-scheme: dark)");
+
+function themeChoice() {
+  const chosen = document.documentElement.dataset.themeChoice;
+  return chosen in THEME_NAMES ? chosen : "system";
+}
+
+function useTheme(chosen) {
+  const root = document.documentElement;
+  root.dataset.themeChoice = chosen;
+  root.dataset.theme = chosen === "dark" || (chosen === "system" && darkComputer.matches) ? "dark" : "light";
+  try { localStorage.setItem(THEME_KEY, chosen); } catch { /* kept until the page closes */ }
+  $("theme-label").textContent = THEME_NAMES[chosen];
+  $("theme-toggle").title = `Appearance: ${THEME_NAMES[chosen]}. Click to change.`;
+  if (lastHours.length && !$("tab-home").hidden) drawChart(lastHours);  // the chart's colours are drawn in
+}
+// Match computer, then Light, then Dark.
+$("theme-toggle").addEventListener("click", () => {
+  const order = ["system", "light", "dark"];
+  useTheme(order[(order.indexOf(themeChoice()) + 1) % order.length]);
+});
+$("theme-choice").addEventListener("change", (event) => useTheme(event.target.value));
+darkComputer.addEventListener("change", () => { if (themeChoice() === "system") useTheme("system"); });
+$("theme-label").textContent = THEME_NAMES[themeChoice()];
 document.addEventListener("click", (event) => {
   const go = event.target.closest("[data-go]");
   if (go) openTab(go.dataset.go);
@@ -352,7 +453,7 @@ function drawBoxes(g, width, height, faces, label) {
     if (!Array.isArray(face.bbox) || face.bbox.length !== 4) continue;
     const [x1, y1, x2, y2] = face.bbox;
     const kind = faceKind(face);
-    const colour = style.getPropertyValue("--" + kind).trim();
+    const colour = style.getPropertyValue("--box-" + kind).trim();
     g.strokeStyle = colour;
     g.lineWidth = line;
     g.setLineDash(kind === "unclear" ? [line * 3, line * 2] : []);
@@ -387,7 +488,8 @@ function showPhotoResult(result, bitmap) {
   const faces = (result.faces || []).slice().sort((a, b) => ["known", "unknown", "unclear"].indexOf(faceKind(a)) - ["known", "unknown", "unclear"].indexOf(faceKind(b)));
   drawFaces(bitmap, faces);
   const [text, kind] = describePhoto(result);
-  say("photo-status", text, kind);
+  const kept = result.saved === false ? " Not saved." : result.saved && !["timeout", "pending"].includes(result.match_status) ? " Saved to Activity." : "";
+  say("photo-status", text + kept, kind);
   $("photo-faces").replaceChildren(...faces.map((face) => {
     const parts = [el("strong", {}, faceLabel(face))];
     if (face.matched && face.similarity != null) {
@@ -426,6 +528,7 @@ async function tryPhoto(source) {
   card.scrollIntoView({ behavior: "smooth", block: "nearest" });
   const form = new FormData();
   form.append("frame", photo.blob, "photo.jpg");
+  form.append("save", String($("photo-save").checked));
   let result;
   try {
     result = await api("/dashboard/api/photo", { method: "POST", body: form });
@@ -759,7 +862,14 @@ $("live-form").addEventListener("submit", async (event) => {
     $("live-dialog").close();
     const done = isNew && result.created ? `${who} was added` : `A photo was added to ${who}`;
     if (chosen.eventId) {
-      say("event-message", `${done}. They will be identified from now on.`, "success");
+      const visitNamed = Boolean(result.visit && result.visit.named);
+      say("event-message", `${done}. They will be identified from now on` +
+        (visitNamed ? `, and this visit now shows ${who}.` : "."), "success");
+      if (visitNamed) {
+        listsChanged = true;  // it may leave Unknown visitors
+        refreshShownEvent(chosen.eventId);
+      }
+      showOtherVisits(result.identity_id, who, result.others || [], result.match_min_similarity);
       showEventFaces(chosen.eventId, chosen.bitmap, { keepMessage: true });
     } else {
       say("live-message", `${done}. They will be identified from now on.`, "success");
@@ -782,21 +892,202 @@ function personLine(entry, possible) {
   return el("li", { class: possible ? "unknown" : "known" }, ...parts);
 }
 
+// A time into a clip: 0:03.5, 1:12.0.
+function clock(ms) {
+  const tenths = Math.round(Math.max(0, ms) / 100);
+  const minutes = Math.floor(tenths / 600);
+  return `${minutes}:${((tenths - minutes * 600) / 10).toFixed(1).padStart(4, "0")}`;
+}
+
+// 6: a face of a list is fetched when it comes near the screen, not all at once: a search can list hundreds.
+const faceLoader = "IntersectionObserver" in window ? new IntersectionObserver((entries) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    faceLoader.unobserve(entry.target);
+    entry.target.loadFace?.();
+  }
+}, { rootMargin: "300px" }) : null;
+
+// Puts the face at ``path`` in place of ``holder`` once it is near the screen, if ``current()`` still says so.
+function loadFace(holder, path, alt, current, urls) {
+  holder.loadFace = () => apiBlob(path).then((blob) => {
+    if (!current()) return;
+    const url = URL.createObjectURL(blob);
+    urls().push(url);
+    holder.replaceWith(el("img", { src: url, alt }));
+  }, (error) => { holder.textContent = error.status === 404 ? "Photo deleted" : "Not shown"; });
+  if (faceLoader) faceLoader.observe(holder); else holder.loadFace();
+}
+
+function stretchText(segment) {
+  return segment.end_ms > segment.start_ms ? `${clock(segment.start_ms)}–${clock(segment.end_ms)}` : clock(segment.start_ms);
+}
+
+// The faces of the video's result, cut out of its frames; dropped with the result.
+let videoUrls = [];
+let videoShown = null;
+
+function forgetVideoPictures() {
+  for (const url of videoUrls) URL.revokeObjectURL(url);
+  videoUrls = [];
+}
+
+// The people of a video, from their tracks: each known person once (they may have left and come back),
+// each unknown person on their own, numbered in the order they appeared.
+function videoPeople(visit) {
+  const tracks = visit.appearances || [];
+  const people = [];
+  for (const entry of visit.identities || []) {
+    const own = tracks.filter((t) => t.confirmed && t.identity_id === entry.identity_id);
+    if (own.length) people.push({ kind: "known", name: entry.display_name || "Known person", entry, tracks: own });
+  }
+  const strangers = tracks.filter((t) => !t.confirmed).sort((a, b) => a.first_ms - b.first_ms);
+  strangers.forEach((track, i) => people.push({
+    kind: "unknown",
+    name: strangers.length === 1 ? "Unknown person" : `Unknown person ${i + 1}`,
+    possibly: track.identity_id ? track.display_name || "a known person" : null,
+    tracks: [track],
+  }));
+  for (const person of people) {
+    person.sightings = person.tracks.flatMap((t) => t.sightings.map((s) => ({ ...s, track_id: t.track_id })))
+      .sort((a, b) => a.offset_ms - b.offset_ms);
+    person.segments = person.tracks.flatMap((t) => t.segments.map((g) => ({ ...g, track_id: t.track_id })))
+      .sort((a, b) => a.start_ms - b.start_ms);
+  }
+  return people;
+}
+
+// The sighting to show for a stretch: the best match, else a clear face, else its middle.
+function bestSighting(person, segment) {
+  const within = person.sightings.filter((s) => s.track_id === segment.track_id &&
+    s.frame >= segment.first_frame && s.frame <= segment.last_frame);
+  const scored = within.filter((s) => typeof s.similarity === "number");
+  if (scored.length) return scored.reduce((a, b) => (b.similarity > a.similarity ? b : a));
+  const clear = within.filter((s) => s.clear);
+  const pool = clear.length ? clear : within;
+  return pool[Math.floor(pool.length / 2)];
+}
+
+const MAX_SNAPSHOTS = 8;
+
+function seenLine(visit, clip, person, people) {
+  const length = Math.max(clip.duration_seconds * 1000, ...person.sightings.map((s) => s.offset_ms), 1);
+  const show = (sighting, button) => showMoment(visit, people, person, sighting, button);
+
+  const head = el("div", { class: "seen-head" }, el("strong", {}, person.name));
+  if (person.entry?.max_similarity != null) head.append(el("span", { class: "detail" }, `best match ${percent(person.entry.max_similarity)}`));
+  if (person.possibly) head.append(el("span", { class: "detail" }, `possibly ${person.possibly}`));
+  head.append(el("span", { class: "detail" }, `in ${person.sightings.length} frame${person.sightings.length === 1 ? "" : "s"}, ` +
+    `first at ${clock(person.sightings[0].offset_ms)}, last at ${clock(person.sightings.at(-1).offset_ms)}`));
+
+  const timeline = el("div", { class: "timeline", role: "group", "aria-label": `When ${person.name} is on screen` });
+  const moments = el("div", { class: "moments" });
+  const snaps = el("div", { class: "snaps" });
+  // Each frame stands for the time until the next one was taken.
+  const step = (clip.sampled_every_seconds || 0.5) * 1000;
+  person.segments.forEach((segment, i) => {
+    const best = bestSighting(person, segment);
+    if (!best) return;
+    const left = (segment.start_ms / length) * 100;
+    const width = Math.min(100 - left, ((segment.end_ms - segment.start_ms + step) / length) * 100);
+    const words = `${person.name} at ${stretchText(segment)}`;
+    const bar = el("button", { title: words, "aria-label": words, onclick: (event) => show(best, event.currentTarget) });
+    // Through the style object: the page's security policy refuses style attributes.
+    bar.style.left = `${left}%`;
+    bar.style.width = `${width}%`;
+    timeline.append(bar);
+    moments.append(el("button", { class: "quiet", "aria-label": `Show ${words}`, onclick: (event) => show(best, event.currentTarget) },
+      stretchText(segment)));
+    if (i < MAX_SNAPSHOTS) snaps.append(snapshot(visit, person, best, show));
+  });
+  const times = person.segments.length;
+  const parts = [head, timeline, el("div", { class: "detail" }, `On screen ${times} time${times === 1 ? "" : "s"}:`), moments, snaps];
+  if (times > MAX_SNAPSHOTS) {
+    parts.push(el("span", { class: "detail" }, `Faces of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
+  }
+  return el("li", { class: `${person.kind} seen`, "data-tracks": person.tracks.map((t) => t.track_id).join(" ") }, ...parts);
+}
+
+function snapshot(visit, person, sighting, show) {
+  const holder = el("span", { class: "missing" }, "…");
+  const button = el("button", { title: `${person.name} at ${clock(sighting.offset_ms)}`, onclick: () => show(sighting, button) },
+    holder, el("span", { class: "when" }, clock(sighting.offset_ms)));
+  const shownFor = videoShown;
+  loadFace(holder, `/dashboard/api/events/${visit.event_id}/frames/${sighting.frame}/photo?track=${encodeURIComponent(sighting.track_id)}`,
+    `${person.name} at ${clock(sighting.offset_ms)}`, () => videoShown === shownFor, () => videoUrls);
+  return button;
+}
+
+// One moment of the video: the frame with a box on everybody in it, and the video moved there.
+let momentClicks = 0;  // the frame of the latest click is the one shown, whichever arrives first
+
+async function showMoment(visit, people, person, sighting, button) {
+  const click = ++momentClicks;
+  for (const chosen of document.querySelectorAll("#video-people .chosen, #video-found .chosen")) chosen.classList.remove("chosen");
+  button?.classList.add("chosen");
+  const preview = $("video-preview");
+  if (!preview.hidden && Number.isFinite(preview.duration)) {
+    preview.pause();
+    preview.currentTime = Math.min(preview.duration, sighting.offset_ms / 1000);
+  }
+  const figure = $("video-moment");
+  const caption = $("video-moment-caption");
+  figure.hidden = false;
+  const match = typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "";
+  const words = `${clock(sighting.offset_ms)} into the video · frame ${sighting.frame + 1} of ${visit.frame_count} · ${person.name}${match}`;
+  caption.textContent = "Loading the frame…";
+  const shownFor = videoShown;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${visit.event_id}/frames/${sighting.frame}/photo`));
+  } catch (error) {
+    if (click === momentClicks) caption.textContent = `${words}. ${error instanceof ApiError ? explain(error) : "This frame cannot be shown."}`;
+    return;
+  }
+  if (videoShown !== shownFor || click !== momentClicks) return;
+  const faces = people.flatMap((someone) => someone.sightings.filter((s) => s.frame === sighting.frame).map((s) => ({
+    bbox: s.bbox, matched: someone.kind === "known", clear: s.clear,
+    display_name: someone.name, similarity: someone.kind === "known" ? s.similarity : null, label: someone.name,
+  })));
+  const canvas = $("video-moment-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  drawBoxes(g, bitmap.width, bitmap.height, faces, (face) => face.label);
+  caption.textContent = words;
+  figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// The video last checked, for comparing it with the reference photos again.
+let lastVideo = null;
+
 function showVideoResult(visit, clip, started) {
-  const people = [
-    ...(visit.identities || []).map((entry) => personLine(entry, false)),
-    ...(visit.possible_identities || []).map((entry) => personLine(entry, true)),
-  ];
+  const people = videoPeople(visit);
+  lastVideo = { visit, clip, people };
+  $("video-found-box").hidden = true;
+  updateRefButtons();
+  const lines = people.map((person) => seenLine(visit, clip, person, people));
+  if (!people.length) {
+    // A visit saved before the times were kept: only who, and how often.
+    lines.push(...(visit.identities || []).map((entry) => personLine(entry, false)));
+  }
+  const shownTracks = new Set(people.flatMap((p) => p.tracks.map((t) => t.identity_id)));
+  lines.push(...(visit.possible_identities || []).filter((e) => !shownTracks.has(e.identity_id)).map((e) => personLine(e, true)));
   const strangers = visit.unknown_track_count || 0;
-  if (strangers) {
-    people.push(el("li", { class: "unknown" }, el("strong", {}, `${strangers} unknown ${strangers === 1 ? "person" : "people"}`),
+  if (strangers && !people.some((p) => p.kind === "unknown")) {
+    lines.push(el("li", { class: "unknown" }, el("strong", {}, `${strangers} unknown ${strangers === 1 ? "person" : "people"}`),
       el("span", { class: "detail" }, `at most ${visit.max_unknowns_in_one_frame || strangers} in one photo`)));
   }
   if (visit.unclear_face_sightings) {
-    people.push(el("li", { class: "unclear" }, el("strong", {}, `${visit.unclear_face_sightings} unclear face${visit.unclear_face_sightings === 1 ? "" : "s"}`),
+    lines.push(el("li", { class: "unclear" }, el("strong", {}, `${visit.unclear_face_sightings} unclear face${visit.unclear_face_sightings === 1 ? "" : "s"}`),
       el("span", { class: "detail" }, "too small, blurred or turned away")));
   }
-  $("video-people").replaceChildren(...people);
+  $("video-people").replaceChildren(...lines);
+  const hint = $("video-hint");
+  hint.hidden = !people.length;
+  hint.textContent = `The bars show when each person is on screen. Click a bar, a time or a face to see that frame and move the video there. ` +
+    `One frame was checked every ${clip.sampled_every_seconds} s, so times are to within ${clip.sampled_every_seconds} s.`;
   const found = (visit.identities || []).length;
   say("video-status", visit.summary ? "Seen: " + visit.summary.replace(/\bunknowns\b/g, "unknown people") : (found ? "Done." : "No known person in this video."), found ? "success" : "");
   const timing = $("video-timing");
@@ -804,9 +1095,161 @@ function showVideoResult(visit, clip, started) {
     ` (upload ${seconds(clip.timing_ms.upload)}, ${clip.frame_count} frames from ${clip.duration_seconds} s of video)`);
 }
 
+// ---- People to look for in a video ----
+
+const MAX_REF_PHOTOS = 20;
+const refPeople = [];
+
+function refPhotoCount() {
+  return refPeople.reduce((sum, person) => sum + person.photos.length, 0);
+}
+
+function refLabel(person) {
+  return person.name.value.trim() || `Person ${refPeople.indexOf(person) + 1}`;
+}
+
+function updateRefButtons() {
+  const compare = $("video-ref-compare");
+  compare.hidden = !lastVideo || !refPhotoCount();
+  for (const person of refPeople) person.name.placeholder = `Person ${refPeople.indexOf(person) + 1}`;
+}
+
+function addRefPerson() {
+  const person = { photos: [] };
+  person.name = el("input", { type: "text", maxlength: "100", "aria-label": "Name of the person to look for", autocomplete: "off" });
+  person.strip = el("div", { class: "ref-photos" });
+  const input = el("input", { type: "file", accept: "image/jpeg,image/png", multiple: "", hidden: "" });
+  input.addEventListener("change", async () => {
+    const files = [...input.files];
+    input.value = "";
+    await addRefPhotos(person, files);
+  });
+  const remove = el("button", { type: "button", class: "quiet remove" }, "Remove");
+  person.row = el("div", { class: "ref-person" }, person.name,
+    el("label", { class: "button" }, "Add photos", input), person.strip, remove);
+  remove.addEventListener("click", () => {
+    for (const photo of person.photos) URL.revokeObjectURL(photo.url);
+    refPeople.splice(refPeople.indexOf(person), 1);
+    person.row.remove();
+    if (!refPeople.length) addRefPerson();
+    updateRefButtons();
+  });
+  refPeople.push(person);
+  $("video-refs").append(person.row);
+  updateRefButtons();
+  return person;
+}
+
+async function addRefPhotos(person, files) {
+  for (const file of files) {
+    if (refPhotoCount() >= MAX_REF_PHOTOS) {
+      say("video-ref-message", `At most ${MAX_REF_PHOTOS} photos in all.`, "error");
+      break;
+    }
+    let prepared;
+    try {
+      prepared = await toJpeg(file);
+    } catch {
+      say("video-ref-message", `${file.name} cannot be opened as a photo.`, "error");
+      continue;
+    }
+    const photo = { blob: prepared.blob, name: file.name || "photo.jpg", url: URL.createObjectURL(prepared.blob) };
+    const remove = el("button", { type: "button", title: "Take this photo out", "aria-label": `Take ${photo.name} out` }, "×");
+    const figure = el("figure", {}, el("img", { src: photo.url, alt: photo.name }), remove);
+    remove.addEventListener("click", () => {
+      person.photos.splice(person.photos.indexOf(photo), 1);
+      URL.revokeObjectURL(photo.url);
+      figure.remove();
+      updateRefButtons();
+    });
+    person.photos.push(photo);
+    person.strip.append(figure);
+  }
+  updateRefButtons();
+}
+
+$("video-ref-add").addEventListener("click", () => addRefPerson().name.focus());
+$("video-ref-compare").addEventListener("click", () => compareWithRefs());
+addRefPerson();
+
+let comparisons = 0;  // only the answer to the latest comparison is shown
+
+async function compareWithRefs() {
+  const video = lastVideo;
+  if (!video || !video.visit.event_id) return;
+  const mine = ++comparisons;
+  const form = new FormData();
+  for (const person of refPeople) {
+    for (const photo of person.photos) {
+      form.append("photos", photo.blob, photo.name);
+      form.append("labels", refLabel(person));
+    }
+  }
+  say("video-ref-message", "Comparing your photos with the people in the video…");
+  let answer;
+  try {
+    answer = await api(`/dashboard/api/events/${video.visit.event_id}/compare`, { method: "POST", body: form });
+  } catch (error) {
+    if (mine === comparisons && lastVideo === video) say("video-ref-message", explain(error), "error");
+    return;
+  }
+  if (lastVideo !== video || mine !== comparisons) return;  // another video, or newer photos, meanwhile
+  showRefMatches(video, answer);
+  const found = answer.people.filter((p) => p.matches.some((m) => m.likely)).length;
+  say("video-ref-message", `Done: ${found} of ${answer.people.length} ${answer.people.length === 1 ? "person" : "people"} found in the video.`,
+    found ? "success" : "");
+}
+
+// Who in the video each person to look for is: marked on their rows, and listed above them.
+function showRefMatches(video, answer) {
+  const rows = [...document.querySelectorAll("#video-people li.seen")];
+  for (const chip of document.querySelectorAll("#video-people .chip.ref")) chip.remove();
+  const rowOf = (trackId) => rows.find((row) => row.dataset.tracks.split(" ").includes(trackId));
+  const personOf = (trackId) => video.people.find((p) => p.tracks.some((t) => t.track_id === trackId));
+  const lines = answer.people.map((wanted) => {
+    const unused = wanted.photos.filter((photo) => !photo.used);
+    const notes = wanted.photos.filter((photo) => photo.used && photo.problem);
+    const likely = wanted.matches.filter((m) => m.likely);
+    const shown = likely.length ? likely : wanted.matches.slice(0, 1);
+    const parts = [el("div", { class: "seen-head" }, el("strong", {}, wanted.label),
+      el("span", { class: "detail" }, `${wanted.photos.length - unused.length} of ${wanted.photos.length} photo${wanted.photos.length === 1 ? "" : "s"} used`))];
+    if (!shown.length) parts.push(el("span", { class: "detail" }, "Not found in this video."));
+    for (const found of shown) {
+      const person = personOf(found.track_id);
+      const row = rowOf(found.track_id);
+      if (!person) continue;
+      const words = found.likely ? `Matches your photos of ${wanted.label}` : `Possibly ${wanted.label}`;
+      row?.querySelector(".seen-head")?.append(el("span", { class: `chip ref ${found.likely ? "" : "possible"}` },
+        `${words} · ${percent(found.similarity)}`));
+      const moments = el("div", { class: "moments" });
+      for (const segment of person.segments) {
+        const best = bestSighting(person, segment);
+        if (!best) continue;
+        const time = el("button", { class: "quiet", "aria-label": `Show ${wanted.label} at ${stretchText(segment)}` }, stretchText(segment));
+        time.addEventListener("click", () => showMoment(video.visit, video.people, person, best, time));
+        moments.append(time);
+      }
+      parts.push(el("span", { class: "detail" },
+        `${found.likely ? "Found" : "Possibly"}: ${person.name}, ${percent(found.similarity)} match · on screen ${person.segments.length} time${person.segments.length === 1 ? "" : "s"}:`),
+        moments);
+    }
+    for (const photo of unused) parts.push(el("span", { class: "detail" }, `${photo.file}: ${photo.problem}.`));
+    for (const photo of notes) parts.push(el("span", { class: "detail" }, `${photo.file}: ${photo.problem}.`));
+    return el("li", { class: likely.length ? "known" : (shown.length ? "unclear" : "") }, ...parts);
+  });
+  $("video-found").replaceChildren(...lines);
+  $("video-found-box").hidden = false;
+}
+
 async function tryVideo(file) {
+  const mine = videoShown = {};
+  lastVideo = null;
+  updateRefButtons();
+  forgetVideoPictures();
   $("video-result").hidden = false;
   $("video-people").replaceChildren();
+  $("video-moment").hidden = true;
+  $("video-hint").hidden = true;
   $("video-timing").textContent = "";
   $("video-raw").textContent = "";
   const preview = $("video-preview");
@@ -824,8 +1267,10 @@ async function tryVideo(file) {
   try {
     clip = await api("/dashboard/api/video", { method: "POST", body: form });
   } catch (error) {
-    return say("video-status", explain(error), "error");
+    if (videoShown === mine) say("video-status", explain(error), "error");
+    return;
   }
+  if (videoShown !== mine) return;  // another video was chosen while this one was sent
   progress.hidden = false;
   progress.max = clip.frame_count;
   progress.value = 0;
@@ -837,16 +1282,20 @@ async function tryVideo(file) {
     try {
       visit = await api(`/dashboard/api/video/${encodeURIComponent(clip.visit_id)}?request_id=${encodeURIComponent(clip.request_ids[0])}`);
     } catch (error) {
-      return say("video-status", explain(error), "error");
+      if (videoShown === mine) say("video-status", explain(error), "error");
+      return;
     }
+    if (videoShown !== mine) return;  // another video was chosen meanwhile
     if (visit.status === "finalized") {
       progress.hidden = true;
       $("video-raw").textContent = JSON.stringify({ ...clip, ...visit }, null, 2);
-      return showVideoResult(visit, clip, started);
+      showVideoResult(visit, clip, started);
+      if (refPhotoCount()) compareWithRefs();
+      return;
     }
     progress.value = visit.frames_done || 0;
   }
-  say("video-status", "No result after 10 minutes. Check the system status at the top.", "error");
+  if (videoShown === mine) say("video-status", "No result after 10 minutes. Check the system status at the top.", "error");
 }
 
 $("video-file").addEventListener("change", (event) => {
@@ -887,9 +1336,11 @@ async function uploadPhoto(path, file, fields = {}) {
 const PEOPLE_PAGE = 100;
 const PICK_MAX = 50;
 
-async function findPeople(search, { limit = PICK_MAX, offset = 0, onHeaders } = {}) {
+async function findPeople(search, { limit = PICK_MAX, offset = 0, onHeaders, group = "", sort = "name" } = {}) {
   const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
   if (search) query.set("search", search);
+  if (group) query.set("group", group);
+  if (sort !== "name") query.set("sort", sort);
   return api(`/dashboard/api/people?${query}`, { onHeaders });
 }
 
@@ -929,10 +1380,11 @@ let peopleAsked = 0;
 async function loadPeople({ keepMessage = false, more = false } = {}) {
   const mine = ++peopleAsked;
   const search = $("people-search").value.trim();
+  const group = $("people-group").value;
   let list;
   let total = 0;
   try {
-    list = await findPeople(search, { limit: PEOPLE_PAGE, offset: more ? peopleShown : 0,
+    list = await findPeople(search, { limit: PEOPLE_PAGE, offset: more ? peopleShown : 0, group, sort: $("people-sort").value,
       onHeaders: (headers) => { total = Number(headers.get("X-Total-Count")) || 0; } });
   } catch (error) {
     return say("people-message", explain(error), "error");
@@ -945,9 +1397,11 @@ async function loadPeople({ keepMessage = false, more = false } = {}) {
   const left = total - peopleShown;
   $("people-more").hidden = left <= 0;
   $("people-more").textContent = `Show ${Math.min(left, PEOPLE_PAGE)} more`;
-  if (!total) say("people-message", search ? `Nobody's name has “${search}” in it.` : "No people added yet.");
+  const inGroup = group === NO_GROUP ? " in no group" : group ? ` in ${groupName(group)}` : "";
+  if (!total) say("people-message", search ? `Nobody${inGroup} has “${search}” in their name.` : inGroup ? `Nobody${inGroup}.` : "No people added yet.");
   else if (!keepMessage) say("people-message", "");
-  $("people-count").textContent = total ? `${peopleShown.toLocaleString()} of ${total.toLocaleString()}` : "";
+  $("people-count").textContent = !total ? "" : peopleShown < total
+    ? `${peopleShown.toLocaleString()} of ${total.toLocaleString()}` : total.toLocaleString();
   if (!more) showConsentMissing();
 }
 
@@ -962,8 +1416,8 @@ async function showConsentMissing() {
   }
   note.hidden = !missing;
   note.textContent = missing === 1
-    ? "1 person has no consent recorded. Record it with Consent in their row."
-    : `${missing.toLocaleString()} people have no consent recorded. Record it with Consent in their row.`;
+    ? "1 person has no consent recorded. Record it from ⋯ in their row."
+    : `${missing.toLocaleString()} people have no consent recorded. Record it from ⋯ in their row.`;
 }
 
 function personRow(person) {
@@ -981,21 +1435,30 @@ function personRow(person) {
       say("people-message", explain(error), "error");
     }
   });
+  const lastSeen = timeCell(person.last_seen);
+  lastSeen.classList.add("when", "opt");
+  if (person.first_seen) lastSeen.title = `Last seen ${fullTime.format(new Date(person.last_seen))}\nFirst seen ${fullTime.format(new Date(person.first_seen))}`;
+  const added = timeCell(person.registered_at);
+  added.classList.add("when", "opt", "added");
+  // The less used actions are in a list that opens from ⋯.
+  const menu = el("details", { class: "row-menu", "data-needs": "operator" },
+    el("summary", { "aria-label": `More for ${person.display_name}`, title: "More" }, "⋯"),
+    el("div", { class: "menu" },
+      el("button", { type: "button", onclick: () => { menu.open = false; openConsent(person); } }, "Consent"),
+      el("button", { type: "button", onclick: () => { menu.open = false; picker.click(); } }, "Add a photo"),
+      el("button", { type: "button", class: "destructive", "data-needs": "admin",
+        onclick: () => { menu.open = false; askToRemove(person); } }, "Remove…")));
   return el("tr", {},
     el("td", {}, el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name))),
     el("td", {}, groupPicker(person)),
     el("td", {}, consentChip(person)),
-    el("td", {}, String(person.photos)),
-    el("td", {}, String(person.visits)),
-    timeCell(person.last_seen),
-    timeCell(person.first_seen),
-    timeCell(person.registered_at),
+    el("td", { class: "num opt" }, String(person.photos)),
+    el("td", { class: "num visits", "data-label": person.visits === 1 ? "visit" : "visits" }, String(person.visits)),
+    lastSeen,
+    added,
     el("td", { class: "actions" },
-      el("button", { class: "quiet", onclick: () => showPersonHistory(person) }, "History"),
-      el("button", { class: "quiet", "data-needs": "operator", onclick: () => openConsent(person) }, "Consent"),
-      el("button", { class: "quiet", "data-needs": "operator", onclick: () => picker.click() }, "Add photo"),
-      el("button", { class: "quiet", "data-needs": "admin", onclick: () => askToRemove(person) }, "Remove"),
-      picker));
+      el("button", { class: "quiet small-button", onclick: () => showPersonHistory(person) }, "History"),
+      menu, picker));
 }
 
 const CONSENT_METHODS = { written: "Signed a form", digital: "Agreed online", verbal: "Said so", other: "Another way" };
@@ -1110,11 +1573,29 @@ $("import-form").addEventListener("submit", async (event) => {
 });
 
 $("people-search").addEventListener("input", later(() => loadPeople()));
+$("people-group").addEventListener("change", () => loadPeople());
+$("people-sort").addEventListener("change", () => loadPeople());
+
+// Adding people opens above the list, one way at a time.
+function showPeoplePanel(id, open) {
+  for (const [panel, button] of [["people-add", "people-add-open"], ["people-import", "people-import-open"]]) {
+    const shown = panel === id && open;
+    $(panel).hidden = !shown;
+    $(button).setAttribute("aria-expanded", String(shown));
+  }
+  if (open) $(id).querySelector("input, select").focus();
+}
+$("people-add-open").addEventListener("click", () => showPeoplePanel("people-add", $("people-add").hidden));
+$("people-import-open").addEventListener("click", () => showPeoplePanel("people-import", $("people-import").hidden));
+for (const close of document.querySelectorAll("[data-close]")) {
+  close.addEventListener("click", () => showPeoplePanel(close.dataset.close, false));
+}
 $("people-more").addEventListener("click", () => loadPeople({ more: true }));
 
 function showPersonHistory(person) {
-  $("history-filters").reset();
-  fillFilterPeople(person).then(() => openTab("history"), (error) => say("people-message", explain(error), "error"));
+  clearFilters();
+  choosePerson(person, { load: false });
+  openTab("history");
 }
 
 function askToRemove(person) {
@@ -1182,6 +1663,7 @@ $("people-refresh").addEventListener("click", loadPeople);
 // ---- Times ----
 
 const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const timeOfDay = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 
 function ago(iso) {
@@ -1263,7 +1745,7 @@ function chips(row) {
     } else {
       const score = typeof person.similarity === "number" ? ` · ${percent(person.similarity)}` : "";
       list.push(el("span", { class: "chip known" }, name + score));
-      if (person.group) list.push(el("span", { class: `chip group ${person.group}` }, GROUP_NAMES[person.group]));
+      for (const key of personGroups(person)) list.push(groupChip(key));
     }
   }
   if (row.strangers) list.push(el("span", { class: "chip stranger" }, row.strangers === 1 ? "Unknown" : `${row.strangers} unknown`));
@@ -1272,13 +1754,19 @@ function chips(row) {
   return list;
 }
 
-function eventCard(row) {
+// Where a visit came from, in words, when not from a camera: the camera's name says the rest.
+const SOURCE_WORDS = { photo: "photo check", video: "video check" };
+
+// `clock`: the time of day first, as in a log under a day's heading; otherwise how long ago.
+function eventCard(row, { clock = false } = {}) {
+  const where = [row.camera_name, SOURCE_WORDS[row.source]].filter(Boolean).join(" · ");
+  const when = new Date(row.observed_at);
   return el("button", { type: "button", class: "event-card", onclick: () => openEvent(row) },
     thumbFor(row),
     el("span", { class: "event-text" },
+      clock ? el("span", { class: "log-time" }, timeOfDay.format(when)) : "",
       el("span", { class: "chips" }, ...chips(row)),
-      el("span", { class: "muted", title: fullTime.format(new Date(row.observed_at)) },
-        `${row.camera_name} · ${ago(row.observed_at)}`)));
+      el("span", { class: "muted", title: fullTime.format(when) }, clock ? where : `${where} · ${ago(row.observed_at)}`)));
 }
 
 function eventTitle(row) {
@@ -1295,7 +1783,21 @@ let shown = null; // the event in the window
 
 async function openEvent(row) {
   shown = row;
+  forgetEventPictures();
+  $("event-seen").hidden = true;
+  $("event-moment").hidden = true;
+  if (Array.isArray(row.visitSeen)) {
+    showEventSeen(row);
+  } else if (row.kind === "visit") {
+    // The list has no times; the visit's own answer has. (A search result's ``seen`` is only the face searched for.)
+    api(`/dashboard/api/events/${row.event_id}`).then((detail) => {
+      row.visitSeen = detail.seen || [];
+      if (shown === row) showEventSeen(row);
+    }, () => { /* the visit still shows without its times */ });
+  }
   const dialog = $("event-dialog");
+  $("event-others").hidden = true;
+  $("event-others").replaceChildren();
   $("event-compare").hidden = true;
   $("event-compare").replaceChildren();
   showEventText(row);
@@ -1318,6 +1820,177 @@ async function openEvent(row) {
   showEventFaces(row.event_id, bitmap);
 }
 
+// ---- When each person of a visit was seen ----
+
+let eventUrls = [];
+
+function forgetEventPictures() {
+  for (const url of eventUrls) URL.revokeObjectURL(url);
+  eventUrls = [];
+}
+
+// Who a track is, as the visit's people say now: a name corrected with "Not …" is no longer theirs.
+function trackPerson(row, times, strangerNumber) {
+  const person = times.identity_id ? row.people.find((p) => p.identity_id === times.identity_id) : null;
+  if (person && !person.rejected) return { name: person.display_name || "A removed person", known: true };
+  if (person) return { name: `Not ${person.display_name || "a removed person"}`, known: false };
+  return { name: strangerNumber ? `Unknown person ${strangerNumber}` : "Unknown person", known: false };
+}
+
+// Set each time the times are shown: a face still on its way from an earlier showing is dropped.
+let eventSeenShown = null;
+
+function showEventSeen(row) {
+  eventSeenShown = {};
+  const seen = row.visitSeen || [];
+  const box = $("event-seen");
+  // A single photo, or a visit from before times were kept, has nothing to show here.
+  box.hidden = !seen.length || !seen.some((times) => (times.visit_frames || 0) > 1);
+  if (box.hidden) return;
+  const strangers = seen.filter((times) => !times.identity_id);
+  const length = Math.max(1, ...seen.map((times) => times.last_ms));
+  const frames = seen[0].visit_frames;
+  $("event-seen-hint").textContent = `Times from the visit's first photo; the visit has ${frames} photo${frames === 1 ? "" : "s"}, ` +
+    `${clock(length)} from first to last. Click a bar, a time or a face to see that photo.`;
+  $("event-seen-people").replaceChildren(...seen.map((times) => {
+    const number = strangers.length > 1 ? strangers.indexOf(times) + 1 : 0;
+    return eventSeenLine(row, times, trackPerson(row, times, number), length);
+  }));
+}
+
+function eventSeenLine(row, times, person, length) {
+  const segments = times.segments.filter((segment) => segment.best);
+  const head = el("div", { class: "seen-head" }, el("strong", {}, person.name),
+    el("span", { class: "detail" }, `in ${times.frames} photo${times.frames === 1 ? "" : "s"}, ` +
+      `first at ${clock(times.first_ms)}, last at ${clock(times.last_ms)}`));
+  const timeline = el("div", { class: "timeline", role: "group", "aria-label": `When ${person.name} is seen` });
+  const moments = el("div", { class: "moments" });
+  const snaps = el("div", { class: "snaps" });
+  // A stretch of one photo still gets a visible mark.
+  const least = Math.max(length / 100, 1);
+  segments.forEach((segment, i) => {
+    const words = `${person.name} at ${stretchText(segment)}`;
+    const show = (button) => showEventMoment(row, times, person, segment.best, button);
+    const bar = el("button", { title: words, "aria-label": words });
+    bar.style.left = `${(segment.start_ms / (length + least)) * 100}%`;
+    bar.style.width = `${(Math.max(least, segment.end_ms - segment.start_ms) / (length + least)) * 100}%`;
+    bar.addEventListener("click", () => show(bar));
+    timeline.append(bar);
+    const time = el("button", { class: "quiet", "aria-label": `Show ${words}` }, stretchText(segment));
+    time.addEventListener("click", () => show(time));
+    moments.append(time);
+    if (i >= MAX_SNAPSHOTS) return;
+    const holder = el("span", { class: "missing" }, "…");
+    const face = el("button", { title: words }, holder, el("span", { class: "when" }, clock(segment.best.offset_ms)));
+    face.addEventListener("click", () => show(face));
+    snaps.append(face);
+    const mine = eventSeenShown;
+    loadFace(holder, `/dashboard/api/events/${row.event_id}/frames/${segment.best.frame}/photo?track=${encodeURIComponent(times.track_id)}`,
+      words, () => eventSeenShown === mine, () => eventUrls);
+  });
+  const count = segments.length;
+  const parts = [head, timeline, el("div", { class: "detail" }, `Seen ${count} time${count === 1 ? "" : "s"}:`), moments, snaps];
+  if (count > MAX_SNAPSHOTS) parts.push(el("span", { class: "detail" }, `Faces of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
+  return el("li", { class: `${person.known ? "known" : "unknown"} seen` }, ...parts);
+}
+
+async function showEventMoment(row, times, person, sighting, button) {
+  const click = ++momentClicks;
+  for (const chosen of document.querySelectorAll("#event-seen-people .chosen")) chosen.classList.remove("chosen");
+  button.classList.add("chosen");
+  const figure = $("event-moment");
+  const caption = $("event-moment-caption");
+  figure.hidden = false;
+  const words = `${clock(sighting.offset_ms)} after the first photo · photo ${sighting.frame + 1} of ${times.visit_frames} · ` +
+    `${fullTime.format(new Date(sighting.timestamp_ms))} · ${person.name}` +
+    (person.known && typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "");
+  caption.textContent = "Loading the photo…";
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${row.event_id}/frames/${sighting.frame}/photo`));
+  } catch (error) {
+    if (click === momentClicks) caption.textContent = `${words}. ${error instanceof ApiError ? explain(error) : "This photo cannot be shown."}`;
+    return;
+  }
+  if (shown !== row || click !== momentClicks) return;
+  const canvas = $("event-moment-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  drawBoxes(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, matched: person.known, clear: sighting.clear,
+    display_name: person.name, similarity: person.known ? sighting.similarity : null }], () => person.name);
+  caption.textContent = words;
+  figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+// The visit shown, read again after it changed (a face named in it).
+async function refreshShownEvent(eventId) {
+  const row = shown;
+  if (!row || row.event_id !== eventId) return;
+  try {
+    const fresh = await api(`/dashboard/api/events/${encodeURIComponent(eventId)}`);
+    delete fresh.seen;  // the visit's times are kept as they were loaded
+    Object.assign(row, fresh);
+  } catch {
+    return;  // the message already says what was saved
+  }
+  if (shown === row) showEventText(row);
+}
+
+// After a face was named: the other visits with an unknown visitor who looks like them, to name too.
+function showOtherVisits(identityId, who, others, match) {
+  const box = $("event-others");
+  box.replaceChildren();
+  box.hidden = !others.length;
+  if (!others.length) return;
+  const items = others.map((row) => {
+    const tick = el("input", { type: "checkbox" });
+    tick.checked = Boolean(row.likely);
+    const when = new Date(row.observed_at);
+    const where = [row.camera_name, SOURCE_WORDS[row.source]].filter(Boolean).join(" · ");
+    const line = el("label", { class: "other-visit" }, tick, thumbFor(row),
+      el("span", { class: "event-text" },
+        el("strong", {}, `${dayLabel(row.observed_at)}, ${timeOfDay.format(when)}`),
+        el("span", { class: "muted" }, where),
+        el("span", { class: `chip ${row.likely ? "known" : ""}` },
+          `${percent(row.similarity)} match${row.likely ? "" : " · possibly"}`)));
+    return { row, tick, line };
+  });
+  const likely = items.filter((item) => item.row.likely).length;
+  const button = el("button", { type: "button", class: "primary" });
+  const skip = el("button", { type: "button", class: "quiet", onclick: () => { box.hidden = true; } }, "Not now");
+  const count = () => {
+    const ticked = items.filter((item) => item.tick.checked).length;
+    button.disabled = !ticked;
+    button.textContent = ticked ? `Add ${who} to ${ticked} visit${ticked === 1 ? "" : "s"}` : "Tick the visits that are them";
+  };
+  for (const item of items) item.tick.addEventListener("change", count);
+  count();
+  button.addEventListener("click", async () => {
+    const visits = items.filter((item) => item.tick.checked).map((item) => ({ event_id: item.row.event_id, track_id: item.row.track_id }));
+    button.disabled = skip.disabled = true;
+    try {
+      const done = await api(`/dashboard/api/people/${encodeURIComponent(identityId)}/visits`, {
+        method: "POST", body: JSON.stringify({ visits }) });
+      listsChanged = true;
+      box.replaceChildren(el("p", { class: "success" }, done.named === visits.length
+        ? `${who} was added to ${done.named} more visit${done.named === 1 ? "" : "s"}.`
+        : `${who} was added to ${done.named} of ${visits.length} visits; the others no longer had an unknown visitor.`));
+    } catch (error) {
+      button.disabled = skip.disabled = false;
+      say("event-message", explain(error), "error");
+    }
+  });
+  const title = likely
+    ? `${likely} other visit${likely === 1 ? "" : "s"} with an unknown visitor look${likely === 1 ? "s" : ""} like ${who}`
+    : `Other visits with an unknown visitor who may be ${who}`;
+  box.append(el("h3", {}, title),
+    el("p", { class: "hint" }, `Ticked: a match of ${percent(match)} or more, enough to name somebody. Untick any that are not them, or tick a "possibly".`),
+    el("div", { class: "other-list" }, ...items.map((item) => item.line)),
+    el("div", { class: "row" }, button, skip));
+}
+
 function showEventText(row) {
   $("event-title").textContent = eventTitle(row);
   $("event-when").textContent = `${fullTime.format(new Date(row.observed_at))} · ${row.camera_name}` +
@@ -1325,8 +1998,9 @@ function showEventText(row) {
   $("event-people").replaceChildren(...row.people.map((person) => {
     const name = person.display_name || "A removed person";
     const parts = [el("strong", {}, person.rejected ? `Not ${name}` : name)];
-    if (person.group && !person.rejected) parts.push(el("span", { class: `chip group ${person.group}` }, GROUP_NAMES[person.group]));
+    if (!person.rejected) parts.push(...personGroups(person).map(groupChip));
     if (typeof person.similarity === "number") parts.push(el("span", { class: "detail" }, `${percent(person.similarity)} match`));
+    if (person.named) parts.push(el("span", { class: "detail" }, "named by you"));
     parts.push(el("button", { class: "quiet", "data-needs": "operator", onclick: () => markWrong(row, person) },
       person.rejected ? "Undo" : `Not ${name}`));
     return el("li", { class: person.rejected ? "unclear" : "known" }, ...parts);
@@ -1379,9 +2053,10 @@ async function showEventFaces(eventId, bitmap, { keepMessage = false } = {}) {
 async function markWrong(row, person) {
   const method = person.rejected ? "DELETE" : "PUT";
   try {
-    const changed = await api(`/dashboard/api/events/${row.event_id}/wrong/${person.identity_id}`, { method });
-    Object.assign(row, changed);
+    const { seen, ...changed } = await api(`/dashboard/api/events/${row.event_id}/wrong/${person.identity_id}`, { method });
+    Object.assign(row, changed, { visitSeen: seen || [] });
     showEventText(row);
+    showEventSeen(row);
     say("event-message", person.rejected ? `Undone.` : `Corrected. This visit no longer counts for ${person.display_name}.`, "success");
     listsChanged = true;
   } catch (error) {
@@ -1407,6 +2082,7 @@ $("event-close").addEventListener("click", () => $("event-dialog").close());
 let listsChanged = false;
 $("event-dialog").addEventListener("close", () => {
   shown = null;
+  forgetEventPictures();
   if (!listsChanged) return;
   listsChanged = false;
   openTab(currentTab);
@@ -1431,14 +2107,15 @@ async function loadHome() {
   $("tile-visits").textContent = t.visits;
   $("tile-visits-sub").textContent = `${t.known_visits} with known people only`;
   $("tile-people").textContent = t.people_seen;
-  $("tile-people-sub").textContent = "unique people";
+  $("tile-people-sub").textContent = "each counted once";
   $("tile-strangers").textContent = t.stranger_visits;
+  $("tile-strangers").closest(".tile").classList.toggle("none", !t.stranger_visits);
   $("tile-strangers-sub").textContent = t.strangers === 1 ? "1 unknown person" : `${t.strangers} unknown people`;
   $("tile-registered").textContent = t.people_registered;
-  $("tile-registered-sub").textContent = `camera photos kept for ${view.photo_days} days`;
+  $("tile-registered-sub").textContent = view.photo_days ? `camera photos kept ${view.photo_days} days` : "camera photos kept for good";
   drawChart(view.hours);
   $("latest").replaceChildren(...view.latest.map(eventCard));
-  if (!view.latest.length) $("latest").replaceChildren(el("p", { class: "muted" }, "Nothing yet. Visitors appear here once a camera sends photos."));
+  if (!view.latest.length) $("latest").replaceChildren(el("p", { class: "muted" }, "No visits yet today. They appear here as cameras send photos."));
   homeTimer = setTimeout(() => { if (currentTab === "home" && !document.hidden && !$("event-dialog").open) loadHome(); }, 15000);
 }
 
@@ -1536,10 +2213,9 @@ window.addEventListener("resize", () => { if (currentTab === "home" && lastHours
 const PAGE = 50;
 let historyShown = 0;
 
-const fillFilterPeople = personPicker($("filter-person"), $("filter-person-search"), [["", "Anybody"]]);
 
 async function fillFilterChoices() {
-  const [, cameras] = await Promise.all([fillFilterPeople(), api("/dashboard/api/cameras")]);
+  const cameras = await api("/dashboard/api/cameras");
   const select = $("filter-camera");
   const before = select.value;
   select.replaceChildren(select.options[0], ...cameras.map((name) => el("option", { value: name }, name)));
@@ -1553,6 +2229,8 @@ function historyQuery() {
   if ($("filter-person").value) query.set("identity_id", $("filter-person").value);
   if ($("filter-camera").value) query.set("camera", $("filter-camera").value);
   if ($("filter-group").value) query.set("group", $("filter-group").value);
+  if ($("filter-hidden").checked) query.set("hidden", "true");
+  if ($("filter-source").value) query.set("source", $("filter-source").value);
   if ($("filter-since").value) query.set("since", new Date(`${$("filter-since").value}T00:00`).toISOString());
   if ($("filter-until").value) {
     const end = new Date(`${$("filter-until").value}T00:00`);
@@ -1576,6 +2254,13 @@ async function loadHistory({ more = false } = {}) {
     }
   }
   if (mine !== historyAsked) return;
+  if (!more) {
+    showHistoryChips();
+    showPersonCard();
+    $("search-result").hidden = true;
+    $("history-list").hidden = false;
+    say("search-message", "");
+  }
   const offset = more ? historyShown : 0;
   const query = historyQuery();
   query.set("limit", String(PAGE));
@@ -1588,18 +2273,282 @@ async function loadHistory({ more = false } = {}) {
     return;
   }
   if (mine !== historyAsked) return;
-  const cards = rows.map(eventCard);
+  const cards = byDay(rows, more);
   if (more) $("history").append(...cards);
   else $("history").replaceChildren(...cards);
   historyShown = offset + rows.length;
-  say("history-message", historyShown ? "" : "Nothing found.");
+  say("history-message", historyShown ? "" : filterPerson ? `No visits of ${filterPerson.display_name} with these filters.` : "Nothing found.");
   $("history-more").hidden = rows.length < PAGE;
 }
 
+// The visits under a heading for each day: Today, Yesterday, then the date.
+const dayName = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" });
+const shortDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", year: "numeric" });
+let historyDay = "";  // the day of the last visit shown, so that the next page goes on under it
+
+function dayLabel(iso) {
+  const day = new Date(iso);
+  day.setHours(0, 0, 0, 0);
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const daysAgo = Math.round((today - day) / 86400000);
+  if (daysAgo === 0) return "Today";
+  if (daysAgo === 1) return "Yesterday";
+  return dayName.format(day) + (day.getFullYear() === today.getFullYear() ? "" : `, ${day.getFullYear()}`);
+}
+
+function byDay(rows, more) {
+  if (!more) historyDay = "";
+  const shown = [];
+  for (const row of rows) {
+    const label = dayLabel(row.observed_at);
+    if (label !== historyDay) shown.push(el("h3", { class: "day-head" }, (historyDay = label)));
+    shown.push(eventCard(row, { clock: true }));
+  }
+  return shown;
+}
+
+// The filters in use, each with a button that takes it away.
+function showHistoryChips() {
+  const chips = [];
+  const add = (text, clear) => chips.push(el("button", { type: "button", class: "filter-chip", "aria-label": `Stop filtering by ${text}`,
+    onclick: () => { clear(); refreshActivity(); } }, text, el("span", { "aria-hidden": "true" }, "×")));
+  const chosen = (id) => $(id).selectedOptions[0]?.textContent || "";
+  if ($("filter-who").value !== "all") add(chosen("filter-who"), () => { $("filter-who").value = "all"; });
+  if (filterPerson) add(filterPerson.display_name, () => choosePerson(null, { load: false }));
+  if ($("filter-group").value) add(chosen("filter-group"), () => { $("filter-group").value = ""; });
+  if ($("filter-camera").value) add(chosen("filter-camera"), () => { $("filter-camera").value = ""; });
+  if ($("filter-source").value) add(chosen("filter-source"), () => { $("filter-source").value = ""; });
+  const date = (id) => shortDate.format(new Date(`${$(id).value}T00:00`));
+  const quick = document.querySelector(".quick-dates [aria-pressed=true]");
+  const noDates = () => { $("filter-since").value = $("filter-until").value = ""; showQuickDates(); };
+  if (quick && quick.dataset.days !== "all") add(quick.textContent, noDates);
+  else {
+    if ($("filter-since").value) add(`From ${date("filter-since")}`, () => { $("filter-since").value = ""; showQuickDates(); });
+    if ($("filter-until").value) add(`Until ${date("filter-until")}`, () => { $("filter-until").value = ""; showQuickDates(); });
+  }
+  if (photoSearch) add("Face like your photo", () => { photoSearch = null; });
+  if ($("filter-hidden").checked) add("Hidden groups shown", () => { $("filter-hidden").checked = false; });
+  if (chips.length) chips.push(el("button", { type: "button", class: "link", onclick: () => $("history-filters").reset() }, "Clear all"));
+  $("history-chips").replaceChildren(...chips);
+}
+
+// ---- Activity: one box to type a name in or pick a person from ----
+
+let filterPerson = null;  // { identity_id, display_name } whose visits are shown, or null for anybody
+let personMatches = [];   // the people in the open list
+let personActive = -1;    // the one the arrow keys are on; -1 for "Anybody"
+let personAsked = 0;
+
+function choosePerson(person, { load = true } = {}) {
+  filterPerson = person ? { identity_id: person.identity_id, display_name: person.display_name } : null;
+  $("filter-person").value = filterPerson ? filterPerson.identity_id : "";
+  $("filter-person-search").value = filterPerson ? filterPerson.display_name : "";
+  closePersonList();
+  if (load) {
+    photoSearch = null;  // their visits, not a photo's
+    loadHistory();
+  }
+}
+
+function closePersonList() {
+  $("person-list").hidden = true;
+  $("filter-person-search").setAttribute("aria-expanded", "false");
+  $("filter-person-search").removeAttribute("aria-activedescendant");
+}
+
+function personOption(person, index) {
+  const groups = personGroups(person);
+  const seen = person.last_seen ? `${person.visits} visit${person.visits === 1 ? "" : "s"} · ${ago(person.last_seen)}` : "never seen";
+  const option = el("li", { role: "option", id: `person-option-${index}`, class: "combo-option", "aria-selected": "false" },
+    avatar(person),
+    el("span", { class: "combo-name" }, el("strong", {}, person.display_name), ...groups.slice(0, 2).map(groupChip)),
+    el("span", { class: "combo-meta" }, seen));
+  // The press keeps the focus in the box, so that the list stays open; a tap or click chooses, a swipe scrolls.
+  option.addEventListener("mousedown", (event) => event.preventDefault());
+  option.addEventListener("click", () => choosePerson(person));
+  return option;
+}
+
+async function showPersonList() {
+  const box = $("filter-person-search");
+  const typed = filterPerson && box.value === filterPerson.display_name ? "" : box.value.trim();
+  const mine = ++personAsked;
+  let found;
+  try {
+    // Nothing typed: the most recently seen first, the people most often looked for.
+    found = await findPeople(typed, { limit: 20, sort: typed ? "name" : "recent" });
+  } catch (error) {
+    return say("history-message", explain(error), "error");
+  }
+  if (mine !== personAsked || document.activeElement !== box) return;
+  personMatches = found;
+  // Typed: the first match. Not typed: whoever is chosen, if in the list; else "Anybody".
+  personActive = typed ? (found.length ? 0 : -1) : found.findIndex((p) => p.identity_id === filterPerson?.identity_id);
+  const anybody = el("li", { role: "option", id: "person-option-any", class: "combo-option any", "aria-selected": "false" },
+    el("span", { class: "combo-name" }, "Anybody"), el("span", { class: "combo-meta" }, "every visit"));
+  anybody.addEventListener("mousedown", (event) => event.preventDefault());
+  anybody.addEventListener("click", () => choosePerson(null));
+  const list = $("person-list");
+  list.replaceChildren(anybody, ...found.map(personOption));
+  if (!found.length) list.append(el("li", { class: "combo-empty" }, typed ? `Nobody's name has “${typed}” in it.` : "No people added yet."));
+  else if (found.length === 20) list.append(el("li", { class: "combo-empty" }, "Type more of the name to find others."));
+  list.hidden = false;
+  box.setAttribute("aria-expanded", "true");
+  markPersonActive();
+}
+
+function markPersonActive() {
+  const options = [...$("person-list").querySelectorAll("[role=option]")];
+  options.forEach((option, i) => option.setAttribute("aria-selected", String(i === personActive + 1)));
+  const active = options[personActive + 1];
+  if (active) {
+    $("filter-person-search").setAttribute("aria-activedescendant", active.id);
+    active.scrollIntoView({ block: "nearest" });
+  }
+}
+
+$("filter-person-search").addEventListener("focus", () => { $("filter-person-search").select(); showPersonList(); });
+// Still in the box after choosing: a click opens the list again.
+$("filter-person-search").addEventListener("click", () => { if ($("person-list").hidden) showPersonList(); });
+$("filter-person-search").addEventListener("input", later(() => showPersonList(), 180));
+// The box's own ×: anybody again.
+$("filter-person-search").addEventListener("search", () => {
+  if (!$("filter-person-search").value && filterPerson) choosePerson(null);
+});
+$("filter-person-search").addEventListener("keydown", (event) => {
+  const open = !$("person-list").hidden;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    if (!open) return void showPersonList();
+    const step = event.key === "ArrowDown" ? 1 : -1;
+    personActive = Math.max(-1, Math.min(personMatches.length - 1, personActive + step));
+    markPersonActive();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    if (open) choosePerson(personActive >= 0 ? personMatches[personActive] : null);
+  } else if (event.key === "Escape" && open) {
+    event.stopPropagation();
+    closePersonList();
+  }
+});
+// Left without choosing: the box shows who is chosen again; left empty, anybody.
+$("filter-person-search").addEventListener("blur", () => {
+  closePersonList();
+  if (!$("filter-person-search").value.trim() && filterPerson) return void choosePerson(null);
+  $("filter-person-search").value = filterPerson ? filterPerson.display_name : "";
+});
+
+// The chosen person at the top of their visits, like the head of a call log.
+let personCardFor = null;
+
+async function showPersonCard() {
+  const card = $("person-card");
+  if (!filterPerson) {
+    personCardFor = null;
+    card.hidden = true;
+    return;
+  }
+  const id = filterPerson.identity_id;
+  if (personCardFor === id && !card.hidden) return;
+  personCardFor = id;
+  let person;
+  try {
+    person = await api(`/dashboard/api/people/${encodeURIComponent(id)}`);
+  } catch (error) {
+    if (personCardFor !== id) return;
+    card.replaceChildren(el("p", { class: "muted" }, error.status === 404 ? "This person is no longer registered." : explain(error)));
+    card.hidden = false;
+    return;
+  }
+  if (personCardFor !== id) return;
+  const stat = (value, label) => el("div", { class: "stat" }, el("strong", {}, value), el("span", {}, label));
+  const when = (iso) => iso ? el("span", { title: fullTime.format(new Date(iso)) }, ago(iso)) : "never";
+  const cameras = person.cameras || [];
+  card.replaceChildren(
+    el("div", { class: "person-photo" }, avatar(person)),
+    el("div", { class: "person-main" },
+      el("div", { class: "person-name" }, el("span", {}, person.display_name), ...personGroups(person).map(groupChip)),
+      el("div", { class: "stats" },
+        stat(String(person.visits), person.visits === 1 ? "visit in all" : "visits in all"),
+        stat(when(person.last_seen), "last seen"),
+        stat(when(person.first_seen), "first seen"),
+        stat(cameras.length ? cameras[0].camera : "–", cameras.length > 1 ? `mostly; also ${cameras.slice(1).map((c) => c.camera).join(", ")}` : "where seen"))),
+    el("div", { class: "person-actions" },
+      el("button", { type: "button", class: "quiet small-button", onclick: () => {
+        $("people-search").value = person.display_name;
+        openTab("people");
+      } }, "Open in People"),
+      el("button", { type: "button", class: "link", onclick: () => choosePerson(null) }, "Clear")));
+  card.hidden = false;
+}
+
+// ---- Activity: quick choices of days ----
+
+function isoDay(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function daysBack(days) {
+  const day = new Date();
+  day.setDate(day.getDate() - days);
+  return isoDay(day);
+}
+
+const QUICK_DAYS = { all: ["", ""], 0: () => [daysBack(0), daysBack(0)], 1: () => [daysBack(1), daysBack(1)],
+  7: () => [daysBack(6), daysBack(0)], 30: () => [daysBack(29), daysBack(0)] };
+
+// Which quick choice the From and Until dates are, if any.
+function showQuickDates() {
+  const range = [$("filter-since").value, $("filter-until").value];
+  for (const button of document.querySelectorAll(".quick-dates [data-days]")) {
+    const wanted = button.dataset.days === "all" ? ["", ""] : QUICK_DAYS[button.dataset.days]();
+    button.setAttribute("aria-pressed", String(wanted[0] === range[0] && wanted[1] === range[1]));
+  }
+}
+
+for (const button of document.querySelectorAll(".quick-dates [data-days]")) {
+  button.addEventListener("click", () => {
+    const [since, until] = button.dataset.days === "all" ? ["", ""] : QUICK_DAYS[button.dataset.days]();
+    $("filter-since").value = since;
+    $("filter-until").value = until;
+    showQuickDates();
+    refreshActivity();
+  });
+}
+
+// What Activity shows now: visits by the filters, or the visits with a face like the chosen photo.
+function refreshActivity() {
+  if (photoSearch) runPhotoSearch();
+  else loadHistory();
+}
+
 // Typing a name only narrows the list of people; choosing one of them changes what is shown.
-$("history-filters").addEventListener("change", (event) => { if (event.target.id !== "filter-person-search") loadHistory(); });
-$("history-filters").addEventListener("reset", () => setTimeout(() => loadHistory()));
-$("history-refresh").addEventListener("click", () => loadHistory());
+$("history-filters").addEventListener("change", (event) => {
+  if (event.target.id === "filter-person-search") return;  // typing a name only narrows the list of people
+  if (event.target.type === "date") showQuickDates();
+  refreshActivity();
+});
+// Clear all: the person and the photo too, at once. The form empties its own fields after this event,
+// so the days and the list are shown again a moment later.
+let quietReset = false;
+$("history-filters").addEventListener("reset", () => {
+  filterPerson = null;
+  photoSearch = null;
+  $("filter-person").value = "";  // a hidden field is not emptied by a reset: its value is its default
+  const quiet = quietReset;
+  quietReset = false;
+  setTimeout(() => {
+    showQuickDates();
+    if (!quiet) refreshActivity();
+  });
+});
+// Empty filters, without loading: whoever calls this chooses and loads next.
+function clearFilters() {
+  quietReset = true;
+  $("history-filters").reset();
+}
+$("history-refresh").addEventListener("click", () => refreshActivity());
 $("history-more").addEventListener("click", () => loadHistory({ more: true }));
 
 $("history-export").addEventListener("click", async () => {
@@ -1666,27 +2615,49 @@ function avatar(person) {
   return frame;
 }
 
+// A person's groups, ticked in a list under them: several can be ticked.
 function groupPicker(person) {
-  const picker = el("select", { "aria-label": `Group of ${person.display_name}`, class: "group-picker" },
-    el("option", { value: "" }, "No group"),
-    ...Object.entries(GROUP_NAMES).map(([value, label]) => el("option", { value }, label)));
-  picker.value = person.group || "";
-  picker.disabled = !can("operator");
-  picker.addEventListener("change", async () => {
-    const group = picker.value || null;
+  const summary = el("summary", { "aria-label": `Groups of ${person.display_name}` });
+  const showChosen = () => {
+    const keys = personGroups(person);
+    summary.replaceChildren(...(keys.length ? keys.map(groupChip) : [el("span", { class: "muted" }, "No group")]));
+  };
+  showChosen();
+  const choices = el("div", { class: "choices" }, ...groupList.map((group) => {
+    const box = el("input", { type: "checkbox", value: group.key });
+    box.checked = personGroups(person).includes(group.key);
+    box.disabled = !can("operator");
+    return el("label", { class: "check" }, box, group.name + (group.hidden ? " (hidden)" : ""));
+  }));
+  if (!groupList.length) choices.append(el("span", { class: "muted" }, "No groups yet: add them on the Groups page."));
+  // One group at a time: groups somebody else gave them meanwhile, even ones this page has not seen, stay.
+  choices.addEventListener("change", async (event) => {
+    const box = event.target;
     try {
-      await api(`/dashboard/api/people/${person.identity_id}/group`, {
-        method: "PUT", body: JSON.stringify({ group }),
-      });
-      person.group = group;
-      say("people-message", group ? `${person.display_name} is now in the group ${GROUP_NAMES[group]}.` : `${person.display_name} is in no group now.`, "success");
+      const answer = await api(`/dashboard/api/people/${person.identity_id}/groups/${encodeURIComponent(box.value)}`,
+        { method: box.checked ? "PUT" : "DELETE" });
+      person.groups = answer.groups;
+      person.group = answer.group;
+      if (answer.groups.some((key) => !groupOf(key))) await loadGroups().catch(() => {});
+      showChosen();
+      for (const each of choices.querySelectorAll("input")) each.checked = answer.groups.includes(each.value);
+      say("people-message", answer.groups.length
+        ? `${person.display_name} is now in ${answer.groups.map(groupName).join(", ")}.`
+        : `${person.display_name} is in no group now.`, "success");
     } catch (error) {
-      picker.value = person.group || "";
+      for (const box of choices.querySelectorAll("input")) box.checked = personGroups(person).includes(box.value);
       say("people-message", explain(error), "error");
     }
   });
-  return picker;
+  return el("details", { class: "group-picker" }, summary, choices);
 }
+
+// An open list of groups closes when somebody clicks elsewhere.
+document.addEventListener("click", (event) => {
+  for (const open of document.querySelectorAll("details.group-picker[open], details.row-menu[open]")) {
+    if (!open.contains(event.target)) open.open = false;
+  }
+});
 
 // The camera's face next to the registered one, for each person named at the visit.
 function faceCrop(bitmap, bbox, side = 128) {
@@ -1815,13 +2786,14 @@ async function pollAlerts(state) {
 function showUnread() {
   const badge = $("alerts-count");
   const count = alerting ? alerting.unread : 0;
-  badge.hidden = !count;
-  badge.textContent = String(count);
+  badge.hidden = $("nav-alerts-count").hidden = !count;
+  badge.textContent = $("nav-alerts-count").textContent = String(count);
   $("alerts-open").setAttribute("aria-label", count ? `Alerts, ${count} new` : "Alerts");
 }
 
 function showToast(alert) {
   const main = alert.categories[0];
+  if (!["known", "unknown"].includes(main) && !groupOf(main)) loadGroups().catch(() => {});  // a group added since
   const named = alert.people.find((p) => !p.rejected && p.display_name);
   const camera = el("span", { class: "face-box" });
   if (alert.has_photo) {
@@ -1839,9 +2811,9 @@ function showToast(alert) {
     });
     sides.push(el("figure", {}, registered, el("figcaption", {}, "Registered")));
   }
-  const toast = el("div", { class: `toast ${main}`, role: "alert" },
+  const toast = el("div", { class: `toast ${BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom"}`, role: "alert" },
     el("div", { class: "toast-head" },
-      el("strong", {}, CATEGORY_NAMES[main]),
+      el("strong", {}, categoryName(main)),
       el("span", { class: "muted" }, `${alert.camera_name} · ${timeOfDay.format(new Date(alert.observed_at))}`)),
     el("p", {}, eventTitle(alert)),
     el("div", { class: "faces-side" }, ...sides),
@@ -1860,7 +2832,6 @@ function showToast(alert) {
   }
 }
 
-const timeOfDay = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 
 $("alerts-open").addEventListener("click", async () => {
   if (alerting) alerting.unread = 0;
@@ -1876,7 +2847,9 @@ $("alerts-open").addEventListener("click", async () => {
     say("alerts-message", answer.alerts.length ? "" : "No alerts today.");
     $("alerts-list").replaceChildren(...answer.alerts.map((alert) => {
       const card = eventCard(alert);
-      card.querySelector(".chips").prepend(el("span", { class: `chip category ${alert.categories[0]}` }, CATEGORY_NAMES[alert.categories[0]]));
+      const main = alert.categories[0];
+      const kind = BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom";
+      card.querySelector(".chips").prepend(el("span", { class: `chip category ${kind}` }, categoryName(main)));
       card.addEventListener("click", () => dialog.close(), { capture: true });
       return card;
     }));
@@ -1903,13 +2876,24 @@ async function loadSettings() {
 }
 
 function fillSettings(values, info) {
-  $("settings-alerts").replaceChildren(...Object.entries(CATEGORY_NAMES).map(([category, label]) => el("tr", {},
-    el("th", { scope: "row" }, category === "known" ? "Known person, in no group" : label),
+  if (info.groups) {
+    groupList = info.groups;
+    fillGroupChoices();
+    fillGroups();
+  }
+  const rows = [
+    ...groupList.map((group) => [group.key, group.name, group]),
+    ["known", "Known person, in no group", null],
+    ["unknown", "Unknown person", null],
+  ];
+  // A hidden group's rules are kept, but none applies: shown, not changeable, until it is shown again.
+  $("settings-alerts").replaceChildren(...rows.map(([category, label, group]) => el("tr", {},
+    el("th", { scope: "row" }, label, group?.hidden ? el("span", { class: "muted small" }, " · hidden: no alerts") : ""),
     ...["popup", "sound", "send"].map((rule) => {
       const box = el("input", { type: "checkbox", "data-category": category, "data-rule": rule,
         "aria-label": `${label}: ${{ popup: "pop-up", sound: "sound", send: "send alert" }[rule]}` });
-      box.checked = Boolean(values.alerts[category][rule]);
-      box.disabled = !can("admin");
+      box.checked = Boolean(group ? group[rule] : values.alerts[category]?.[rule]);
+      box.disabled = !can("admin") || Boolean(group?.hidden);
       return el("td", {}, box);
     }))));
   $("settings-match").value = Math.round(values.match_min_similarity * 100);
@@ -1956,7 +2940,7 @@ async function saveSettings(body, done) {
 $("settings-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const alerts = {};
-  for (const box of $("settings-alerts").querySelectorAll("input")) {
+  for (const box of $("settings-alerts").querySelectorAll("input:not(:disabled)")) {
     (alerts[box.dataset.category] ||= {})[box.dataset.rule] = box.checked;
   }
   saveSettings({
@@ -1967,52 +2951,262 @@ $("settings-form").addEventListener("submit", (event) => {
   }, "Saved. It applies to every camera within a few seconds.");
 });
 
+// ---- Groups (Settings) ----
+
+function fillGroups() {
+  const admin = can("admin");
+  const last = groupList.length - 1;
+  $("groups-list").replaceChildren(...groupList.map((group, index) => {
+    const name = el("input", { type: "text", value: group.name, maxlength: "40", "aria-label": `Name of the group ${group.name}` });
+    name.disabled = !admin;
+    name.addEventListener("change", () => {
+      const wanted = name.value.trim();
+      if (!wanted || wanted === group.name) { name.value = group.name; return; }
+      changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { name: wanted }, `Renamed to ${wanted}.`);
+    });
+    const order = el("span", { class: "order" });
+    if (!group.first) {
+      const up = el("button", { type: "button", class: "quiet", "aria-label": `Move ${group.name} up` }, "↑");
+      const down = el("button", { type: "button", class: "quiet", "aria-label": `Move ${group.name} down` }, "↓");
+      up.disabled = !admin || index <= 1;  // Blocked stays first
+      down.disabled = !admin || index >= last;
+      up.addEventListener("click", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { position: index - 1 }, `${group.name} moved up.`));
+      down.addEventListener("click", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { position: index + 1 }, `${group.name} moved down.`));
+      order.append(up, down);
+    } else {
+      order.append(el("span", { class: "muted small" }, "always first"));
+    }
+    const hidden = el("input", { type: "checkbox", "aria-label": `Hide ${group.name}` });
+    hidden.checked = group.hidden;
+    hidden.disabled = !admin || group.first;  // Blocked is never hidden
+    hidden.addEventListener("change", () => changeGroups(`/dashboard/api/groups/${group.key}`, "PATCH", { hidden: hidden.checked },
+      hidden.checked ? `${group.name} is hidden: no alerts, and left out of Activity, the overview and the live view.` : `${group.name} is shown again.`));
+    const actions = el("td", { class: "actions" });
+    if (!group.first) {
+      const remove = el("button", { type: "button", class: "quiet", "data-needs": "admin" }, "Delete");
+      remove.addEventListener("click", () => {
+        const who = group.members === 1 ? "Its 1 person stays" : `Its ${group.members} people stay`;
+        if (!window.confirm(`Delete the group ${group.name}? ${who} in their other groups, or in none. Their visits are kept.`)) return;
+        changeGroups(`/dashboard/api/groups/${group.key}`, "DELETE", null, `${group.name} deleted.`);
+      });
+      actions.append(remove);
+    }
+    return el("tr", {}, el("td", {}, name), el("td", {}, String(group.members)), el("td", {}, order), el("td", {}, hidden), actions);
+  }));
+}
+
+async function changeGroups(path, method, body, done) {
+  say("groups-message", "Saving…");
+  try {
+    groupList = await api(path, body === null ? { method } : { method, body: JSON.stringify(body) });
+  } catch (error) {
+    fillGroups();  // as they are on the server
+    return say("groups-message", explain(error), "error");
+  }
+  fillGroupChoices();
+  say("groups-message", done, "success");
+  listsChanged = true;
+  await loadSettings();  // the alert rules follow the groups
+  say("groups-message", done, "success");
+}
+
+$("group-add").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const name = $("group-add-name").value.trim();
+  if (!name) return;
+  changeGroups("/dashboard/api/groups", "POST", { name }, `${name} added at the end of the list. Put people in it on the People page.`)
+    .then(() => { if (groupList.some((group) => group.name === name)) $("group-add-name").value = ""; });
+});
+
+// The menu of Settings' sections: goes to one, and shows which one is on screen.
+for (const button of document.querySelectorAll(".settings-nav [data-section]")) {
+  button.addEventListener("click", () => $(button.dataset.section).scrollIntoView({
+    behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" }));
+}
+if ("IntersectionObserver" in window) {
+  const sectionWatcher = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      for (const button of document.querySelectorAll(".settings-nav [data-section]")) {
+        button.classList.toggle("here", button.dataset.section === entry.target.id);
+      }
+    }
+  }, { rootMargin: "-80px 0px -60% 0px" });
+  for (const section of document.querySelectorAll("#settings-form > section")) sectionWatcher.observe(section);
+}
+
 // Removes the changes, so that a later change of the server's .env file applies again.
 $("settings-reset").addEventListener("click", () => saveSettings(null, "The server's values are used again."));
 
 // ---- Search by photo ----
 
+// Activity's Find by photo: the visits with a face like the photo's, among those the filters show.
+let photoSearch = null;  // { bitmap, blob } of the photo searched with, while Activity shows its results
+let photoAsked = 0;
+
 $("search-file").addEventListener("change", async (event) => {
   const file = event.target.files[0];
   event.target.value = "";
   if (!file) return;
-  say("search-message", "Searching…");
-  $("search-result").hidden = true;
   let prepared;
   try {
     prepared = await toJpeg(file);
   } catch {
     return say("search-message", "This file cannot be opened as a photo.", "error");
   }
+  photoSearch = prepared;
+  if (currentTab !== "history") openTab("history");  // which searches with it
+  else runPhotoSearch();
+});
+
+$("search-clear").addEventListener("click", () => { photoSearch = null; loadHistory(); });
+
+// From the sidebar: Activity, then the photo to search with.
+$("nav-search").addEventListener("click", () => {
+  showNav(false);
+  if (currentTab !== "history") openTab("history");
+  $("search-file").click();
+});
+
+// The filters in use, by the chips that show them (without the photo's own).
+function filtersInUse() {
+  return [...$("history-chips").querySelectorAll(".filter-chip")].map((chip) => chip.firstChild.textContent)
+    .filter((text) => text !== "Face like your photo");
+}
+
+async function runPhotoSearch() {
+  const prepared = photoSearch;
+  if (!prepared) return loadHistory();
+  const mine = ++photoAsked;
+  historyAsked++;  // a list still loading is no longer wanted
+  await fillFilterChoices().catch(() => {});  // the groups and cameras to choose from, on a first visit
+  if (mine !== photoAsked) return;
+  showHistoryChips();
+  showPersonCard();
+  $("history-list").hidden = true;
+  say("history-message", "");
+  say("search-message", "Searching for faces like this one…");
   const form = new FormData();
   form.append("frame", prepared.blob, "photo.jpg");
+  // No filter chosen: every visit, the hidden groups' too, as the search has always looked.
+  const used = filtersInUse();
+  const query = historyQuery();
+  if (used.length) query.set("filtered", "true");
   let result;
   try {
-    result = await api("/dashboard/api/search", { method: "POST", body: form });
+    result = await api(`/dashboard/api/search?${query}`, { method: "POST", body: form });
   } catch (error) {
-    return say("search-message", explain(error), "error");
+    if (mine === photoAsked) say("search-message", explain(error), "error");
+    return;
   }
+  if (mine !== photoAsked || photoSearch !== prepared) return;
   const crop = $("search-face");
   const g = crop.getContext("2d");
   g.clearRect(0, 0, crop.width, crop.height);
   if (result.face_box) g.drawImage(faceCrop(prepared.bitmap, result.face_box, crop.width), 0, 0);
-  const likeness = (item) => `${percent(item.similarity)} alike · ${item.likely ? "probably the same person" : "possibly"}`;
-  $("search-people").replaceChildren(...(result.people.length ? result.people.map((person) => el("li", { class: person.likely ? "known" : "unclear" },
-    el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name)),
-    el("span", { class: "detail" }, likeness(person)))) : [el("li", { class: "muted" }, "Nobody known looks like this.")]));
-  const scale = `"Probably" is ${percent(result.match_min_similarity)} alike or more, the match needed to name somebody; "possibly" is down to ${percent(result.lowest_shown)}.`;
+  $("search-scope").textContent = used.length
+    ? `Searched with your filters: ${used.join(", ")}.` : "Searched in every visit. The filters above narrow it.";
+  const likeness = (item) => `${percent(item.similarity)} match · ${item.likely ? "probably the same person" : "possibly"}`;
+  $("search-people").replaceChildren(...(result.people.length ? result.people.map((person) => {
+    const line = el("li", { class: `${person.likely ? "known" : "unclear"} pick` },
+      el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name)),
+      el("span", { class: "detail" }, likeness(person)),
+      el("button", { type: "button", class: "quiet small-button", onclick: () => choosePerson(person) }, "Their history"));
+    return line;
+  }) : [el("li", { class: "muted" }, "Nobody known looks like this.")]));
+  const scale = `A match says how alike two faces are. "Probably" is ${percent(result.match_min_similarity)} or more, the match needed to name somebody; "possibly" is down to ${percent(result.lowest_shown)}.`;
   $("search-hint").textContent = result.events.length
-    ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the most alike first. ${scale}`
-    : `No visit has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
+    ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the best match first. ${scale}`
+    : `No visit with these filters has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
+  searchShown = {};
+  forgetSearchPictures();
+  const moment = $("search-moment");
+  moment.hidden = true;
+  $("search-result").append(moment);  // out of the visits that are about to be replaced
   $("search-events").replaceChildren(...result.events.map((row) => {
     const card = eventCard(row);
     card.querySelector(".chips").append(el("span", { class: `chip ${row.likely ? "known" : ""}` }, likeness(row)));
-    return card;
+    // When on screen: not for a photo, which is one moment.
+    return row.seen && row.seen.visit_frames !== 1 ? el("div", { class: "search-hit" }, card, searchSeen(row)) : card;
   }));
   $("search-result").hidden = false;
   const several = result.faces_in_photo > 1 ? ` The photo has ${result.faces_in_photo} faces; the largest was used.` : "";
-  say("search-message", (result.events.length || result.people.length ? "Done." : "Nothing alike was found.") + several);
-});
+  say("search-message", (result.events.length || result.people.length ? "" : "No face matched.") + several);
+}
+
+// When the person whose face matched was on screen in a visit, with their face at each time.
+let searchShown = null;
+let searchUrls = [];
+
+function forgetSearchPictures() {
+  for (const url of searchUrls) URL.revokeObjectURL(url);
+  searchUrls = [];
+}
+
+function searchSeen(row) {
+  const seen = row.seen;
+  const who = seen.display_name || "This face";
+  const times = seen.segments.length;
+  const frames = seen.visit_frames ? ` of ${seen.visit_frames}` : "";
+  const moments = el("div", { class: "moments" });
+  const snaps = el("div", { class: "snaps" });
+  const box = el("div", { class: "search-seen" },
+    el("span", {}, `On screen ${times} time${times === 1 ? "" : "s"}, in ${seen.frames} frame${seen.frames === 1 ? "" : "s"}${frames}, ` +
+      `from ${clock(seen.first_ms)} to ${clock(seen.last_ms)} after the visit's first frame:`),
+    moments, snaps);
+  const hit = () => box.parentElement;
+  seen.segments.forEach((segment, i) => {
+    if (!segment.best) return;
+    const open = (button) => showSearchMoment(row, segment.best, button, hit());
+    const time = el("button", { class: "quiet", "aria-label": `Show ${who} at ${stretchText(segment)}` }, stretchText(segment));
+    time.addEventListener("click", () => open(time));
+    moments.append(time);
+    if (i >= MAX_SNAPSHOTS) return;
+    const holder = el("span", { class: "missing" }, "…");
+    const face = el("button", { title: `${who} at ${clock(segment.best.offset_ms)}` }, holder,
+      el("span", { class: "when" }, clock(segment.best.offset_ms)));
+    face.addEventListener("click", () => open(face));
+    snaps.append(face);
+    const mine = searchShown;
+    loadFace(holder, `/dashboard/api/events/${row.event_id}/frames/${segment.best.frame}/photo?track=${encodeURIComponent(seen.track_id)}`,
+      `${who} at ${clock(segment.best.offset_ms)}`, () => searchShown === mine, () => searchUrls);
+  });
+  return box;
+}
+
+async function showSearchMoment(row, sighting, button, hit) {
+  const click = ++momentClicks;
+  for (const chosen of document.querySelectorAll("#search-events .chosen")) chosen.classList.remove("chosen");
+  button.classList.add("chosen");
+  const figure = $("search-moment");
+  const caption = $("search-moment-caption");
+  hit.append(figure);
+  figure.hidden = false;
+  const seen = row.seen;
+  const frames = seen.visit_frames ? ` of ${seen.visit_frames}` : "";
+  const words = `${clock(sighting.offset_ms)} after the visit's first frame · frame ${sighting.frame + 1}${frames} · ` +
+    `${fullTime.format(new Date(sighting.timestamp_ms))} by the camera's clock`;
+  caption.textContent = "Loading the frame…";
+  const mine = searchShown;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(await apiBlob(`/dashboard/api/events/${row.event_id}/frames/${sighting.frame}/photo`));
+  } catch (error) {
+    if (click === momentClicks) caption.textContent = `${words}. ${error instanceof ApiError ? explain(error) : "This frame cannot be shown."}`;
+    return;
+  }
+  if (searchShown !== mine || click !== momentClicks) return;
+  const canvas = $("search-moment-canvas");
+  canvas.width = bitmap.width;
+  canvas.height = bitmap.height;
+  const g = canvas.getContext("2d");
+  g.drawImage(bitmap, 0, 0);
+  const name = seen.display_name || "This face";
+  drawBoxes(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, matched: Boolean(seen.identity_id), clear: sighting.clear,
+    display_name: name, similarity: seen.identity_id ? sighting.similarity : null }], () => name);
+  caption.textContent = words;
+  figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
 
 // ---- Accounts ----
 
@@ -2099,6 +3293,7 @@ const ACTIONS = [
   [/^sign out$/, "Signed out"],
   [/^add administrator$/, "Added an administrator on the server"],
   [/^GET \/dashboard\/api\/events\/\{event_id\}\/photo$/, "Looked at a visit's photo"],
+  [/^GET \/dashboard\/api\/events\/\{event_id\}\/frames\/\{frame\}\/photo$/, "Looked at a frame of a visit"],
   [/^GET \/dashboard\/api\/events\.csv$/, "Downloaded activity as a spreadsheet"],
   [/^GET \/dashboard\/api\/events$/, "Looked at the list of visits"],
   [/^GET \/dashboard\/api\/access-log$/, "Looked at the access record"],
@@ -2107,6 +3302,12 @@ const ACTIONS = [
   [/^POST \/dashboard\/api\/people\/import$/, "Added people from a ZIP"],
   [/^POST \/dashboard\/api\/search$/, "Searched by photo"],
   [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/group$/, "Changed a person's group"],
+  [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/groups$/, "Changed a person's groups"],
+  [/^PUT \/dashboard\/api\/people\/\{identity_id\}\/groups\/\{key\}$/, "Put a person in a group"],
+  [/^DELETE \/dashboard\/api\/people\/\{identity_id\}\/groups\/\{key\}$/, "Took a person out of a group"],
+  [/^POST \/dashboard\/api\/groups$/, "Added a group"],
+  [/^PATCH \/dashboard\/api\/groups\/\{key\}$/, "Changed a group"],
+  [/^DELETE \/dashboard\/api\/groups\/\{key\}$/, "Deleted a group"],
   [/^(PUT|DELETE) \/dashboard\/api\/settings$/, "Changed the settings"],
   [/^POST \/dashboard\/api\/users$/, "Added an account"],
   [/^PATCH \/dashboard\/api\/users\/\{user_id\}$/, "Changed an account"],
@@ -2120,6 +3321,7 @@ const ACTIONS = [
   [/^(PUT|DELETE) \/dashboard\/api\/events\/\{event_id\}\/done$/, "Marked a visit as reviewed, or not"],
   [/^POST \/dashboard\/api\/photo$/, "Checked a photo"],
   [/^POST \/dashboard\/api\/video$/, "Checked a video"],
+  [/^POST \/dashboard\/api\/events\/\{event_id\}\/compare$/, "Compared photos with a video"],
 ];
 
 function actionWords(row) {

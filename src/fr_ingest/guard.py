@@ -64,12 +64,14 @@ class RequestGuardMiddleware:
 # A ZIP of many people's photos, for the dashboard's import.
 IMPORT_PATH = "/dashboard/api/people/import"
 IMPORT_MAX_BYTES = 200 * 1024 * 1024
+# Where videos are sent: by cameras, and by the dashboard's Check a video. Both may be VIDEO_MAX_UPLOAD_BYTES.
+VIDEO_PATHS = frozenset({"/ingest/video", "/dashboard/api/video"})
 
 
 def max_body_bytes(path: str, settings: AppSettings) -> int:
     if path.rstrip("/") == IMPORT_PATH:
         return _FORM_OVERHEAD_BYTES + IMPORT_MAX_BYTES
-    is_video = path.rstrip("/") == "/ingest/video"
+    is_video = path.rstrip("/") in VIDEO_PATHS
     return _FORM_OVERHEAD_BYTES + (
         settings.video_max_upload_bytes if is_video else settings.ingest_max_upload_bytes
     )

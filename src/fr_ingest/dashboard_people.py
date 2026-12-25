@@ -13,18 +13,19 @@ from typing import Any
 
 import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
 from fr_core import event_faces, live_settings
-from fr_core.db.models import Identity, IdentityStatus, PersonConsent
+from fr_core.db.models import Event, EventFace, Identity, IdentityStatus, PersonConsent
 from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import FaceNotFoundError
 from fr_core.embeddings.quality import PhotoNotUsableError, reference_face
 from fr_core.embeddings.registration import RegistrationConflict, add_photo, register_face
 from fr_core.embeddings.store import search_matches
 from fr_core.settings import AppSettings
+from fr_core.visit.aggregate import times_of_track
 from fr_ingest import face_photos, history
 from fr_ingest.accounts import note
 from fr_ingest.deps import get_app_settings, get_s3_client
@@ -40,6 +41,9 @@ DEFAULT_PURPOSE = "Recognising them at our premises"
 SEARCH_MARGIN = 0.1
 SEARCH_FLOOR = 0.2
 SEARCH_EVENTS = 100
+# Reference photos compared with one video: enough for a few people with several photos each.
+COMPARE_MAX_PHOTOS = 20
+COMPARE_MAX_LABEL = 100
 
 # ZIP import: the photos in it, and what they may add up to once unpacked.
 IMPORT_MAX_ENTRIES = 2000
@@ -99,7 +103,23 @@ def _photo_bytes(name: str, data: bytes, max_bytes: int) -> bytes:
         raise PhotoProblem(str(exc)) from exc
 
 
-def search_by_photo(photo: bytes, settings: AppSettings) -> dict[str, Any]:
+def _visit_times(session: Any, hits: list[event_faces.Found]) -> dict[uuid.UUID, dict[str, Any]]:
+    """For each visit found, when the person whose face matched was on screen in it."""
+    if not hits:
+        return {}
+    meta = Event.metadata_json
+    parts = select(Event.id, meta["tracks"], meta["sightings"], meta["first_ts_ms"], meta["frame_count"])
+    found = {}
+    by_event = {hit.event_id: hit.track_id for hit in hits}
+    for event_id, tracks, sightings, first_ts_ms, frame_count in session.execute(parts.where(Event.id.in_(list(by_event)))):
+        metadata = {"tracks": tracks, "sightings": sightings, "first_ts_ms": first_ts_ms, "frame_count": frame_count}
+        if (times := times_of_track(metadata, by_event[event_id])) is not None:
+            found[event_id] = times
+    return found
+
+
+def search_by_photo(photo: bytes, settings: AppSettings, filters: history.Filters | None = None) -> dict[str, Any]:
+    """The people a photo's face looks like, and the visits with a face like it: only those ``filters`` show."""
     embedder = get_embedder(settings)
     try:
         faces = embedder.embed_all(photo, max_faces=settings.embed_max_faces_per_frame)
@@ -113,12 +133,15 @@ def search_by_photo(photo: bytes, settings: AppSettings) -> dict[str, Any]:
     with session_scope() as session:
         people = search_matches(session, face.embedding, model_name=embedder.model_name, min_similarity=lowest)[:5]
         found = event_faces.search(session, face.embedding, model_name=embedder.model_name, min_similarity=lowest,
-                                   limit=SEARCH_EVENTS, people=[p.identity_id for p in people if p.similarity >= match])
+                                   limit=SEARCH_EVENTS, people=[p.identity_id for p in people if p.similarity >= match],
+                                   within=history.event_ids(filters) if filters is not None else None)
         rows = history.events_by_id(session, [hit.event_id for hit in found])
+        timed = _visit_times(session, [hit for hit in found if hit.track_id])
     events = []
     for hit in found:
         if hit.event_id in rows:
-            events.append({**rows[hit.event_id], "similarity": hit.similarity, "likely": hit.similarity >= match})
+            events.append({**rows[hit.event_id], "similarity": hit.similarity, "likely": hit.similarity >= match,
+                           "seen": timed.get(hit.event_id)})
     return {
         "faces_in_photo": len(faces),
         "face_box": list(face.bbox) if face.bbox else None,
@@ -131,6 +154,75 @@ def search_by_photo(photo: bytes, settings: AppSettings) -> dict[str, Any]:
         ],
         "events": events,
     }
+
+
+# ---- Reference photos compared with one visit ----
+
+
+def _largest_face(embedder: Any, photo: bytes, max_faces: int) -> tuple[Any, int]:
+    try:
+        faces = embedder.embed_all(photo, max_faces=max_faces)
+    except FaceNotFoundError:
+        faces = []
+    if not faces:
+        return None, 0
+    return max(faces, key=lambda f: (f.bbox[2] - f.bbox[0]) * (f.bbox[3] - f.bbox[1]) if f.bbox else 0), len(faces)
+
+
+def compare_with_visit(
+    event_id: uuid.UUID, photos: list[tuple[str, str, bytes]], settings: AppSettings,
+) -> dict[str, Any]:
+    """Which people of a visit look like the reference photos: (label, file name, JPEG) each.
+
+    The photos of one label are one person: a track matches them as well as their best photo does.
+    Nothing is kept: neither the photos nor their faces.
+    """
+    embedder = get_embedder(settings)
+    match = settings.match_min_similarity
+    lowest = max(SEARCH_FLOOR, match - SEARCH_MARGIN)
+    people: dict[str, dict[str, Any]] = {}
+    faces = []  # (person, embedding): found before the database is opened, so as not to hold a connection meanwhile
+    for label, name, photo in photos:
+        person = people.setdefault(label, {"label": label, "photos": [], "best": {}})
+        face, count = _largest_face(embedder, photo, settings.embed_max_faces_per_frame)
+        if face is None:
+            person["photos"].append({"file": name, "used": False, "problem": "no face was found in this photo"})
+            continue
+        note = f"{count} faces in it; the largest was used" if count > 1 else None
+        person["photos"].append({"file": name, "used": True, "problem": note})
+        faces.append((person, face))
+    with session_scope() as session:
+        event = session.get(Event, event_id)
+        meta = event.metadata_json if event is not None and isinstance(event.metadata_json, dict) else {}
+        if not meta.get("visit_id"):
+            raise HTTPException(status_code=404, detail="visit not found")
+        kept = session.scalar(
+            select(func.count()).select_from(EventFace)
+            .where(EventFace.event_id == event_id, EventFace.model_name == embedder.model_name, EventFace.track_id.is_not(None))
+        )
+        if not kept and meta.get("tracks"):
+            # "Not found" would be wrong: there is nothing to compare with.
+            raise HTTPException(status_code=409, detail="this visit has no faces kept to compare photos with: it was "
+                                "recorded before this was possible, or with another face model")
+        for person, face in faces:
+            alike = (1.0 - EventFace.embedding.cosine_distance(face.embedding)).label("alike")
+            rows = session.execute(
+                select(EventFace.track_id, func.max(alike))
+                .where(EventFace.event_id == event_id, EventFace.model_name == embedder.model_name,
+                       EventFace.track_id.is_not(None))
+                .group_by(EventFace.track_id)
+            )
+            for track_id, similarity in rows:
+                person["best"][track_id] = max(person["best"].get(track_id, -1.0), float(similarity))
+    answer = []
+    for person in people.values():
+        found = sorted(person.pop("best").items(), key=lambda pair: pair[1], reverse=True)
+        person["matches"] = [
+            {"track_id": track_id, "similarity": round(similarity, 4), "likely": similarity >= match}
+            for track_id, similarity in found if similarity >= lowest
+        ]
+        answer.append(person)
+    return {"people": answer, "match_min_similarity": match, "lowest_shown": round(lowest, 4)}
 
 
 # ---- ZIP import ----
@@ -249,15 +341,14 @@ def import_people(
                 if not latest or latest[0]["action"] != "given":  # importing again records nothing twice
                     _add_consent(session, uuid.UUID(entry["identity_id"]), action="given", method=method, purpose=None,
                                  notes=f"Added from the ZIP file {source}", actor=actor)
-                if group:
-                    identity = session.get(Identity, uuid.UUID(entry["identity_id"]))
-                    if identity is not None:
-                        live_settings.set_group(identity, group)
+                if group:  # their other groups stay
+                    live_settings.add_to_group(session, uuid.UUID(entry["identity_id"]), group)
         report.append(entry)
     return report
 
 
-def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: list[Any]) -> None:
+def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: list[Any], filters: Any) -> None:
+    """``filters`` reads Activity's filters from a request, as for the list of visits."""
     del viewer, admin  # everything here needs an operator at least
 
     @app.get("/dashboard/api/people/{identity_id}/consent", dependencies=operator)
@@ -300,6 +391,8 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
     @app.post("/dashboard/api/search", dependencies=operator)
     def search(
         request: Request, frame: UploadFile = File(...), settings: AppSettings = Depends(get_app_settings),
+        filtered: bool = Query(default=False, description="Only the visits Activity's filters (the same parameters) show."),
+        chosen: history.Filters = Depends(filters),
     ) -> dict[str, Any]:
         """Where a face was seen: the people it looks like, and the visits with a face like it."""
         try:
@@ -307,8 +400,38 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
                                  settings.ingest_max_upload_bytes)
         except PhotoProblem as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
-        answer = search_by_photo(photo, settings)
+        answer = search_by_photo(photo, settings, chosen if filtered else None)
         note(request, people_found=len(answer["people"]), visits_found=len(answer["events"]))
+        return answer
+
+    @app.post("/dashboard/api/events/{event_id}/compare", dependencies=operator)
+    def compare(
+        request: Request,
+        event_id: uuid.UUID,
+        photos: list[UploadFile] = File(..., description="Reference photos, JPEG or PNG."),
+        labels: list[str] = Form(..., description="Who each photo is of, in the same order; one label is one person."),
+        settings: AppSettings = Depends(get_app_settings),
+    ) -> dict[str, Any]:
+        """Which people seen at a visit, such as a video, look like these photos. The photos are not kept."""
+        if len(photos) > COMPARE_MAX_PHOTOS:
+            raise HTTPException(status_code=422, detail=f"at most {COMPARE_MAX_PHOTOS} photos at a time")
+        if len(labels) != len(photos):
+            raise HTTPException(status_code=422, detail="give one label for each photo")
+        read = []
+        for upload, label in zip(photos, labels, strict=True):
+            label = label.strip()
+            if not label or len(label) > COMPARE_MAX_LABEL or "\x00" in label:
+                raise HTTPException(status_code=422, detail=f"each label is 1 to {COMPARE_MAX_LABEL} characters")
+            name = upload.filename or "photo.jpg"
+            try:
+                photo = _photo_bytes(name, upload.file.read(settings.ingest_max_upload_bytes + 1),
+                                     settings.ingest_max_upload_bytes)
+            except PhotoProblem as exc:
+                raise HTTPException(status_code=415, detail=f"{name}: {exc}") from exc
+            read.append((label, name, photo))
+        answer = compare_with_visit(event_id, read, settings)
+        note(request, photos=len(read), people=len(answer["people"]),
+             found=sum(1 for person in answer["people"] if person["matches"]))
         return answer
 
     @app.post("/dashboard/api/people/import", dependencies=operator)
@@ -317,13 +440,17 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
         archive: UploadFile = File(...),
         consent_method: str = Form(..., pattern="^(written|digital|verbal|other)$"),
         consent_confirmed: bool = Form(...),
-        group: str | None = Form(default=None, pattern="^(blocked|vip|staff)$"),
+        group: str | None = Form(default=None, pattern=live_settings.GROUP_KEY_PATTERN),
         settings: AppSettings = Depends(get_app_settings),
         s3: Any = Depends(get_s3_client),
     ) -> dict[str, Any]:
         """Add or complete many people at once, from a ZIP of their photos."""
         if not consent_confirmed:
             raise HTTPException(status_code=422, detail="confirm that everybody in the ZIP gave consent")
+        if group:
+            with session_scope() as session:
+                if group not in {known.key for known in live_settings.groups(session)}:
+                    raise HTTPException(status_code=422, detail=f"there is no group {group}")
         people, skipped = read_zip(archive.file, max_photo_bytes=settings.ingest_max_upload_bytes)
         if not people:
             raise HTTPException(status_code=422, detail="no photos were found in the ZIP")

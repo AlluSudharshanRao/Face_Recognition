@@ -58,6 +58,9 @@ _MAYBE_SAME_PERSON = 0.25
 _SAME_PLACE_MAX_GAP_MS = 5_000
 _EMBEDDINGS_PER_TRACK = 3
 
+# Sightings a few frames apart belong to one stretch of time on screen; a longer gap starts another.
+_SAME_STRETCH_MAX_FRAMES = 2
+
 
 @dataclass
 class VisitAggregate:
@@ -69,6 +72,7 @@ class VisitAggregate:
     request_ids: list[str] = field(default_factory=list)
     s3_keys: list[str] = field(default_factory=list)
     last_ts_ms: int = 0
+    first_ts_ms: int | None = None  # None: not known (a visit begun before it was kept)
     identities: dict[str, dict[str, Any]] = field(default_factory=dict)
     tracks: dict[str, dict[str, Any]] = field(default_factory=dict)
     next_track_seq: int = 1
@@ -95,6 +99,7 @@ class VisitAggregate:
             "request_ids": list(self.request_ids),
             "s3_keys": list(self.s3_keys),
             "last_ts_ms": self.last_ts_ms,
+            "first_ts_ms": self.first_ts_ms,
             "identities": dict(self.identities),
             "tracks": dict(self.tracks),
             "next_track_seq": self.next_track_seq,
@@ -118,6 +123,7 @@ class VisitAggregate:
             request_ids=list(data.get("request_ids") or []),
             s3_keys=list(data.get("s3_keys") or []),
             last_ts_ms=int(data.get("last_ts_ms") or 0),
+            first_ts_ms=None if data.get("first_ts_ms") is None else int(data["first_ts_ms"]),
             identities=dict(data.get("identities") or {}),
             tracks={tid: _current_track(data, track) for tid, track in (data.get("tracks") or {}).items()},
             next_track_seq=int(data.get("next_track_seq") or 1),
@@ -300,7 +306,9 @@ def _is_readable(face: dict[str, Any]) -> bool:
     return bool(face.get("identity_id")) or bool(face.get("clear", True))
 
 
-def _update_track(agg: VisitAggregate, track_id: str, face: dict[str, Any], *, timestamp_ms: int) -> None:
+def _update_track(
+    agg: VisitAggregate, track_id: str, face: dict[str, Any], *, timestamp_ms: int, frame: int,
+) -> None:
     track = agg.tracks.setdefault(
         track_id,
         {
@@ -318,6 +326,10 @@ def _update_track(agg: VisitAggregate, track_id: str, face: dict[str, Any], *, t
     track["last_ts_ms"] = timestamp_ms
     if face.get("bbox"):
         track["last_bbox"] = list(face["bbox"])
+    # When and where: [time, frame of the visit, match or None, box, clear]. Short, as a visit has many.
+    similarity = round(float(face["similarity"]), 4) if face.get("identity_id") and face.get("similarity") is not None else None
+    box = [round(float(v)) for v in face.get("bbox") or []][:4]
+    track.setdefault("seen", []).append([timestamp_ms, frame, similarity, box, int(_is_readable(face))])
     if not _is_readable(face):
         return
 
@@ -375,6 +387,8 @@ def record_frame_faces(
 
     agg.frame_count += 1
     agg.request_ids.append(request_id)
+    frame = len(agg.request_ids) - 1
+    agg.first_ts_ms = timestamp_ms if agg.first_ts_ms is None else min(agg.first_ts_ms, timestamp_ms)
     if s3_key:
         agg.s3_keys.append(s3_key)
 
@@ -391,7 +405,7 @@ def record_frame_faces(
     )
     for face, track_id in zip(faces, track_ids, strict=True):
         if track_id is not None:
-            _update_track(agg, track_id, face, timestamp_ms=timestamp_ms)
+            _update_track(agg, track_id, face, timestamp_ms=timestamp_ms, frame=frame)
         if not _is_readable(face):
             agg.unclear_face_sightings += 1
         elif face.get("identity_id"):
@@ -484,6 +498,87 @@ def tracks_for_event(aggregate: VisitAggregate) -> list[dict[str, Any]]:
         }
         for track in sorted(aggregate.tracks.values(), key=lambda t: int(str(t["track_id"])[1:]))
     ]
+
+
+def sightings_for_event(aggregate: VisitAggregate) -> dict[str, list[list[Any]]]:
+    """When and where each track was seen, for the event: see ``_update_track``."""
+    return {str(tid): list(track.get("seen") or []) for tid, track in aggregate.tracks.items()}
+
+
+def appearances(
+    tracks: list[dict[str, Any]], sightings: dict[str, list[list[Any]]], first_ts_ms: int | None,
+) -> list[dict[str, Any]]:
+    """Each person's times in a visit, from its event: every sighting, and the stretches they make.
+
+    ``offset_ms`` counts from the first frame of the visit: for a video, the time into the clip.
+    """
+    seen_at = [int(entry[0]) for rows in sightings.values() for entry in rows if entry]
+    start = first_ts_ms if first_ts_ms is not None else min(seen_at, default=0)  # 0 is a time like any other
+    found = []
+    for track in tracks:
+        rows = sorted((r for r in sightings.get(str(track.get("track_id"))) or [] if len(r) >= 2), key=lambda r: r[1])
+        if not rows:
+            continue
+        seen = [
+            {
+                "offset_ms": max(0, int(row[0]) - start),
+                "timestamp_ms": int(row[0]),
+                "frame": int(row[1]),
+                "similarity": row[2] if len(row) > 2 else None,
+                "bbox": list(row[3]) if len(row) > 3 and row[3] else [],
+                "clear": bool(row[4]) if len(row) > 4 else True,
+            }
+            for row in rows
+        ]
+        stretches: list[dict[str, Any]] = []
+        for one in seen:
+            last = stretches[-1] if stretches else None
+            if last is not None and one["frame"] - last["last_frame"] <= _SAME_STRETCH_MAX_FRAMES:
+                last.update(end_ms=one["offset_ms"], last_frame=one["frame"], frames=last["frames"] + 1)
+            else:
+                stretches.append({"start_ms": one["offset_ms"], "end_ms": one["offset_ms"],
+                                  "first_frame": one["frame"], "last_frame": one["frame"], "frames": 1})
+        found.append({
+            "track_id": track.get("track_id"),
+            "identity_id": track.get("identity_id"),
+            "display_name": track.get("display_name"),
+            "confirmed": bool(track.get("confirmed")),
+            "first_ms": seen[0]["offset_ms"],
+            "last_ms": seen[-1]["offset_ms"],
+            "segments": stretches,
+            "sightings": seen,
+        })
+    return found
+
+
+def best_sighting(appearance: dict[str, Any], segment: dict[str, Any]) -> dict[str, Any] | None:
+    """The frame to show for one stretch on screen: the best match, else a clear face, else the middle one."""
+    within = [s for s in appearance["sightings"] if segment["first_frame"] <= s["frame"] <= segment["last_frame"]]
+    scored = [s for s in within if isinstance(s["similarity"], (int, float))]
+    if scored:
+        return max(scored, key=lambda s: s["similarity"])
+    pool = [s for s in within if s["clear"]] or within
+    return pool[len(pool) // 2] if pool else None
+
+
+def times_of_track(metadata: dict[str, Any], track_id: str | None) -> dict[str, Any] | None:
+    """When one person of a visit was on screen, with a frame for each time; None when not known."""
+    if not track_id:
+        return None
+    found = appearances(metadata.get("tracks") or [], metadata.get("sightings") or {}, metadata.get("first_ts_ms"))
+    for entry in found:
+        if entry["track_id"] == track_id:
+            return {
+                "track_id": track_id,
+                "identity_id": entry["identity_id"] if entry["confirmed"] else None,
+                "display_name": entry["display_name"] if entry["confirmed"] else None,
+                "first_ms": entry["first_ms"],
+                "last_ms": entry["last_ms"],
+                "frames": len(entry["sightings"]),
+                "visit_frames": metadata.get("frame_count"),
+                "segments": [{**segment, "best": best_sighting(entry, segment)} for segment in entry["segments"]],
+            }
+    return None
 
 
 def unknown_track_count(aggregate: VisitAggregate) -> int:

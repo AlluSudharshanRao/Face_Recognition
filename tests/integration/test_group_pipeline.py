@@ -12,13 +12,15 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, delete, text
 
-from fr_core.db.models import Identity
+from fr_core.db.models import AuditLog, Event, EventFace, Identity
 from fr_core.embeddings.embedder import DeterministicEmbedder, FaceEmbedding, FaceNotFoundError
 from fr_core.schemas import FrameIncomingMessage
+from fr_core.settings import get_settings
 from fr_core.voting.factory import build_voter
 from fr_core.voting.types import SeenFace
 from fr_ingest.app import create_app
 from fr_ingest.deps import reset_cached_clients_for_tests
+from fr_ingest.results import STAGE_FETCH
 from fr_worker import worker
 from fr_worker.db import session_scope
 
@@ -138,7 +140,7 @@ def test_visit_is_not_named_after_one_frame(door) -> None:
 
 
 @pytest.mark.integration
-def test_video_end_to_end(door, tmp_path: Path) -> None:
+def test_video_end_to_end(door, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A stranger who only appears at the end of a long clip is still found."""
     cv2 = pytest.importorskip("cv2")
     import numpy as np
@@ -172,6 +174,82 @@ def test_video_end_to_end(door, tmp_path: Path) -> None:
     assert (result["status"], result["matched_identity_id"], result["frame_count"]) == ("finalized", alice, 80)
     assert result["summary"].endswith(" and 1 unknown at front")
     assert [t["hits"] for t in result["tracks"]] == [74, 6]
+
+    # When each was on screen, counted from the start of the clip, and the frames to show it.
+    seen_alice, stranger = result["appearances"]
+    assert (seen_alice["identity_id"], seen_alice["confirmed"], stranger["confirmed"]) == (alice, True, False)
+    assert (len(seen_alice["sightings"]), len(stranger["sightings"])) == (74, 6)
+    assert len(seen_alice["segments"]) == len(stranger["segments"]) == 1
+    assert seen_alice["first_ms"] == 0 and 36_000 <= seen_alice["last_ms"] < stranger["first_ms"]
+    assert 36_500 <= stranger["first_ms"] <= 37_500 and stranger["last_ms"] <= 40_000
+    moment = stranger["sightings"][0]
+    frame = f"/dashboard/api/events/{result['event_id']}/frames/{moment['frame']}/photo"
+    whole, face = door.client.get(frame), door.client.get(frame, params={"track": stranger["track_id"]})
+    assert (whole.status_code, face.status_code, whole.headers["content-type"]) == (200, 200, "image/jpeg")
+    picture = cv2.imdecode(np.frombuffer(whole.content, np.uint8), cv2.IMREAD_GRAYSCALE)
+    assert picture.shape == (64, 64) and picture.mean() > 128  # the bright part, where the stranger is
+    assert door.client.get(frame, params={"track": seen_alice["track_id"]}).status_code == 404  # she is not in it
+    assert door.client.get(f"/dashboard/api/events/{result['event_id']}/frames/80/photo").status_code == 404
+    small = door.client.get(frame, params={"size": "small"})
+    assert (small.status_code, small.headers["content-type"]) == (200, "image/jpeg")
+
+    # Opened from Activity, the visit says the same, first seen first.
+    opened = door.client.get(f"/dashboard/api/events/{result['event_id']}").json()
+    assert [(t["track_id"], t["identity_id"], t["frames"]) for t in opened["seen"]] == [
+        (seen_alice["track_id"], alice, 74), (stranger["track_id"], None, 6)]
+
+    # Search by photo finds the stranger in the clip, with when they were on screen.
+    # Under the model name the worker kept the faces with, as the real search uses the same model.
+    searcher = GroupEmbedder(model_name=get_settings().embedding_model_name)
+    monkeypatch.setattr("fr_ingest.dashboard_people.get_embedder", lambda _s: searcher)
+    found = door.client.post("/dashboard/api/search", files={"frame": ("z.jpg", door.photo("zoe"), "image/jpeg")})
+    assert found.status_code == 200, found.text
+    (visit,) = [row for row in found.json()["events"] if row["event_id"] == result["event_id"]]
+    seen = visit["seen"]
+    assert (seen["track_id"], seen["identity_id"], seen["frames"], seen["visit_frames"]) == (stranger["track_id"], None, 6, 80)
+    assert (seen["first_ms"], len(seen["segments"])) == (stranger["first_ms"], 1)
+    assert seen["segments"][0]["best"]["frame"] in {s["frame"] for s in stranger["sightings"]}
+
+    # Photos of people to look for: the stranger is found, somebody who is not there is not, and nothing is kept.
+    events_before = len(door.events())
+    with session_scope() as session:
+        people_before = session.query(Identity).count()
+    compared = door.client.post(
+        f"/dashboard/api/events/{result['event_id']}/compare",
+        files=[("photos", ("z1.jpg", door.photo("zoe"), "image/jpeg")), ("photos", ("z2.jpg", door.photo("zoe"), "image/jpeg")),
+               ("photos", ("b.jpg", door.photo("bob"), "image/jpeg")), ("photos", ("none.jpg", b"\xff\xd8[]\xff\xd9", "image/jpeg"))],
+        data={"labels": ["Zoe", "Zoe", "Bob", "Bob"]},
+    )
+    assert compared.status_code == 200, compared.text
+    zoe, bob = compared.json()["people"]
+    assert (zoe["label"], [m["track_id"] for m in zoe["matches"] if m["likely"]]) == ("Zoe", [stranger["track_id"]])
+    assert [p["used"] for p in zoe["photos"]] == [True, True]
+    assert (bob["label"], [m for m in bob["matches"] if m["likely"]]) == ("Bob", [])
+    assert bob["photos"][1] == {"file": "none.jpg", "used": False, "problem": "no face was found in this photo"}
+    assert len(door.events()) == events_before
+    with session_scope() as session:
+        assert session.query(Identity).count() == people_before  # nobody was added
+    nowhere = door.client.post(
+        f"/dashboard/api/events/{uuid.uuid4()}/compare",
+        files=[("photos", ("z1.jpg", door.photo("zoe"), "image/jpeg"))], data={"labels": ["Zoe"]},
+    )
+    assert (nowhere.status_code, nowhere.json()["detail"]) == (404, "visit not found")
+
+    # Once the camera photo is deleted, its frame says so.
+    with session_scope() as session:
+        request_id = session.get(Event, uuid.UUID(result["event_id"])).metadata_json["request_ids"][moment["frame"]]
+        session.execute(delete(AuditLog).where(AuditLog.request_id == str(request_id), AuditLog.stage == STAGE_FETCH))
+    gone = door.client.get(frame)
+    assert gone.status_code == 404 and gone.json()["detail"].startswith("the photo was deleted")
+
+    # A visit with nobody's faces kept (recorded before this was possible) cannot say "not found".
+    with session_scope() as session:
+        session.execute(delete(EventFace).where(EventFace.event_id == uuid.UUID(result["event_id"])))
+    unknowable = door.client.post(
+        f"/dashboard/api/events/{result['event_id']}/compare",
+        files=[("photos", ("z1.jpg", door.photo("zoe"), "image/jpeg"))], data={"labels": ["Zoe"]},
+    )
+    assert unknowable.status_code == 409 and "no faces kept" in unknowable.json()["detail"]
 
     timed_out = post(visit_id="later", wait_seconds="1")  # nobody is processing now
     assert (timed_out.status_code, timed_out.json()["status"]) == (202, "timeout")

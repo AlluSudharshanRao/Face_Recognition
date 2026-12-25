@@ -132,6 +132,10 @@ def test_large_bodies_are_refused_before_they_are_read() -> None:
     assert client.post("/ingest/frame", content=upload(9), headers=head).status_code == 413
     assert client.post("/ingest/video", content=upload(9), headers=head).status_code == 413
     assert client.post("/ingest/video", content=upload(2), headers=head).status_code != 413
+    # The dashboard's Check a video takes videos as large as the cameras' (it once had the photo limit, 6 MB).
+    assert client.post("/dashboard/api/video", content=upload(2), headers=head).status_code != 413
+    assert client.post("/dashboard/api/video", content=upload(9), headers=head).status_code == 413
+    assert client.post("/dashboard/api/photo", content=upload(2), headers=head).status_code == 413
 
 
 @pytest.mark.unit

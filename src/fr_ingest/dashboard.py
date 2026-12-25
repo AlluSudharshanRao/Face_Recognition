@@ -10,8 +10,10 @@ also sends a picture a second as the camera ``dashboard-live`` does, the same wa
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -22,13 +24,15 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import Path as PathPart
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from redis.exceptions import RedisError
 
 from fr_core import camera_lag, live_settings
-from fr_core.db.models import Event, FeedbackType, Identity, IdentityStatus
+from fr_core.db.models import AuditLog, Event, FeedbackType, Identity, IdentityStatus
 from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.matching import match_faces
@@ -38,7 +42,7 @@ from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings, get_settings
 from fr_core.visit.aggregate import VisitStore
 from fr_core.retention import apply_frame_retention
-from fr_ingest import face_photos, history
+from fr_ingest import face_photos, history, naming
 from fr_ingest import dashboard_accounts, dashboard_people
 from fr_ingest import accounts
 from fr_ingest.accounts import allow
@@ -52,13 +56,13 @@ from fr_ingest.deps import (
 from fr_ingest.identities import conflicts_as_http
 from fr_ingest.idempotency import IdempotencyStore
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
-from fr_ingest.results import fetch_match_outcome, wait_for_match_outcome_async
+from fr_ingest.results import STAGE_FETCH, fetch_match_outcome, wait_for_match_outcome_async
 from fr_ingest.visits import fetch_visit_outcome
 from fr_worker.db import session_scope
 
 logger = logging.getLogger("fr_ingest.dashboard")
 
-DEVICE = "dashboard"
+DEVICE = history.DASHBOARD_DEVICE
 # The face somebody clicked has to overlap the one found again by this much.
 _SAME_FACE_OVERLAP = 0.3
 # Live pictures share the computer with the worker; more at once would slow the cameras down.
@@ -71,7 +75,7 @@ _overviews: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _overviews_lock = threading.Lock()
 CAMERA = "Dashboard"
 # The live view, when it records: a camera of its own, so that its visits and cool-downs are its own.
-LIVE_DEVICE = "dashboard-live"
+LIVE_DEVICE = history.LIVE_DEVICE
 LIVE_CAMERA = "Live view"
 PHOTO_WAIT_SECONDS = 30.0
 _FILES = Path(__file__).resolve().parent / "static" / "dashboard"
@@ -135,6 +139,9 @@ def _box(text: str) -> list[float]:
 
 _CSV_ROWS = 10_000
 _SMALL_SIDE = 480
+# A face cut out of a frame: the face and this much of its size around it, at most _FACE_SIDE pixels.
+_FACE_MARGIN = 0.4
+_FACE_SIDE = 240
 
 
 def _filters(
@@ -144,10 +151,13 @@ def _filters(
     since: datetime | None = Query(default=None),
     until: datetime | None = Query(default=None),
     new_only: bool = Query(default=False, description="Leave out events marked as dealt with."),
-    group: str | None = Query(default=None, pattern="^(blocked|vip|staff)$", description="Visits of this group."),
+    group: str | None = Query(default=None, pattern=live_settings.GROUP_KEY_PATTERN, description="Visits of this group."),
+    hidden: bool = Query(default=False, description="Also visits of nobody but people of hidden groups."),
+    source: str | None = Query(default=None, pattern=f"^(?:{'|'.join(history.SOURCES)})$",
+                               description="camera, photo (Check a photo), video (Check a video) or live (the live view)."),
 ) -> history.Filters:
     return history.Filters(identity_id=identity_id, camera=camera, who=who, since=since, until=until,
-                           include_ignored=not new_only, group=group)
+                           include_ignored=not new_only, group=group, include_hidden=hidden, source=source)
 
 
 def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
@@ -162,8 +172,64 @@ def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
 def _stored_photo(event: Event, settings: AppSettings, s3: Any) -> bytes:
     if not event.raw_s3_key:
         raise HTTPException(status_code=404, detail="this event has no photo")
+    return _read_photo_key(event.raw_s3_key, settings, s3)
+
+
+def _frame_photo(event: Event, frame: int, settings: AppSettings, s3: Any) -> bytes:
+    """One frame of a visit, by its number in the visit (0 is the first)."""
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    request_ids = meta.get("request_ids") or []
+    if not meta.get("visit_id") or not 0 <= frame < len(request_ids):
+        raise HTTPException(status_code=404, detail="this visit has no such frame")
+    # Where each frame is stored is in the record of the worker fetching it.
+    with session_scope() as session:
+        key = session.scalar(
+            select(AuditLog.detail_json["s3_key"].astext)
+            .where(AuditLog.request_id == str(request_ids[frame]), AuditLog.stage == STAGE_FETCH)
+            .order_by(AuditLog.id)
+            .limit(1)
+        )
+    if not key:
+        raise HTTPException(
+            status_code=404, detail=f"the photo was deleted: photos are kept {settings.frame_retention_days} days",
+        )
+    return _read_photo_key(key, settings, s3)
+
+
+def _sighting_box(event: Event, frame: int, track_id: str) -> list[float]:
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    for row in (meta.get("sightings") or {}).get(track_id) or []:
+        if len(row) > 3 and row[1] == frame and len(row[3] or []) == 4:
+            return [float(v) for v in row[3]]
+    raise HTTPException(status_code=404, detail="this person was not seen in that frame")
+
+
+def _face_of(photo: bytes, box: list[float]) -> bytes:
+    """The face in ``box`` with some of its surroundings, small enough for a list."""
+    import cv2
+    import numpy as np
+
+    picture = cv2.imdecode(np.frombuffer(photo, np.uint8), cv2.IMREAD_COLOR)
+    if picture is None:
+        return photo
+    height, width = picture.shape[:2]
+    x1, y1, x2, y2 = box
+    margin = _FACE_MARGIN * max(x2 - x1, y2 - y1)
+    left, top = max(0, int(x1 - margin)), max(0, int(y1 - margin))
+    right, bottom = min(width, int(x2 + margin)), min(height, int(y2 + margin))
+    if right <= left or bottom <= top:
+        return _smaller(photo)
+    face = picture[top:bottom, left:right]
+    scale = _FACE_SIDE / max(face.shape[:2])
+    if scale < 1:
+        face = cv2.resize(face, (round(face.shape[1] * scale), round(face.shape[0] * scale)), interpolation=cv2.INTER_AREA)
+    ok, encoded = cv2.imencode(".jpg", face, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return encoded.tobytes() if ok else photo
+
+
+def _read_photo_key(key: str, settings: AppSettings, s3: Any) -> bytes:
     try:
-        return s3.get_object(Bucket=settings.s3_bucket_raw, Key=event.raw_s3_key)["Body"].read()
+        return s3.get_object(Bucket=settings.s3_bucket_raw, Key=key)["Body"].read()
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") in ("NoSuchKey", "404", "NotFound"):
             raise HTTPException(
@@ -239,15 +305,19 @@ class LiveShare:
 _live_share = LiveShare()
 
 
-def _recognise(photo: bytes, settings: AppSettings) -> dict[str, Any]:
+def _recognise(photo: bytes, settings: AppSettings, *, hide_hidden: bool = True) -> dict[str, Any]:
     if not _LIVE_AT_ONCE.acquire(blocking=False):
-        raise HTTPException(status_code=503, detail="busy with other live pictures", headers={"Retry-After": "1"})
+        raise HTTPException(status_code=503, detail="busy recognising other pictures; try again in a moment",
+                            headers={"Retry-After": "1"})
     try:
         started = time.perf_counter()
         faces, model_name = _faces_in(photo, settings)
         found = time.perf_counter()
         with session_scope() as session:
             rows = match_faces(session, faces, model_name=model_name, min_similarity=settings.match_min_similarity)
+            named = hide_hidden and any(row.get("identity_id") for row in rows)
+            hidden = live_settings.hidden_people(session) if named else set()
+        rows = [row for row in rows if row.get("identity_id") not in hidden]  # people of hidden groups: not shown
     finally:
         _LIVE_AT_ONCE.release()
     return {
@@ -263,10 +333,8 @@ def _who(display_name: str | None, identity_id: uuid.UUID | None) -> None:
         raise HTTPException(status_code=422, detail="give either a name or the person to add the face to")
 
 
-def _register_face(
-    photo: bytes, wanted: list[float], display_name: str | None, identity_id: uuid.UUID | None,
-    separate_person: bool, settings: AppSettings, s3: Any,
-) -> dict[str, Any]:
+def _clicked_face(photo: bytes, wanted: list[float], settings: AppSettings) -> tuple[FaceEmbedding, str]:
+    """The face in the photo where somebody clicked, if clear enough to register."""
     faces, model_name = _faces_in(photo, settings)
     overlaps = [(_overlap(wanted, face.bbox), face) for face in faces]
     best, face = max(overlaps, key=lambda pair: pair[0], default=(0.0, None))
@@ -276,6 +344,14 @@ def _register_face(
         check_reference_face(face)
     except PhotoNotUsableError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return face, model_name
+
+
+def _register_face(
+    photo: bytes, wanted: list[float], display_name: str | None, identity_id: uuid.UUID | None,
+    separate_person: bool, settings: AppSettings, s3: Any, *, clicked: tuple[FaceEmbedding, str] | None = None,
+) -> dict[str, Any]:
+    face, model_name = clicked or _clicked_face(photo, wanted, settings)
     common = {"vector": face.embedding, "model_name": model_name, "min_similarity": settings.match_min_similarity,
               "max_photos": settings.identity_max_photos}
     try:
@@ -294,16 +370,48 @@ def _register_face(
     return {"ok": True, **result}
 
 
+class VisitToName(BaseModel):
+    event_id: uuid.UUID
+    track_id: str | None = Field(default=None, max_length=16)
+
+
+class NameVisitsBody(BaseModel):
+    visits: list[VisitToName] = Field(min_length=1, max_length=naming.MAX_OTHERS)
+
+
+def _forget_overviews() -> None:
+    with _overviews_lock:
+        _overviews.clear()  # saved: the counts change, so the next overview is counted again
+
+
 class GroupBody(BaseModel):
-    group: str | None = Field(default=None, pattern="^(blocked|vip|staff)$")
+    group: str | None = Field(default=None, pattern=live_settings.GROUP_KEY_PATTERN)
+
+
+class GroupsBody(BaseModel):
+    groups: list[str] = Field(max_length=live_settings.MAX_GROUPS)
+
+
+def _groups_answer(session: Any) -> list[dict[str, Any]]:
+    counted = live_settings.members(session)
+    return [{**group.as_dict(), "members": counted.get(group.key, 0)} for group in live_settings.groups(session)]
+
+
+def _check_group_keys(keys: list[str]) -> None:
+    pattern = re.compile(live_settings.GROUP_KEY_PATTERN)
+    if any(not isinstance(key, str) or not pattern.match(key) for key in keys):
+        raise HTTPException(status_code=422, detail="a group is given by its key")
 
 
 def _settings_answer(settings: AppSettings) -> dict[str, Any]:
     """The settings in force, what each may be, and the ones only the environment sets."""
     with session_scope() as session:
-        values = live_settings.current(get_settings(), live_settings.stored(session))
+        known = live_settings.groups(session)
+        values = live_settings.current(get_settings(), live_settings.stored(session), known)
+        groups = _groups_answer(session)
     return {
         **values,
+        "groups": groups,
         "limits": {
             "match_min_similarity": list(live_settings.MATCH_LIMITS),
             "frame_retention_days": list(live_settings.RETENTION_LIMITS),
@@ -334,8 +442,7 @@ def _correct(event_id: uuid.UUID, kind: FeedbackType, identity_id: uuid.UUID | N
         history.set_correction(session, event_id, kind=kind, identity_id=identity_id, on=on)
         changed = history.get_event(session, event_id)
         assert changed is not None
-    with _overviews_lock:
-        _overviews.clear()  # saved: the counts change, so the next overview is counted again
+    _forget_overviews()
     return changed[1]
 
 
@@ -368,22 +475,40 @@ def add_dashboard(
     operator = [Depends(_enabled), Depends(allow("operator"))]
     admin = [Depends(_enabled), Depends(allow("admin"))]
     dashboard_accounts.add_routes(app, enabled=_enabled)
-    dashboard_people.add_routes(app, viewer=viewer, operator=operator, admin=admin)
+    dashboard_people.add_routes(app, viewer=viewer, operator=operator, admin=admin, filters=_filters)
 
     @app.post("/dashboard/api/photo", dependencies=operator)
     async def try_photo(
         request: Request,
         frame: UploadFile = File(...),
+        save: bool = Form(default=True, description="Keep it in Activity as a visit; if false, only recognise it."),
         settings: AppSettings = Depends(get_app_settings),
         store: IdempotencyStore = Depends(get_idempotency_store),
         s3: Any = Depends(get_s3_client),
         producer: Any = Depends(get_kafka_producer),
     ) -> dict[str, Any]:
-        """Send a photo as the camera "dashboard" does, and wait for the result."""
+        """Send a photo as the camera "dashboard" does, and wait for the result.
+
+        Not saved: recognised here, as the live view does; nothing is stored and nobody is notified.
+        """
         started = time.perf_counter()
+        if not save:
+            photo = _read_photo(frame, settings)
+            uploaded = _elapsed_ms(started)
+            answer = await asyncio.to_thread(_recognise, photo, settings, hide_hidden=False)
+            faces = answer["faces"]
+            named = [face for face in faces if face.get("matched")]
+            return {
+                "request_id": None, "saved": False, "faces": faces, "face_count": len(faces),
+                "match_status": "matched" if named else ("unknown" if faces else "no_face"), "matched": bool(named),
+                "min_similarity": answer["min_similarity"],
+                "timing_ms": {"upload": uploaded, "recognition": answer["timing_ms"]["total"], "total": _elapsed_ms(started)},
+            }
         accepted = await ingest_frame(
+            # A visit of one photo, so that it is kept in Activity and found by Search by photo, as a camera's.
             request, device_id=DEVICE, camera_name=CAMERA, timestamp_ms=int(time.time() * 1000), location=None,
-            visit_id=None, visit_end=False, wait_seconds=0, frame=frame, idempotency_key=None, settings=settings,
+            visit_id=f"{history.PHOTO_VISIT_PREFIX}{uuid.uuid4().hex}", visit_end=True, wait_seconds=0, frame=frame,
+            idempotency_key=None, settings=settings,
             claims=None, store=store, s3=s3, producer=producer,
         )
         body = json.loads(accepted.body)
@@ -393,6 +518,7 @@ def add_dashboard(
         return {
             **body,
             **outcome,
+            "saved": True,
             "timing_ms": {"upload": upload_ms, "recognition": _elapsed_ms(waiting), "total": _elapsed_ms(started)},
         }
 
@@ -548,27 +674,120 @@ def add_dashboard(
                                     description="Only people whose name holds this."),
         limit: int | None = Query(default=None, ge=1, le=500, description="One page of this many; all if left out."),
         offset: int = Query(default=0, ge=0, description="People to skip, for the next page."),
+        group: str | None = Query(default=None, pattern=f"^(?:{live_settings.GROUP_KEY_PATTERN[1:-1]}|{history.NO_GROUP})$",
+                                  description=f"Only people in this group; {history.NO_GROUP}: in no group."),
+        sort: str = Query(default="name", pattern=f"^(?:{'|'.join(history.PEOPLE_SORTS)})$",
+                          description="name, recent (seen most recently first), visits (most first) or added (newest first)."),
         settings: AppSettings = Depends(get_app_settings),
     ) -> list[dict[str, Any]]:
         """Registered people with photos, visits, and when they were seen first and last, by name.
 
-        ``X-Total-Count`` says how many people there are (who match ``search``), for pages.
+        ``X-Total-Count`` says how many people there are (who match ``search`` and ``group``), for pages.
         """
         with session_scope() as session:
             rows, total = history.people(session, model_name=get_embedder(settings).model_name, search=search,
-                                         limit=limit, offset=offset)
+                                         limit=limit, offset=offset, group=group, sort=sort)
         response.headers["X-Total-Count"] = str(total)
         return rows
 
-    @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
-    def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:
-        """Put somebody in a group (blocked, vip or staff), or in none. The alert rules use it."""
+    # ":uuid", so that /dashboard/api/people/consent-missing and the like are not taken for a person.
+    @app.get("/dashboard/api/people/{identity_id:uuid}", dependencies=viewer)
+    def person(identity_id: uuid.UUID, settings: AppSettings = Depends(get_app_settings)) -> dict[str, Any]:
+        """One registered person, as in the list (groups, consent, photos, visits, first and last seen), with the
+        ``cameras`` that saw them most."""
+        with session_scope() as session:
+            rows, _ = history.people(session, model_name=get_embedder(settings).model_name, identity_id=identity_id,
+                                     limit=1)
+            cameras = history.cameras_of(session, identity_id) if rows else []
+        if not rows:
+            raise HTTPException(status_code=404, detail="person not found")
+        return {**rows[0], "cameras": cameras}
+
+    def _put_in_groups(identity_id: uuid.UUID, keys: list[str]) -> dict[str, Any]:
+        return _change_groups_of(identity_id, lambda session: live_settings.set_groups(session, identity_id, keys))
+
+    def _change_groups_of(identity_id: uuid.UUID, change: Callable[[Any], Any]) -> dict[str, Any]:
         with session_scope() as session:
             identity = session.get(Identity, identity_id)
             if identity is None or identity.status != IdentityStatus.ACTIVE:
                 raise HTTPException(status_code=404, detail="identity not found")
-            live_settings.set_group(identity, body.group)
-            return {"identity_id": str(identity.id), "display_name": identity.display_name, "group": body.group}
+            try:
+                change(session)
+                groups = live_settings.groups_of(session, [identity_id])[str(identity_id)]
+            except live_settings.InvalidSetting as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            answer = {"identity_id": str(identity.id), "display_name": identity.display_name, "groups": groups,
+                      "group": groups[0] if groups else None}
+        with _overviews_lock:
+            _overviews.clear()  # hidden or not: the counts may change
+        return answer
+
+    @app.put("/dashboard/api/people/{identity_id}/groups", dependencies=operator)
+    def set_groups(identity_id: uuid.UUID, body: GroupsBody) -> dict[str, Any]:
+        """Put somebody in exactly these groups (none: in no group). The alert rules use them."""
+        _check_group_keys(body.groups)
+        return _put_in_groups(identity_id, body.groups)
+
+    # One group at a time, so that a change made meanwhile by somebody else on another screen is kept.
+    @app.put("/dashboard/api/people/{identity_id}/groups/{key}", dependencies=operator)
+    def add_to_group(identity_id: uuid.UUID, key: str = PathPart(pattern=live_settings.GROUP_KEY_PATTERN)) -> dict[str, Any]:
+        """Put somebody in this group too; their other groups stay."""
+        return _change_groups_of(identity_id, lambda session: live_settings.add_to_group(session, identity_id, key))
+
+    @app.delete("/dashboard/api/people/{identity_id}/groups/{key}", dependencies=operator)
+    def remove_from_group(identity_id: uuid.UUID, key: str = PathPart(pattern=live_settings.GROUP_KEY_PATTERN)) -> dict[str, Any]:
+        """Take somebody out of this group; their other groups stay."""
+        return _change_groups_of(identity_id, lambda session: live_settings.remove_from_group(session, identity_id, key))
+
+    @app.put("/dashboard/api/people/{identity_id}/group", dependencies=operator)
+    def set_group(identity_id: uuid.UUID, body: GroupBody) -> dict[str, Any]:
+        """Put somebody in this one group only, or in none."""
+        return _put_in_groups(identity_id, [body.group] if body.group else [])
+
+    # ---- Groups ----
+
+    @app.get("/dashboard/api/groups", dependencies=viewer)
+    def list_groups() -> list[dict[str, Any]]:
+        """Every group, the most urgent first, with its rules and how many people are in it."""
+        with session_scope() as session:
+            return _groups_answer(session)
+
+    def _changed_groups(change: Callable[[Any], Any]) -> list[dict[str, Any]]:
+        try:
+            with session_scope() as session:
+                change(session)
+                answer = _groups_answer(session)
+        except live_settings.InvalidSetting as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail="group not found") from exc
+        except IntegrityError as exc:  # the same name given at the same moment: the database refused the second
+            raise HTTPException(status_code=422, detail="there is a group with that name already") from exc
+        live_settings.forget()
+        with _overviews_lock:
+            _overviews.clear()  # hidden or not: the counts may change
+        return answer
+
+    @app.post("/dashboard/api/groups", dependencies=admin, status_code=201)
+    def create_group(request: Request, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """A new group, after the others: ``name``, and ``popup``, ``sound``, ``send`` and ``hidden`` (all off if left out)."""
+        answer = _changed_groups(lambda session: live_settings.create_group(session, body, actor=request.state.actor.name))
+        accounts.note(request, group=str(body.get("name"))[:60])
+        return answer
+
+    @app.patch("/dashboard/api/groups/{key}", dependencies=admin)
+    def change_group(request: Request, key: str, body: dict[str, Any]) -> list[dict[str, Any]]:
+        """Rename it, change its rules, hide or show it, or move it (``position`` 1 is just after Blocked)."""
+        _check_group_keys([key])
+        answer = _changed_groups(lambda session: live_settings.update_group(session, key, body, actor=request.state.actor.name))
+        accounts.note(request, changed=sorted(body)[:10])
+        return answer
+
+    @app.delete("/dashboard/api/groups/{key}", dependencies=admin)
+    def remove_group(key: str) -> list[dict[str, Any]]:
+        """Its people stay in their other groups, or are in none. Blocked cannot be deleted."""
+        _check_group_keys([key])
+        return _changed_groups(lambda session: live_settings.delete_group(session, key))
 
     @app.get("/dashboard/api/people/{identity_id}/photo", dependencies=viewer)
     def person_photo(
@@ -614,7 +833,10 @@ def add_dashboard(
     ) -> dict[str, Any]:
         """Change some settings; the others stay. They apply everywhere within a few seconds."""
         try:
-            changes = live_settings.validate(body)
+            live_settings.validate(body)  # first without the database: nothing is read for a wrong value
+            with session_scope() as session:
+                keys = [group.key for group in live_settings.groups(session)]
+            changes = live_settings.validate(body, keys)
         except live_settings.InvalidSetting as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         days = changes.get("frame_retention_days")
@@ -660,6 +882,25 @@ def add_dashboard(
             photo = _smaller(photo)
         return Response(photo, media_type="image/jpeg", headers=_SECURITY_HEADERS)
 
+    @app.get("/dashboard/api/events/{event_id}/frames/{frame}/photo", dependencies=viewer)
+    def event_frame_photo(
+        event_id: uuid.UUID,
+        frame: int,
+        size: str = Query(default="full", pattern="^(full|small)$"),
+        track: str | None = Query(default=None, pattern=r"^t[0-9]{1,6}$", description="Cut out this person's face."),
+        settings: AppSettings = Depends(get_app_settings),
+        s3: Any = Depends(get_s3_client),
+    ) -> Response:
+        """One frame of a visit, such as the moment somebody was seen in a video; with ``track``, their face only."""
+        found = _event(event_id)[0]
+        box = _sighting_box(found, frame, track) if track else None
+        photo = _frame_photo(found, frame, settings, s3)
+        if box is not None:
+            photo = _face_of(photo, box)
+        elif size == "small":
+            photo = _smaller(photo)
+        return Response(photo, media_type="image/jpeg", headers=_SECURITY_HEADERS)
+
     @app.get("/dashboard/api/events/{event_id}/faces", dependencies=viewer)
     def event_faces(
         event_id: uuid.UUID, settings: AppSettings = Depends(get_app_settings), s3: Any = Depends(get_s3_client),
@@ -677,11 +918,44 @@ def add_dashboard(
         settings: AppSettings = Depends(get_app_settings),
         s3: Any = Depends(get_s3_client),
     ) -> dict[str, Any]:
-        """Register a face from the event's photo, like a face clicked on the live camera."""
+        """Register a face from the event's photo, like a face clicked on the live camera.
+
+        If it is an unknown visitor of the event, the event is named too (``visit``), and the other visits
+        with an unknown visitor whose face is like it are listed (``others``), to name them as well.
+        """
         _who(display_name, identity_id)
         wanted = _box(box)
-        photo = _stored_photo(_event(event_id)[0], settings, s3)
-        return _register_face(photo, wanted, display_name, identity_id, separate_person, settings, s3)
+        event = _event(event_id)[0]
+        photo = _stored_photo(event, settings, s3)
+        clicked = _clicked_face(photo, wanted, settings)
+        result = _register_face(photo, wanted, display_name, identity_id, separate_person, settings, s3, clicked=clicked)
+        face, model_name = clicked
+        person = uuid.UUID(str(result["identity_id"]))
+        match = settings.match_min_similarity
+        with session_scope() as session:
+            event = session.get(Event, event_id)
+            assert event is not None
+            found = naming.which_face(session, event, embedding=face.embedding, box=face.bbox, model_name=model_name,
+                                      min_similarity=match)
+            visit = (naming.name_at_event(session, event_id, found[0], person, similarity=found[1]) if found is not None
+                     else naming.Named(event_id, False, None, "this face was not an unknown visitor of the visit"))
+            alike = naming.others_like(session, face.embedding, model_name=model_name, lowest=max(0.2, match - 0.1))
+            rows = history.events_by_id(session, [hit.event_id for hit in alike])
+        _forget_overviews()
+        others = [{**rows[hit.event_id], "track_id": hit.track_id, "similarity": hit.similarity,
+                   "likely": hit.similarity >= match} for hit in alike if hit.event_id in rows]
+        return {**result, "visit": visit.as_dict(), "others": others, "match_min_similarity": match}
+
+    @app.post("/dashboard/api/people/{identity_id:uuid}/visits", dependencies=operator)
+    def name_visits(identity_id: uuid.UUID, body: NameVisitsBody) -> dict[str, Any]:
+        """Put this person's name on unknown visitors at visits recorded before: each visit and its track,
+        as listed in ``others`` after registering a face. Faces that are no longer unknown are left as they are."""
+        with session_scope() as session:
+            if session.get(Identity, identity_id) is None:
+                raise HTTPException(status_code=404, detail="person not found")
+            done = [naming.name_at_event(session, item.event_id, item.track_id, identity_id) for item in body.visits]
+        _forget_overviews()
+        return {"named": sum(1 for d in done if d.named), "visits": [d.as_dict() for d in done]}
 
     @app.put("/dashboard/api/events/{event_id}/wrong/{identity_id}", dependencies=operator)
     def mark_wrong(event_id: uuid.UUID, identity_id: uuid.UUID) -> dict[str, Any]:

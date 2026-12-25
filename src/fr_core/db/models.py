@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 
 from pgvector.sqlalchemy import BIT, Vector
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Numeric, String, Text, func, text
+from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, func, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -287,6 +287,41 @@ class Feedback(Base):
     identity: Mapped[Identity | None] = relationship(back_populates="feedback_entries")
 
 
+class PersonGroup(Base):
+    """A group of people, named on the dashboard, with the alert rules for its people (migration 0014).
+
+    ``position`` orders the groups, the most urgent first: a person in several groups follows the
+    first of them. Blocked stays first. A ``hidden`` group's people raise no alert and are left out of
+    Activity, the overview and the live view; their visits are still recorded.
+    """
+
+    __tablename__ = "person_groups"
+
+    key: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name: Mapped[str] = mapped_column(String(60))
+    position: Mapped[int] = mapped_column(Integer)
+    popup: Mapped[bool] = mapped_column(Boolean, default=False)
+    sound: Mapped[bool] = mapped_column(Boolean, default=False)
+    send: Mapped[bool] = mapped_column(Boolean, default=False)
+    hidden: Mapped[bool] = mapped_column(Boolean, default=False)
+    updated_by: Mapped[str | None] = mapped_column(String(200))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class IdentityGroup(Base):
+    """A person in a group. A person can be in several."""
+
+    __tablename__ = "identity_groups"
+    __table_args__ = (Index("ix_identity_groups_group_key", "group_key"),)
+
+    identity_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("identities.id", ondelete="CASCADE"), primary_key=True)
+    group_key: Mapped[str] = mapped_column(
+        ForeignKey("person_groups.key", ondelete="CASCADE"), primary_key=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
 class AppSetting(Base):
     """A setting changed on the dashboard; absent keys keep the value from the environment."""
 
@@ -390,6 +425,8 @@ class EventFace(Base):
     identity_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("identities.id", ondelete="SET NULL"))
     model_name: Mapped[str] = mapped_column(String(100))
     embedding: Mapped[list[float]] = mapped_column(Vector(DEFAULT_EMBEDDING_DIM))
+    # The person of a visit the face belongs to (``t1``, ...), for their times on screen; migration 0013.
+    track_id: Mapped[str | None] = mapped_column(String(16))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 
