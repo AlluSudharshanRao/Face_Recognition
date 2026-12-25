@@ -42,7 +42,7 @@ from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings, get_settings
 from fr_core.visit.aggregate import VisitStore
 from fr_core.retention import apply_frame_retention
-from fr_ingest import face_photos, history
+from fr_ingest import face_photos, history, naming
 from fr_ingest import dashboard_accounts, dashboard_people
 from fr_ingest import accounts
 from fr_ingest.accounts import allow
@@ -333,10 +333,8 @@ def _who(display_name: str | None, identity_id: uuid.UUID | None) -> None:
         raise HTTPException(status_code=422, detail="give either a name or the person to add the face to")
 
 
-def _register_face(
-    photo: bytes, wanted: list[float], display_name: str | None, identity_id: uuid.UUID | None,
-    separate_person: bool, settings: AppSettings, s3: Any,
-) -> dict[str, Any]:
+def _clicked_face(photo: bytes, wanted: list[float], settings: AppSettings) -> tuple[FaceEmbedding, str]:
+    """The face in the photo where somebody clicked, if clear enough to register."""
     faces, model_name = _faces_in(photo, settings)
     overlaps = [(_overlap(wanted, face.bbox), face) for face in faces]
     best, face = max(overlaps, key=lambda pair: pair[0], default=(0.0, None))
@@ -346,6 +344,14 @@ def _register_face(
         check_reference_face(face)
     except PhotoNotUsableError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return face, model_name
+
+
+def _register_face(
+    photo: bytes, wanted: list[float], display_name: str | None, identity_id: uuid.UUID | None,
+    separate_person: bool, settings: AppSettings, s3: Any, *, clicked: tuple[FaceEmbedding, str] | None = None,
+) -> dict[str, Any]:
+    face, model_name = clicked or _clicked_face(photo, wanted, settings)
     common = {"vector": face.embedding, "model_name": model_name, "min_similarity": settings.match_min_similarity,
               "max_photos": settings.identity_max_photos}
     try:
@@ -362,6 +368,20 @@ def _register_face(
         extra={"request_id": "-", "identity_id": result["identity_id"], "identity_created": result["created"]},
     )
     return {"ok": True, **result}
+
+
+class VisitToName(BaseModel):
+    event_id: uuid.UUID
+    track_id: str | None = Field(default=None, max_length=16)
+
+
+class NameVisitsBody(BaseModel):
+    visits: list[VisitToName] = Field(min_length=1, max_length=naming.MAX_OTHERS)
+
+
+def _forget_overviews() -> None:
+    with _overviews_lock:
+        _overviews.clear()  # saved: the counts change, so the next overview is counted again
 
 
 class GroupBody(BaseModel):
@@ -422,8 +442,7 @@ def _correct(event_id: uuid.UUID, kind: FeedbackType, identity_id: uuid.UUID | N
         history.set_correction(session, event_id, kind=kind, identity_id=identity_id, on=on)
         changed = history.get_event(session, event_id)
         assert changed is not None
-    with _overviews_lock:
-        _overviews.clear()  # saved: the counts change, so the next overview is counted again
+    _forget_overviews()
     return changed[1]
 
 
@@ -899,11 +918,44 @@ def add_dashboard(
         settings: AppSettings = Depends(get_app_settings),
         s3: Any = Depends(get_s3_client),
     ) -> dict[str, Any]:
-        """Register a face from the event's photo, like a face clicked on the live camera."""
+        """Register a face from the event's photo, like a face clicked on the live camera.
+
+        If it is an unknown visitor of the event, the event is named too (``visit``), and the other visits
+        with an unknown visitor whose face is like it are listed (``others``), to name them as well.
+        """
         _who(display_name, identity_id)
         wanted = _box(box)
-        photo = _stored_photo(_event(event_id)[0], settings, s3)
-        return _register_face(photo, wanted, display_name, identity_id, separate_person, settings, s3)
+        event = _event(event_id)[0]
+        photo = _stored_photo(event, settings, s3)
+        clicked = _clicked_face(photo, wanted, settings)
+        result = _register_face(photo, wanted, display_name, identity_id, separate_person, settings, s3, clicked=clicked)
+        face, model_name = clicked
+        person = uuid.UUID(str(result["identity_id"]))
+        match = settings.match_min_similarity
+        with session_scope() as session:
+            event = session.get(Event, event_id)
+            assert event is not None
+            found = naming.which_face(session, event, embedding=face.embedding, box=face.bbox, model_name=model_name,
+                                      min_similarity=match)
+            visit = (naming.name_at_event(session, event_id, found[0], person, similarity=found[1]) if found is not None
+                     else naming.Named(event_id, False, None, "this face was not an unknown visitor of the visit"))
+            alike = naming.others_like(session, face.embedding, model_name=model_name, lowest=max(0.2, match - 0.1))
+            rows = history.events_by_id(session, [hit.event_id for hit in alike])
+        _forget_overviews()
+        others = [{**rows[hit.event_id], "track_id": hit.track_id, "similarity": hit.similarity,
+                   "likely": hit.similarity >= match} for hit in alike if hit.event_id in rows]
+        return {**result, "visit": visit.as_dict(), "others": others, "match_min_similarity": match}
+
+    @app.post("/dashboard/api/people/{identity_id:uuid}/visits", dependencies=operator)
+    def name_visits(identity_id: uuid.UUID, body: NameVisitsBody) -> dict[str, Any]:
+        """Put this person's name on unknown visitors at visits recorded before: each visit and its track,
+        as listed in ``others`` after registering a face. Faces that are no longer unknown are left as they are."""
+        with session_scope() as session:
+            if session.get(Identity, identity_id) is None:
+                raise HTTPException(status_code=404, detail="person not found")
+            done = [naming.name_at_event(session, item.event_id, item.track_id, identity_id) for item in body.visits]
+        _forget_overviews()
+        return {"named": sum(1 for d in done if d.named), "visits": [d.as_dict() for d in done]}
 
     @app.put("/dashboard/api/events/{event_id}/wrong/{identity_id}", dependencies=operator)
     def mark_wrong(event_id: uuid.UUID, identity_id: uuid.UUID) -> dict[str, Any]:

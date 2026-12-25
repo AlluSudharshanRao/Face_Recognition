@@ -733,3 +733,82 @@ def test_a_checked_photo_is_kept_in_activity_and_found_by_photo_with_the_filters
                 session.execute(delete(Event).where(Event.id.in_(ids)))
             assert session.scalar(select(func.count()).select_from(Event).where(Event.id.in_(ids))) == 0
         assert client.delete(f"/identities/{identity}", headers=_admin()).status_code == 200
+
+
+@pytest.mark.integration
+def test_naming_an_unknown_visitor_names_their_visits(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import delete, select
+
+    from fr_core.db.models import Event, EventFace
+
+    suffix = uuid.uuid4().hex[:8]
+    name = f"pytest-named-{suffix}"
+    # The run's own photo, so that nobody from an earlier run looks like it.
+    stranger = b"\xff\xd8" + f"named-{suffix}".encode() + bytes([77]) * 160 + b"\xff\xd9"
+    monkeypatch.setattr("fr_ingest.dashboard.PHOTO_WAIT_SECONDS", 0.3)
+    client = TestClient(create_app())
+    events: list[str] = []
+    identity = None
+
+    def visit() -> str:
+        sent = client.post("/dashboard/api/photo", headers=_admin(), files={"frame": ("s.jpg", io.BytesIO(stranger), "image/jpeg")})
+        assert sent.status_code == 200, sent.text
+        _work_off(sent.json()["request_id"])
+        with session_scope() as session:
+            [event_id] = session.scalars(select(Event.id).where(
+                Event.metadata_json["request_ids"].astext.contains(sent.json()["request_id"])))
+        events.append(str(event_id))
+        return str(event_id)
+
+    def event(event_id: str) -> dict:
+        answer = client.get(f"/dashboard/api/events/{event_id}", headers=_admin())
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    def strangers() -> set[str]:
+        rows = client.get("/dashboard/api/events", headers=_admin(), params={"who": "strangers", "limit": "200"}).json()
+        return {row["event_id"] for row in rows}
+
+    try:
+        first, second = visit(), visit()
+        assert event(first)["strangers"] == 1 and {first, second} <= strangers()
+
+        # Named from the first visit: that visit shows them, and the second is offered.
+        named = client.post(f"/dashboard/api/events/{first}/register", headers=_admin(),
+                            data={"box": "0,0,1,1", "display_name": name})
+        assert named.status_code == 200, named.text
+        answer = named.json()
+        identity = answer["identity_id"]
+        assert answer["created"] and answer["visit"] == {"event_id": first, "named": True, "track_id": "t1", "reason": None}
+        offered = {row["event_id"]: row for row in answer["others"]}
+        assert second in offered and first not in offered
+        assert offered[second]["likely"] and offered[second]["track_id"] == "t1"
+        assert answer["match_min_similarity"] == get_settings().match_min_similarity
+
+        shown = event(first)
+        assert shown["strangers"] == 0 and shown["recognition_status"] == "matched"
+        assert [(p["display_name"], p["named"]) for p in shown["people"]] == [(name, True)]
+        assert shown["summary"].startswith(name)
+        assert first not in strangers() and second in strangers()
+        with session_scope() as session:  # the face it kept is theirs now, for search by photo
+            assert {str(f) for f in session.scalars(select(EventFace.identity_id).where(EventFace.event_id == first))} == {identity}
+
+        # The second, as offered; asked again, nothing is named twice.
+        body = {"visits": [{"event_id": second, "track_id": "t1"}]}
+        done = client.post(f"/dashboard/api/people/{identity}/visits", headers=_admin(), json=body)
+        assert done.status_code == 200 and done.json()["named"] == 1, done.text
+        again = client.post(f"/dashboard/api/people/{identity}/visits", headers=_admin(), json=body).json()
+        assert again["named"] == 0 and again["visits"][0]["reason"]
+        assert second not in strangers()
+        theirs = client.get("/dashboard/api/events", headers=_admin(), params={"identity_id": identity}).json()
+        assert {row["event_id"] for row in theirs} == {first, second}
+        assert client.get(f"/dashboard/api/people/{identity}", headers=_admin()).json()["visits"] == 2
+
+        assert client.post(f"/dashboard/api/people/{uuid.uuid4()}/visits", headers=_admin(), json=body).status_code == 404
+        assert client.post(f"/dashboard/api/people/{identity}/visits", headers=_admin(), json={"visits": []}).status_code == 422
+    finally:
+        with session_scope() as session:
+            if events:
+                session.execute(delete(Event).where(Event.id.in_([uuid.UUID(e) for e in events])))
+        if identity:
+            assert client.delete(f"/identities/{identity}", headers=_admin()).status_code == 200

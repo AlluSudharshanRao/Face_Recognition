@@ -155,6 +155,7 @@ def _people(event: Event, name: str | None, rejected: set[str]) -> list[dict[str
                     "identity_id": str(person["identity_id"]),
                     "display_name": person.get("display_name"),
                     "similarity": person.get("max_similarity", person.get("similarity")),
+                    "named": bool(person.get("named")),  # named on the dashboard after the visit
                 })
     elif event.matched_identity_id is not None:
         people.append({

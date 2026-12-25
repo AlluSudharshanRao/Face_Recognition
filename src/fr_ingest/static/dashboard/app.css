@@ -325,6 +325,23 @@ label.inline input { width: auto; }
 .person-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.3rem; }
 .person-actions button { margin: 0; }
 
+/* After a face was named: other visits that may be them */
+.others { margin: 0.6rem 0 0.9rem; padding: 0.85rem 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel-2); }
+.others h3 { margin: 0 0 0.2rem; font-size: 1rem; }
+.others .hint { margin: 0 0 0.6rem; }
+.other-list { display: grid; gap: 0.4rem; max-height: 18rem; overflow-y: auto; overflow-x: hidden; margin-bottom: 0.7rem; }
+.other-visit > * { min-width: 0; }
+.other-visit {
+  display: grid; grid-template-columns: auto 72px minmax(0, 1fr); gap: 0.7rem; align-items: center;
+  padding: 0.35rem 0.5rem; border: 1px solid var(--line); border-radius: var(--radius-s); background: var(--panel); cursor: pointer;
+  font-weight: 400; color: var(--text);
+}
+.other-visit:has(input:checked) { border-color: var(--accent); }
+.other-visit .thumb { width: 72px; height: 48px; }
+.other-visit .event-text { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 0.6rem; }
+.others .row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.others .row button { margin: 0; }
+
 /* Activity as a log: the time first, under the day's heading */
 .log .event-card .log-time { font-weight: 600; font-variant-numeric: tabular-nums; }
 

@@ -862,7 +862,14 @@ $("live-form").addEventListener("submit", async (event) => {
     $("live-dialog").close();
     const done = isNew && result.created ? `${who} was added` : `A photo was added to ${who}`;
     if (chosen.eventId) {
-      say("event-message", `${done}. They will be identified from now on.`, "success");
+      const visitNamed = Boolean(result.visit && result.visit.named);
+      say("event-message", `${done}. They will be identified from now on` +
+        (visitNamed ? `, and this visit now shows ${who}.` : "."), "success");
+      if (visitNamed) {
+        listsChanged = true;  // it may leave Unknown visitors
+        refreshShownEvent(chosen.eventId);
+      }
+      showOtherVisits(result.identity_id, who, result.others || [], result.match_min_similarity);
       showEventFaces(chosen.eventId, chosen.bitmap, { keepMessage: true });
     } else {
       say("live-message", `${done}. They will be identified from now on.`, "success");
@@ -1223,7 +1230,7 @@ function showRefMatches(video, answer) {
         moments.append(time);
       }
       parts.push(el("span", { class: "detail" },
-        `${found.likely ? "Found" : "Possibly"}: ${person.name}, ${percent(found.similarity)} alike · on screen ${person.segments.length} time${person.segments.length === 1 ? "" : "s"}:`),
+        `${found.likely ? "Found" : "Possibly"}: ${person.name}, ${percent(found.similarity)} match · on screen ${person.segments.length} time${person.segments.length === 1 ? "" : "s"}:`),
         moments);
     }
     for (const photo of unused) parts.push(el("span", { class: "detail" }, `${photo.file}: ${photo.problem}.`));
@@ -1789,6 +1796,8 @@ async function openEvent(row) {
     }, () => { /* the visit still shows without its times */ });
   }
   const dialog = $("event-dialog");
+  $("event-others").hidden = true;
+  $("event-others").replaceChildren();
   $("event-compare").hidden = true;
   $("event-compare").replaceChildren();
   showEventText(row);
@@ -1915,6 +1924,73 @@ async function showEventMoment(row, times, person, sighting, button) {
   figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
 
+// The visit shown, read again after it changed (a face named in it).
+async function refreshShownEvent(eventId) {
+  const row = shown;
+  if (!row || row.event_id !== eventId) return;
+  try {
+    const fresh = await api(`/dashboard/api/events/${encodeURIComponent(eventId)}`);
+    delete fresh.seen;  // the visit's times are kept as they were loaded
+    Object.assign(row, fresh);
+  } catch {
+    return;  // the message already says what was saved
+  }
+  if (shown === row) showEventText(row);
+}
+
+// After a face was named: the other visits with an unknown visitor who looks like them, to name too.
+function showOtherVisits(identityId, who, others, match) {
+  const box = $("event-others");
+  box.replaceChildren();
+  box.hidden = !others.length;
+  if (!others.length) return;
+  const items = others.map((row) => {
+    const tick = el("input", { type: "checkbox" });
+    tick.checked = Boolean(row.likely);
+    const when = new Date(row.observed_at);
+    const where = [row.camera_name, SOURCE_WORDS[row.source]].filter(Boolean).join(" · ");
+    const line = el("label", { class: "other-visit" }, tick, thumbFor(row),
+      el("span", { class: "event-text" },
+        el("strong", {}, `${dayLabel(row.observed_at)}, ${timeOfDay.format(when)}`),
+        el("span", { class: "muted" }, where),
+        el("span", { class: `chip ${row.likely ? "known" : ""}` },
+          `${percent(row.similarity)} match${row.likely ? "" : " · possibly"}`)));
+    return { row, tick, line };
+  });
+  const likely = items.filter((item) => item.row.likely).length;
+  const button = el("button", { type: "button", class: "primary" });
+  const skip = el("button", { type: "button", class: "quiet", onclick: () => { box.hidden = true; } }, "Not now");
+  const count = () => {
+    const ticked = items.filter((item) => item.tick.checked).length;
+    button.disabled = !ticked;
+    button.textContent = ticked ? `Add ${who} to ${ticked} visit${ticked === 1 ? "" : "s"}` : "Tick the visits that are them";
+  };
+  for (const item of items) item.tick.addEventListener("change", count);
+  count();
+  button.addEventListener("click", async () => {
+    const visits = items.filter((item) => item.tick.checked).map((item) => ({ event_id: item.row.event_id, track_id: item.row.track_id }));
+    button.disabled = skip.disabled = true;
+    try {
+      const done = await api(`/dashboard/api/people/${encodeURIComponent(identityId)}/visits`, {
+        method: "POST", body: JSON.stringify({ visits }) });
+      listsChanged = true;
+      box.replaceChildren(el("p", { class: "success" }, done.named === visits.length
+        ? `${who} was added to ${done.named} more visit${done.named === 1 ? "" : "s"}.`
+        : `${who} was added to ${done.named} of ${visits.length} visits; the others no longer had an unknown visitor.`));
+    } catch (error) {
+      button.disabled = skip.disabled = false;
+      say("event-message", explain(error), "error");
+    }
+  });
+  const title = likely
+    ? `${likely} other visit${likely === 1 ? "" : "s"} with an unknown visitor look${likely === 1 ? "s" : ""} like ${who}`
+    : `Other visits with an unknown visitor who may be ${who}`;
+  box.append(el("h3", {}, title),
+    el("p", { class: "hint" }, `Ticked: a match of ${percent(match)} or more, enough to name somebody. Untick any that are not them, or tick a "possibly".`),
+    el("div", { class: "other-list" }, ...items.map((item) => item.line)),
+    el("div", { class: "row" }, button, skip));
+}
+
 function showEventText(row) {
   $("event-title").textContent = eventTitle(row);
   $("event-when").textContent = `${fullTime.format(new Date(row.observed_at))} · ${row.camera_name}` +
@@ -1924,6 +2000,7 @@ function showEventText(row) {
     const parts = [el("strong", {}, person.rejected ? `Not ${name}` : name)];
     if (!person.rejected) parts.push(...personGroups(person).map(groupChip));
     if (typeof person.similarity === "number") parts.push(el("span", { class: "detail" }, `${percent(person.similarity)} match`));
+    if (person.named) parts.push(el("span", { class: "detail" }, "named by you"));
     parts.push(el("button", { class: "quiet", "data-needs": "operator", onclick: () => markWrong(row, person) },
       person.rejected ? "Undo" : `Not ${name}`));
     return el("li", { class: person.rejected ? "unclear" : "known" }, ...parts);
@@ -3029,7 +3106,7 @@ async function runPhotoSearch() {
   if (result.face_box) g.drawImage(faceCrop(prepared.bitmap, result.face_box, crop.width), 0, 0);
   $("search-scope").textContent = used.length
     ? `Searched with your filters: ${used.join(", ")}.` : "Searched in every visit. The filters above narrow it.";
-  const likeness = (item) => `${percent(item.similarity)} alike · ${item.likely ? "probably the same person" : "possibly"}`;
+  const likeness = (item) => `${percent(item.similarity)} match · ${item.likely ? "probably the same person" : "possibly"}`;
   $("search-people").replaceChildren(...(result.people.length ? result.people.map((person) => {
     const line = el("li", { class: `${person.likely ? "known" : "unclear"} pick` },
       el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name)),
@@ -3037,9 +3114,9 @@ async function runPhotoSearch() {
       el("button", { type: "button", class: "quiet small-button", onclick: () => choosePerson(person) }, "Their history"));
     return line;
   }) : [el("li", { class: "muted" }, "Nobody known looks like this.")]));
-  const scale = `"Probably" is ${percent(result.match_min_similarity)} alike or more, the match needed to name somebody; "possibly" is down to ${percent(result.lowest_shown)}.`;
+  const scale = `A match says how alike two faces are. "Probably" is ${percent(result.match_min_similarity)} or more, the match needed to name somebody; "possibly" is down to ${percent(result.lowest_shown)}.`;
   $("search-hint").textContent = result.events.length
-    ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the most alike first. ${scale}`
+    ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the best match first. ${scale}`
     : `No visit with these filters has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
   searchShown = {};
   forgetSearchPictures();
@@ -3054,7 +3131,7 @@ async function runPhotoSearch() {
   }));
   $("search-result").hidden = false;
   const several = result.faces_in_photo > 1 ? ` The photo has ${result.faces_in_photo} faces; the largest was used.` : "";
-  say("search-message", (result.events.length || result.people.length ? "" : "Nothing alike was found.") + several);
+  say("search-message", (result.events.length || result.people.length ? "" : "No face matched.") + several);
 }
 
 // When the person whose face matched was on screen in a visit, with their face at each time.

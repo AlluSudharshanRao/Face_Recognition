@@ -160,7 +160,7 @@ The visits with somebody unknown, newest first: the list to work through.
 
 For each, open it and either:
 
-- click the red box to **add that person**. They are identified from then on;
+- click the red box to **add that person**. They are identified from then on, and the visit is named too: it shows them, is in their history on Activity, and leaves this list once nobody in it is unknown. Their other visits as an unknown visitor are then offered to you, to name in one go (see below);
 - or press **Mark as reviewed** when there is nothing to do. The visit leaves this list, but stays in Activity.
 
 Tick *Show reviewed* to see the reviewed ones too; *Mark as not reviewed* puts one back.
@@ -171,6 +171,13 @@ Clicking a red box, on a visit or in the live view, opens a window with that fac
 
 - **New person:** type the name and press *Save*;
 - **Another photo of a known person:** to add the face to somebody who is not identified well.
+
+On a visit, the person's name is also put on that visit, as if the cameras had known them then (*named by you* in the visit's window). Below, the window lists the **other visits with an unknown visitor whose face matches** theirs, each with its match:
+
+- those with a match of at least the [match needed to name somebody](#settings) are ticked; the others say *possibly* and are not;
+- untick any that are not them, or tick a *possibly* that is, and press *Add … to … visits*. *Not now* leaves them as they are.
+
+Only faces that are still unknown are named: a face already named stays as it is. *Not …* on a named person undoes a name put on by mistake. Visits recorded before faces were kept for search by photo cannot be offered.
 
 The same rules apply as for any reference photo: the face must be large, sharp and looking at the camera. Otherwise the window says what to change, for example *the face is turned away; look at the camera*. A face that belongs to somebody known already is refused; tick *A different person* to add a second person who looks alike.
 
@@ -300,11 +307,11 @@ On Activity, click **Find by photo** (or *Search by photo* on the left) and choo
 The largest face in the photo is compared with:
 
 - the **known people**: who it looks like;
-- the faces seen at **visits** of every kind (cameras, photo and video checks, the live view recorded): where and when somebody like this was seen, the most alike first.
+- the faces seen at **visits** of every kind (cameras, photo and video checks, the live view recorded): where and when somebody like this was seen, the best match first.
 
 *Their history* next to a known person chooses them on Activity.
 
-"Probably the same person" means as alike as the [match needed to name somebody](#settings); "possibly" is down to 10 points below that. Each visit keeps the faces it saw for this, until the visit is deleted. Visits from before this was added cannot be searched.
+**A match** is how alike two faces are, from 0% to 100%: the same number wherever the dashboard shows one. Comparing a face with the registered people's photos, a match of at least the [match needed to name somebody](#settings) names them. Here, "probably the same person" means that much or more; "possibly" is down to 10 points below that. Each visit keeps the faces it saw for this, until the visit is deleted. Visits from before this was added cannot be searched.
 
 Under a visit with several photos, such as a video, it also says **when that face was on screen**:
 

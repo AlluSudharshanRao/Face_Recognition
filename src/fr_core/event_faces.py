@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from pgvector.sqlalchemy import BIT, Vector
-from sqlalchemy import cast, delete, func, select, union_all
+from sqlalchemy import cast, delete, func, select, union_all, update
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.orm import Session
 
@@ -51,6 +51,28 @@ def save_for_vote(
     return len(chosen)
 
 
+def closest_unknown(
+    session: Session, event_id: uuid.UUID, query: list[float], *, model_name: str,
+) -> tuple[str | None, float] | None:
+    """Of an event's faces of nobody known, the closest to this one: its track (None for a single photo's face)
+    and how alike, 0 to 1. None if the event kept no such face."""
+    exact = EventFace.embedding.cosine_distance(query)
+    row = session.execute(
+        select(EventFace.track_id, exact.label("distance"))
+        .where(EventFace.event_id == event_id, EventFace.model_name == model_name, EventFace.identity_id.is_(None))
+        .order_by(exact).limit(1)
+    ).first()
+    return None if row is None else (row.track_id, round(1.0 - float(row.distance), 4))
+
+
+def name_faces(session: Session, event_id: uuid.UUID, track_id: str | None, identity_id: uuid.UUID) -> int:
+    """Give a person the faces of nobody known at an event: those of one track, or all of a single photo's."""
+    chosen = update(EventFace).where(EventFace.event_id == event_id, EventFace.identity_id.is_(None))
+    if track_id is not None:
+        chosen = chosen.where(EventFace.track_id == track_id)
+    return int(getattr(session.execute(chosen.values(identity_id=identity_id)), "rowcount", 0) or 0)
+
+
 def forget_person(session: Session, identity_id: uuid.UUID) -> int:
     """Delete a person's faces seen by cameras: they are face data like their registered photos."""
     return session.execute(delete(EventFace).where(EventFace.identity_id == identity_id)).rowcount or 0
@@ -73,7 +95,7 @@ CANDIDATES = 2000
 
 def search(
     session: Session, query: list[float], *, model_name: str, min_similarity: float, limit: int,
-    people: Sequence[uuid.UUID] = (), within: Any = None,
+    people: Sequence[uuid.UUID] = (), within: Any = None, unknown_only: bool = False,
 ) -> list[Found]:
     """Events with a face like this one, closest first.
 
@@ -87,13 +109,18 @@ def search(
 
     ``within``, a query of event ids, keeps the search to those events (such as Activity's filters): the
     closest faces are looked for among theirs only, so that none is crowded out by faces elsewhere.
+    ``unknown_only`` looks at the faces of nobody known only: unknown visitors not named yet.
     """
     rough = EventFaceBits.bits.hamming_distance(
         cast(func.binary_quantize(cast(query, Vector(DIMENSIONS))), BIT(DIMENSIONS))
     )
     near: Any = select(EventFaceBits.face_id).where(EventFaceBits.model_name == model_name)
+    if within is not None or unknown_only:
+        near = near.join(EventFace, EventFace.id == EventFaceBits.face_id)
     if within is not None:
-        near = near.join(EventFace, EventFace.id == EventFaceBits.face_id).where(EventFace.event_id.in_(within))
+        near = near.where(EventFace.event_id.in_(within))
+    if unknown_only:
+        near = near.where(EventFace.identity_id.is_(None))
     closest = near.order_by(rough).limit(CANDIDATES).subquery()
     exact = EventFace.embedding.cosine_distance(query).label("distance")
     candidates: Any = select(EventFace.event_id, EventFace.track_id, exact).join(closest, closest.c.face_id == EventFace.id)
