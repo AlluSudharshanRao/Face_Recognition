@@ -339,7 +339,7 @@ function openTab(name) {
   if (name === "home") loadHome();
   // Groups may have been changed by somebody else meanwhile.
   if (name === "people") loadGroups().catch(() => {}).finally(() => loadPeople());
-  if (name === "history") loadGroups().catch(() => {}).finally(() => loadHistory());
+  if (name === "history") loadGroups().catch(() => {}).finally(() => refreshActivity());
   if (name === "strangers") loadStrangers();
   if (name === "settings" || name === "groups") loadSettings();
   if (name === "users") loadUsers();
@@ -488,7 +488,8 @@ function showPhotoResult(result, bitmap) {
   const faces = (result.faces || []).slice().sort((a, b) => ["known", "unknown", "unclear"].indexOf(faceKind(a)) - ["known", "unknown", "unclear"].indexOf(faceKind(b)));
   drawFaces(bitmap, faces);
   const [text, kind] = describePhoto(result);
-  say("photo-status", text, kind);
+  const kept = result.saved === false ? " Not saved." : result.saved && !["timeout", "pending"].includes(result.match_status) ? " Saved to Activity." : "";
+  say("photo-status", text + kept, kind);
   $("photo-faces").replaceChildren(...faces.map((face) => {
     const parts = [el("strong", {}, faceLabel(face))];
     if (face.matched && face.similarity != null) {
@@ -527,6 +528,7 @@ async function tryPhoto(source) {
   card.scrollIntoView({ behavior: "smooth", block: "nearest" });
   const form = new FormData();
   form.append("frame", photo.blob, "photo.jpg");
+  form.append("save", String($("photo-save").checked));
   let result;
   try {
     result = await api("/dashboard/api/photo", { method: "POST", body: form });
@@ -1584,8 +1586,9 @@ for (const close of document.querySelectorAll("[data-close]")) {
 $("people-more").addEventListener("click", () => loadPeople({ more: true }));
 
 function showPersonHistory(person) {
-  $("history-filters").reset();
-  fillFilterPeople(person).then(() => openTab("history"), (error) => say("people-message", explain(error), "error"));
+  clearFilters();
+  choosePerson(person, { load: false });
+  openTab("history");
 }
 
 function askToRemove(person) {
@@ -1653,6 +1656,7 @@ $("people-refresh").addEventListener("click", loadPeople);
 // ---- Times ----
 
 const fullTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+const timeOfDay = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 const relative = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
 
 function ago(iso) {
@@ -1743,13 +1747,19 @@ function chips(row) {
   return list;
 }
 
-function eventCard(row) {
+// Where a visit came from, in words, when not from a camera: the camera's name says the rest.
+const SOURCE_WORDS = { photo: "photo check", video: "video check" };
+
+// `clock`: the time of day first, as in a log under a day's heading; otherwise how long ago.
+function eventCard(row, { clock = false } = {}) {
+  const where = [row.camera_name, SOURCE_WORDS[row.source]].filter(Boolean).join(" · ");
+  const when = new Date(row.observed_at);
   return el("button", { type: "button", class: "event-card", onclick: () => openEvent(row) },
     thumbFor(row),
     el("span", { class: "event-text" },
+      clock ? el("span", { class: "log-time" }, timeOfDay.format(when)) : "",
       el("span", { class: "chips" }, ...chips(row)),
-      el("span", { class: "muted", title: fullTime.format(new Date(row.observed_at)) },
-        `${row.camera_name} · ${ago(row.observed_at)}`)));
+      el("span", { class: "muted", title: fullTime.format(when) }, clock ? where : `${where} · ${ago(row.observed_at)}`)));
 }
 
 function eventTitle(row) {
@@ -2126,10 +2136,9 @@ window.addEventListener("resize", () => { if (currentTab === "home" && lastHours
 const PAGE = 50;
 let historyShown = 0;
 
-const fillFilterPeople = personPicker($("filter-person"), $("filter-person-search"), [["", "Anybody"]]);
 
 async function fillFilterChoices() {
-  const [, cameras] = await Promise.all([fillFilterPeople(), api("/dashboard/api/cameras")]);
+  const cameras = await api("/dashboard/api/cameras");
   const select = $("filter-camera");
   const before = select.value;
   select.replaceChildren(select.options[0], ...cameras.map((name) => el("option", { value: name }, name)));
@@ -2144,6 +2153,7 @@ function historyQuery() {
   if ($("filter-camera").value) query.set("camera", $("filter-camera").value);
   if ($("filter-group").value) query.set("group", $("filter-group").value);
   if ($("filter-hidden").checked) query.set("hidden", "true");
+  if ($("filter-source").value) query.set("source", $("filter-source").value);
   if ($("filter-since").value) query.set("since", new Date(`${$("filter-since").value}T00:00`).toISOString());
   if ($("filter-until").value) {
     const end = new Date(`${$("filter-until").value}T00:00`);
@@ -2167,7 +2177,13 @@ async function loadHistory({ more = false } = {}) {
     }
   }
   if (mine !== historyAsked) return;
-  if (!more) showHistoryChips();
+  if (!more) {
+    showHistoryChips();
+    showPersonCard();
+    $("search-result").hidden = true;
+    $("history-list").hidden = false;
+    say("search-message", "");
+  }
   const offset = more ? historyShown : 0;
   const query = historyQuery();
   query.set("limit", String(PAGE));
@@ -2184,7 +2200,7 @@ async function loadHistory({ more = false } = {}) {
   if (more) $("history").append(...cards);
   else $("history").replaceChildren(...cards);
   historyShown = offset + rows.length;
-  say("history-message", historyShown ? "" : "Nothing found.");
+  say("history-message", historyShown ? "" : filterPerson ? `No visits of ${filterPerson.display_name} with these filters.` : "Nothing found.");
   $("history-more").hidden = rows.length < PAGE;
 }
 
@@ -2210,7 +2226,7 @@ function byDay(rows, more) {
   for (const row of rows) {
     const label = dayLabel(row.observed_at);
     if (label !== historyDay) shown.push(el("h3", { class: "day-head" }, (historyDay = label)));
-    shown.push(eventCard(row));
+    shown.push(eventCard(row, { clock: true }));
   }
   return shown;
 }
@@ -2219,23 +2235,243 @@ function byDay(rows, more) {
 function showHistoryChips() {
   const chips = [];
   const add = (text, clear) => chips.push(el("button", { type: "button", class: "filter-chip", "aria-label": `Stop filtering by ${text}`,
-    onclick: () => { clear(); loadHistory(); } }, text, el("span", { "aria-hidden": "true" }, "×")));
+    onclick: () => { clear(); refreshActivity(); } }, text, el("span", { "aria-hidden": "true" }, "×")));
   const chosen = (id) => $(id).selectedOptions[0]?.textContent || "";
   if ($("filter-who").value !== "all") add(chosen("filter-who"), () => { $("filter-who").value = "all"; });
-  if ($("filter-person").value) add(chosen("filter-person"), () => { $("filter-person").value = ""; $("filter-person-search").value = ""; });
+  if (filterPerson) add(filterPerson.display_name, () => choosePerson(null, { load: false }));
   if ($("filter-group").value) add(chosen("filter-group"), () => { $("filter-group").value = ""; });
   if ($("filter-camera").value) add(chosen("filter-camera"), () => { $("filter-camera").value = ""; });
+  if ($("filter-source").value) add(chosen("filter-source"), () => { $("filter-source").value = ""; });
   const date = (id) => shortDate.format(new Date(`${$(id).value}T00:00`));
-  if ($("filter-since").value) add(`From ${date("filter-since")}`, () => { $("filter-since").value = ""; });
-  if ($("filter-until").value) add(`Until ${date("filter-until")}`, () => { $("filter-until").value = ""; });
+  const quick = document.querySelector(".quick-dates [aria-pressed=true]");
+  const noDates = () => { $("filter-since").value = $("filter-until").value = ""; showQuickDates(); };
+  if (quick && quick.dataset.days !== "all") add(quick.textContent, noDates);
+  else {
+    if ($("filter-since").value) add(`From ${date("filter-since")}`, () => { $("filter-since").value = ""; showQuickDates(); });
+    if ($("filter-until").value) add(`Until ${date("filter-until")}`, () => { $("filter-until").value = ""; showQuickDates(); });
+  }
+  if (photoSearch) add("Face like your photo", () => { photoSearch = null; });
   if ($("filter-hidden").checked) add("Hidden groups shown", () => { $("filter-hidden").checked = false; });
+  if (chips.length) chips.push(el("button", { type: "button", class: "link", onclick: () => $("history-filters").reset() }, "Clear all"));
   $("history-chips").replaceChildren(...chips);
 }
 
+// ---- Activity: one box to type a name in or pick a person from ----
+
+let filterPerson = null;  // { identity_id, display_name } whose visits are shown, or null for anybody
+let personMatches = [];   // the people in the open list
+let personActive = -1;    // the one the arrow keys are on; -1 for "Anybody"
+let personAsked = 0;
+
+function choosePerson(person, { load = true } = {}) {
+  filterPerson = person ? { identity_id: person.identity_id, display_name: person.display_name } : null;
+  $("filter-person").value = filterPerson ? filterPerson.identity_id : "";
+  $("filter-person-search").value = filterPerson ? filterPerson.display_name : "";
+  closePersonList();
+  if (load) {
+    photoSearch = null;  // their visits, not a photo's
+    loadHistory();
+  }
+}
+
+function closePersonList() {
+  $("person-list").hidden = true;
+  $("filter-person-search").setAttribute("aria-expanded", "false");
+  $("filter-person-search").removeAttribute("aria-activedescendant");
+}
+
+function personOption(person, index) {
+  const groups = personGroups(person);
+  const seen = person.last_seen ? `${person.visits} visit${person.visits === 1 ? "" : "s"} · ${ago(person.last_seen)}` : "never seen";
+  const option = el("li", { role: "option", id: `person-option-${index}`, class: "combo-option", "aria-selected": "false" },
+    avatar(person),
+    el("span", { class: "combo-name" }, el("strong", {}, person.display_name), ...groups.slice(0, 2).map(groupChip)),
+    el("span", { class: "combo-meta" }, seen));
+  // The press keeps the focus in the box, so that the list stays open; a tap or click chooses, a swipe scrolls.
+  option.addEventListener("mousedown", (event) => event.preventDefault());
+  option.addEventListener("click", () => choosePerson(person));
+  return option;
+}
+
+async function showPersonList() {
+  const box = $("filter-person-search");
+  const typed = filterPerson && box.value === filterPerson.display_name ? "" : box.value.trim();
+  const mine = ++personAsked;
+  let found;
+  try {
+    // Nothing typed: the most recently seen first, the people most often looked for.
+    found = await findPeople(typed, { limit: 20, sort: typed ? "name" : "recent" });
+  } catch (error) {
+    return say("history-message", explain(error), "error");
+  }
+  if (mine !== personAsked || document.activeElement !== box) return;
+  personMatches = found;
+  // Typed: the first match. Not typed: whoever is chosen, if in the list; else "Anybody".
+  personActive = typed ? (found.length ? 0 : -1) : found.findIndex((p) => p.identity_id === filterPerson?.identity_id);
+  const anybody = el("li", { role: "option", id: "person-option-any", class: "combo-option any", "aria-selected": "false" },
+    el("span", { class: "combo-name" }, "Anybody"), el("span", { class: "combo-meta" }, "every visit"));
+  anybody.addEventListener("mousedown", (event) => event.preventDefault());
+  anybody.addEventListener("click", () => choosePerson(null));
+  const list = $("person-list");
+  list.replaceChildren(anybody, ...found.map(personOption));
+  if (!found.length) list.append(el("li", { class: "combo-empty" }, typed ? `Nobody's name has “${typed}” in it.` : "No people added yet."));
+  else if (found.length === 20) list.append(el("li", { class: "combo-empty" }, "Type more of the name to find others."));
+  list.hidden = false;
+  box.setAttribute("aria-expanded", "true");
+  markPersonActive();
+}
+
+function markPersonActive() {
+  const options = [...$("person-list").querySelectorAll("[role=option]")];
+  options.forEach((option, i) => option.setAttribute("aria-selected", String(i === personActive + 1)));
+  const active = options[personActive + 1];
+  if (active) {
+    $("filter-person-search").setAttribute("aria-activedescendant", active.id);
+    active.scrollIntoView({ block: "nearest" });
+  }
+}
+
+$("filter-person-search").addEventListener("focus", () => { $("filter-person-search").select(); showPersonList(); });
+// Still in the box after choosing: a click opens the list again.
+$("filter-person-search").addEventListener("click", () => { if ($("person-list").hidden) showPersonList(); });
+$("filter-person-search").addEventListener("input", later(() => showPersonList(), 180));
+// The box's own ×: anybody again.
+$("filter-person-search").addEventListener("search", () => {
+  if (!$("filter-person-search").value && filterPerson) choosePerson(null);
+});
+$("filter-person-search").addEventListener("keydown", (event) => {
+  const open = !$("person-list").hidden;
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    if (!open) return void showPersonList();
+    const step = event.key === "ArrowDown" ? 1 : -1;
+    personActive = Math.max(-1, Math.min(personMatches.length - 1, personActive + step));
+    markPersonActive();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    if (open) choosePerson(personActive >= 0 ? personMatches[personActive] : null);
+  } else if (event.key === "Escape" && open) {
+    event.stopPropagation();
+    closePersonList();
+  }
+});
+// Left without choosing: the box shows who is chosen again; left empty, anybody.
+$("filter-person-search").addEventListener("blur", () => {
+  closePersonList();
+  if (!$("filter-person-search").value.trim() && filterPerson) return void choosePerson(null);
+  $("filter-person-search").value = filterPerson ? filterPerson.display_name : "";
+});
+
+// The chosen person at the top of their visits, like the head of a call log.
+let personCardFor = null;
+
+async function showPersonCard() {
+  const card = $("person-card");
+  if (!filterPerson) {
+    personCardFor = null;
+    card.hidden = true;
+    return;
+  }
+  const id = filterPerson.identity_id;
+  if (personCardFor === id && !card.hidden) return;
+  personCardFor = id;
+  let person;
+  try {
+    person = await api(`/dashboard/api/people/${encodeURIComponent(id)}`);
+  } catch (error) {
+    if (personCardFor !== id) return;
+    card.replaceChildren(el("p", { class: "muted" }, error.status === 404 ? "This person is no longer registered." : explain(error)));
+    card.hidden = false;
+    return;
+  }
+  if (personCardFor !== id) return;
+  const stat = (value, label) => el("div", { class: "stat" }, el("strong", {}, value), el("span", {}, label));
+  const when = (iso) => iso ? el("span", { title: fullTime.format(new Date(iso)) }, ago(iso)) : "never";
+  const cameras = person.cameras || [];
+  card.replaceChildren(
+    el("div", { class: "person-photo" }, avatar(person)),
+    el("div", { class: "person-main" },
+      el("div", { class: "person-name" }, el("span", {}, person.display_name), ...personGroups(person).map(groupChip)),
+      el("div", { class: "stats" },
+        stat(String(person.visits), person.visits === 1 ? "visit in all" : "visits in all"),
+        stat(when(person.last_seen), "last seen"),
+        stat(when(person.first_seen), "first seen"),
+        stat(cameras.length ? cameras[0].camera : "–", cameras.length > 1 ? `mostly; also ${cameras.slice(1).map((c) => c.camera).join(", ")}` : "where seen"))),
+    el("div", { class: "person-actions" },
+      el("button", { type: "button", class: "quiet small-button", onclick: () => {
+        $("people-search").value = person.display_name;
+        openTab("people");
+      } }, "Open in People"),
+      el("button", { type: "button", class: "link", onclick: () => choosePerson(null) }, "Clear")));
+  card.hidden = false;
+}
+
+// ---- Activity: quick choices of days ----
+
+function isoDay(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function daysBack(days) {
+  const day = new Date();
+  day.setDate(day.getDate() - days);
+  return isoDay(day);
+}
+
+const QUICK_DAYS = { all: ["", ""], 0: () => [daysBack(0), daysBack(0)], 1: () => [daysBack(1), daysBack(1)],
+  7: () => [daysBack(6), daysBack(0)], 30: () => [daysBack(29), daysBack(0)] };
+
+// Which quick choice the From and Until dates are, if any.
+function showQuickDates() {
+  const range = [$("filter-since").value, $("filter-until").value];
+  for (const button of document.querySelectorAll(".quick-dates [data-days]")) {
+    const wanted = button.dataset.days === "all" ? ["", ""] : QUICK_DAYS[button.dataset.days]();
+    button.setAttribute("aria-pressed", String(wanted[0] === range[0] && wanted[1] === range[1]));
+  }
+}
+
+for (const button of document.querySelectorAll(".quick-dates [data-days]")) {
+  button.addEventListener("click", () => {
+    const [since, until] = button.dataset.days === "all" ? ["", ""] : QUICK_DAYS[button.dataset.days]();
+    $("filter-since").value = since;
+    $("filter-until").value = until;
+    showQuickDates();
+    refreshActivity();
+  });
+}
+
+// What Activity shows now: visits by the filters, or the visits with a face like the chosen photo.
+function refreshActivity() {
+  if (photoSearch) runPhotoSearch();
+  else loadHistory();
+}
+
 // Typing a name only narrows the list of people; choosing one of them changes what is shown.
-$("history-filters").addEventListener("change", (event) => { if (event.target.id !== "filter-person-search") loadHistory(); });
-$("history-filters").addEventListener("reset", () => setTimeout(() => loadHistory()));
-$("history-refresh").addEventListener("click", () => loadHistory());
+$("history-filters").addEventListener("change", (event) => {
+  if (event.target.id === "filter-person-search") return;  // typing a name only narrows the list of people
+  if (event.target.type === "date") showQuickDates();
+  refreshActivity();
+});
+// Clear all: the person and the photo too, at once. The form empties its own fields after this event,
+// so the days and the list are shown again a moment later.
+let quietReset = false;
+$("history-filters").addEventListener("reset", () => {
+  filterPerson = null;
+  photoSearch = null;
+  $("filter-person").value = "";  // a hidden field is not emptied by a reset: its value is its default
+  const quiet = quietReset;
+  quietReset = false;
+  setTimeout(() => {
+    showQuickDates();
+    if (!quiet) refreshActivity();
+  });
+});
+// Empty filters, without loading: whoever calls this chooses and loads next.
+function clearFilters() {
+  quietReset = true;
+  $("history-filters").reset();
+}
+$("history-refresh").addEventListener("click", () => refreshActivity());
 $("history-more").addEventListener("click", () => loadHistory({ more: true }));
 
 $("history-export").addEventListener("click", async () => {
@@ -2519,7 +2755,6 @@ function showToast(alert) {
   }
 }
 
-const timeOfDay = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
 
 $("alerts-open").addEventListener("click", async () => {
   if (alerting) alerting.unread = 0;
@@ -2728,38 +2963,84 @@ $("settings-reset").addEventListener("click", () => saveSettings(null, "The serv
 
 // ---- Search by photo ----
 
+// Activity's Find by photo: the visits with a face like the photo's, among those the filters show.
+let photoSearch = null;  // { bitmap, blob } of the photo searched with, while Activity shows its results
+let photoAsked = 0;
+
 $("search-file").addEventListener("change", async (event) => {
   const file = event.target.files[0];
   event.target.value = "";
   if (!file) return;
-  say("search-message", "Searching…");
-  $("search-result").hidden = true;
   let prepared;
   try {
     prepared = await toJpeg(file);
   } catch {
     return say("search-message", "This file cannot be opened as a photo.", "error");
   }
+  photoSearch = prepared;
+  if (currentTab !== "history") openTab("history");  // which searches with it
+  else runPhotoSearch();
+});
+
+$("search-clear").addEventListener("click", () => { photoSearch = null; loadHistory(); });
+
+// From the sidebar: Activity, then the photo to search with.
+$("nav-search").addEventListener("click", () => {
+  showNav(false);
+  if (currentTab !== "history") openTab("history");
+  $("search-file").click();
+});
+
+// The filters in use, by the chips that show them (without the photo's own).
+function filtersInUse() {
+  return [...$("history-chips").querySelectorAll(".filter-chip")].map((chip) => chip.firstChild.textContent)
+    .filter((text) => text !== "Face like your photo");
+}
+
+async function runPhotoSearch() {
+  const prepared = photoSearch;
+  if (!prepared) return loadHistory();
+  const mine = ++photoAsked;
+  historyAsked++;  // a list still loading is no longer wanted
+  await fillFilterChoices().catch(() => {});  // the groups and cameras to choose from, on a first visit
+  if (mine !== photoAsked) return;
+  showHistoryChips();
+  showPersonCard();
+  $("history-list").hidden = true;
+  say("history-message", "");
+  say("search-message", "Searching for faces like this one…");
   const form = new FormData();
   form.append("frame", prepared.blob, "photo.jpg");
+  // No filter chosen: every visit, the hidden groups' too, as the search has always looked.
+  const used = filtersInUse();
+  const query = historyQuery();
+  if (used.length) query.set("filtered", "true");
   let result;
   try {
-    result = await api("/dashboard/api/search", { method: "POST", body: form });
+    result = await api(`/dashboard/api/search?${query}`, { method: "POST", body: form });
   } catch (error) {
-    return say("search-message", explain(error), "error");
+    if (mine === photoAsked) say("search-message", explain(error), "error");
+    return;
   }
+  if (mine !== photoAsked || photoSearch !== prepared) return;
   const crop = $("search-face");
   const g = crop.getContext("2d");
   g.clearRect(0, 0, crop.width, crop.height);
   if (result.face_box) g.drawImage(faceCrop(prepared.bitmap, result.face_box, crop.width), 0, 0);
+  $("search-scope").textContent = used.length
+    ? `Searched with your filters: ${used.join(", ")}.` : "Searched in every visit. The filters above narrow it.";
   const likeness = (item) => `${percent(item.similarity)} alike · ${item.likely ? "probably the same person" : "possibly"}`;
-  $("search-people").replaceChildren(...(result.people.length ? result.people.map((person) => el("li", { class: person.likely ? "known" : "unclear" },
-    el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name)),
-    el("span", { class: "detail" }, likeness(person)))) : [el("li", { class: "muted" }, "Nobody known looks like this.")]));
+  $("search-people").replaceChildren(...(result.people.length ? result.people.map((person) => {
+    const line = el("li", { class: `${person.likely ? "known" : "unclear"} pick` },
+      el("span", { class: "who" }, avatar(person), el("strong", {}, person.display_name)),
+      el("span", { class: "detail" }, likeness(person)),
+      el("button", { type: "button", class: "quiet small-button", onclick: () => choosePerson(person) }, "Their history"));
+    return line;
+  }) : [el("li", { class: "muted" }, "Nobody known looks like this.")]));
   const scale = `"Probably" is ${percent(result.match_min_similarity)} alike or more, the match needed to name somebody; "possibly" is down to ${percent(result.lowest_shown)}.`;
   $("search-hint").textContent = result.events.length
     ? `${result.events.length} visit${result.events.length === 1 ? "" : "s"}, the most alike first. ${scale}`
-    : `No visit has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
+    : `No visit with these filters has a face like this. Only visits recorded since search by photo was added can be searched. ${scale}`;
   searchShown = {};
   forgetSearchPictures();
   const moment = $("search-moment");
@@ -2768,12 +3049,13 @@ $("search-file").addEventListener("change", async (event) => {
   $("search-events").replaceChildren(...result.events.map((row) => {
     const card = eventCard(row);
     card.querySelector(".chips").append(el("span", { class: `chip ${row.likely ? "known" : ""}` }, likeness(row)));
-    return row.seen ? el("div", { class: "search-hit" }, card, searchSeen(row)) : card;
+    // When on screen: not for a photo, which is one moment.
+    return row.seen && row.seen.visit_frames !== 1 ? el("div", { class: "search-hit" }, card, searchSeen(row)) : card;
   }));
   $("search-result").hidden = false;
   const several = result.faces_in_photo > 1 ? ` The photo has ${result.faces_in_photo} faces; the largest was used.` : "";
-  say("search-message", (result.events.length || result.people.length ? "Done." : "Nothing alike was found.") + several);
-});
+  say("search-message", (result.events.length || result.people.length ? "" : "Nothing alike was found.") + several);
+}
 
 // When the person whose face matched was on screen in a visit, with their face at each time.
 let searchShown = null;

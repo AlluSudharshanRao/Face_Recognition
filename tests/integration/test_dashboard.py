@@ -662,3 +662,74 @@ def test_people_can_be_shown_by_group_and_in_another_order() -> None:
                     session.delete(event)
         if group:
             client.delete(f"/dashboard/api/groups/{group}", headers=_admin())
+
+
+@pytest.mark.integration
+def test_a_checked_photo_is_kept_in_activity_and_found_by_photo_with_the_filters(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sqlalchemy import delete, func, select
+
+    from fr_core.db.models import Event
+
+    settings = get_settings()
+    suffix = uuid.uuid4().hex[:8]
+    name = f"pytest-kept-{suffix}"
+    photo = _jpeg(70 + int(suffix[:2], 16) % 50)
+    with session_scope() as session:
+        identity = str(enroll_identity(session, display_name=name, image_bytes=photo, embedder=get_embedder(settings),
+                                       model_name=settings.embedding_model_name))
+    monkeypatch.setattr("fr_ingest.dashboard.PHOTO_WAIT_SECONDS", 0.3)
+    client = TestClient(create_app())
+    send = {"frame": ("p.jpg", io.BytesIO(photo), "image/jpeg")}
+
+    def theirs(**params: str) -> list[dict]:
+        answer = client.get("/dashboard/api/events", headers=_admin(), params={"identity_id": identity, **params})
+        assert answer.status_code == 200, answer.text
+        return answer.json()
+
+    def search(**params: str) -> list[str]:
+        answer = client.post("/dashboard/api/search", headers=_admin(), params=params,
+                             files={"frame": ("s.jpg", io.BytesIO(photo), "image/jpeg")})
+        assert answer.status_code == 200, answer.text
+        return [e["event_id"] for e in answer.json()["events"]]
+
+    try:
+        # Not saved: recognised at once, and nothing is kept.
+        tried = client.post("/dashboard/api/photo", headers=_admin(), data={"save": "false"}, files=send)
+        assert tried.status_code == 200, tried.text
+        assert tried.json()["saved"] is False and tried.json()["request_id"] is None
+        assert tried.json()["match_status"] == "matched" and tried.json()["faces"][0]["display_name"] == name
+        assert theirs() == []
+
+        # Saved, as by default: a visit of one photo, in Activity under "Dashboard", as a photo check.
+        kept = client.post("/dashboard/api/photo", headers=_admin(), files={"frame": ("p.jpg", io.BytesIO(photo), "image/jpeg")})
+        assert kept.status_code == 200 and kept.json()["saved"] is True, kept.text
+        _work_off(kept.json()["request_id"])
+        done = client.get(f"/dashboard/api/photo/{kept.json()['request_id']}", headers=_admin()).json()
+        assert done["match_status"] == "matched" and done["display_name"] == name
+        [visit] = theirs()
+        assert (visit["camera_name"], visit["source"], visit["kind"]) == ("Dashboard", "photo", "visit")
+        assert theirs(source="photo") == [visit] and theirs(source="camera") == theirs(source="video") == []
+        assert client.get("/dashboard/api/events", headers=_admin(), params={"source": "nothing"}).status_code == 422
+
+        # Search by photo finds it; with Activity's filters, only where they allow.
+        mine = visit["event_id"]
+        assert mine in search() and mine in search(filtered="true", source="photo", identity_id=identity)
+        assert mine not in search(filtered="true", source="camera")
+        assert search(filtered="true", camera=f"Nowhere {suffix}") == []
+        assert mine in search(source="camera")  # the filters count only when asked for
+
+        # The person, for the head of their visits.
+        person = client.get(f"/dashboard/api/people/{identity}", headers=_admin())
+        assert person.status_code == 200, person.text
+        assert (person.json()["display_name"], person.json()["visits"]) == (name, 1)
+        assert person.json()["cameras"] == [{"camera": "Dashboard", "visits": 1}]
+        assert client.get(f"/dashboard/api/people/{uuid.uuid4()}", headers=_admin()).status_code == 404
+        assert client.get("/dashboard/api/people/consent-missing", headers=_admin()).status_code == 200
+    finally:
+        with session_scope() as session:
+            ids = list(session.scalars(select(Event.id).where(
+                Event.device_id == "dashboard", Event.metadata_json["identities"].astext.contains(identity))))
+            if ids:
+                session.execute(delete(Event).where(Event.id.in_(ids)))
+            assert session.scalar(select(func.count()).select_from(Event).where(Event.id.in_(ids))) == 0
+        assert client.delete(f"/identities/{identity}", headers=_admin()).status_code == 200

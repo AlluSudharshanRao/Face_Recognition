@@ -10,6 +10,7 @@ also sends a picture a second as the camera ``dashboard-live`` does, the same wa
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -61,7 +62,7 @@ from fr_worker.db import session_scope
 
 logger = logging.getLogger("fr_ingest.dashboard")
 
-DEVICE = "dashboard"
+DEVICE = history.DASHBOARD_DEVICE
 # The face somebody clicked has to overlap the one found again by this much.
 _SAME_FACE_OVERLAP = 0.3
 # Live pictures share the computer with the worker; more at once would slow the cameras down.
@@ -74,7 +75,7 @@ _overviews: dict[tuple[str, int], tuple[float, dict[str, Any]]] = {}
 _overviews_lock = threading.Lock()
 CAMERA = "Dashboard"
 # The live view, when it records: a camera of its own, so that its visits and cool-downs are its own.
-LIVE_DEVICE = "dashboard-live"
+LIVE_DEVICE = history.LIVE_DEVICE
 LIVE_CAMERA = "Live view"
 PHOTO_WAIT_SECONDS = 30.0
 _FILES = Path(__file__).resolve().parent / "static" / "dashboard"
@@ -152,9 +153,11 @@ def _filters(
     new_only: bool = Query(default=False, description="Leave out events marked as dealt with."),
     group: str | None = Query(default=None, pattern=live_settings.GROUP_KEY_PATTERN, description="Visits of this group."),
     hidden: bool = Query(default=False, description="Also visits of nobody but people of hidden groups."),
+    source: str | None = Query(default=None, pattern=f"^(?:{'|'.join(history.SOURCES)})$",
+                               description="camera, photo (Check a photo), video (Check a video) or live (the live view)."),
 ) -> history.Filters:
     return history.Filters(identity_id=identity_id, camera=camera, who=who, since=since, until=until,
-                           include_ignored=not new_only, group=group, include_hidden=hidden)
+                           include_ignored=not new_only, group=group, include_hidden=hidden, source=source)
 
 
 def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
@@ -302,16 +305,18 @@ class LiveShare:
 _live_share = LiveShare()
 
 
-def _recognise(photo: bytes, settings: AppSettings) -> dict[str, Any]:
+def _recognise(photo: bytes, settings: AppSettings, *, hide_hidden: bool = True) -> dict[str, Any]:
     if not _LIVE_AT_ONCE.acquire(blocking=False):
-        raise HTTPException(status_code=503, detail="busy with other live pictures", headers={"Retry-After": "1"})
+        raise HTTPException(status_code=503, detail="busy recognising other pictures; try again in a moment",
+                            headers={"Retry-After": "1"})
     try:
         started = time.perf_counter()
         faces, model_name = _faces_in(photo, settings)
         found = time.perf_counter()
         with session_scope() as session:
             rows = match_faces(session, faces, model_name=model_name, min_similarity=settings.match_min_similarity)
-            hidden = live_settings.hidden_people(session) if any(row.get("identity_id") for row in rows) else set()
+            named = hide_hidden and any(row.get("identity_id") for row in rows)
+            hidden = live_settings.hidden_people(session) if named else set()
         rows = [row for row in rows if row.get("identity_id") not in hidden]  # people of hidden groups: not shown
     finally:
         _LIVE_AT_ONCE.release()
@@ -451,22 +456,40 @@ def add_dashboard(
     operator = [Depends(_enabled), Depends(allow("operator"))]
     admin = [Depends(_enabled), Depends(allow("admin"))]
     dashboard_accounts.add_routes(app, enabled=_enabled)
-    dashboard_people.add_routes(app, viewer=viewer, operator=operator, admin=admin)
+    dashboard_people.add_routes(app, viewer=viewer, operator=operator, admin=admin, filters=_filters)
 
     @app.post("/dashboard/api/photo", dependencies=operator)
     async def try_photo(
         request: Request,
         frame: UploadFile = File(...),
+        save: bool = Form(default=True, description="Keep it in Activity as a visit; if false, only recognise it."),
         settings: AppSettings = Depends(get_app_settings),
         store: IdempotencyStore = Depends(get_idempotency_store),
         s3: Any = Depends(get_s3_client),
         producer: Any = Depends(get_kafka_producer),
     ) -> dict[str, Any]:
-        """Send a photo as the camera "dashboard" does, and wait for the result."""
+        """Send a photo as the camera "dashboard" does, and wait for the result.
+
+        Not saved: recognised here, as the live view does; nothing is stored and nobody is notified.
+        """
         started = time.perf_counter()
+        if not save:
+            photo = _read_photo(frame, settings)
+            uploaded = _elapsed_ms(started)
+            answer = await asyncio.to_thread(_recognise, photo, settings, hide_hidden=False)
+            faces = answer["faces"]
+            named = [face for face in faces if face.get("matched")]
+            return {
+                "request_id": None, "saved": False, "faces": faces, "face_count": len(faces),
+                "match_status": "matched" if named else ("unknown" if faces else "no_face"), "matched": bool(named),
+                "min_similarity": answer["min_similarity"],
+                "timing_ms": {"upload": uploaded, "recognition": answer["timing_ms"]["total"], "total": _elapsed_ms(started)},
+            }
         accepted = await ingest_frame(
+            # A visit of one photo, so that it is kept in Activity and found by Search by photo, as a camera's.
             request, device_id=DEVICE, camera_name=CAMERA, timestamp_ms=int(time.time() * 1000), location=None,
-            visit_id=None, visit_end=False, wait_seconds=0, frame=frame, idempotency_key=None, settings=settings,
+            visit_id=f"{history.PHOTO_VISIT_PREFIX}{uuid.uuid4().hex}", visit_end=True, wait_seconds=0, frame=frame,
+            idempotency_key=None, settings=settings,
             claims=None, store=store, s3=s3, producer=producer,
         )
         body = json.loads(accepted.body)
@@ -476,6 +499,7 @@ def add_dashboard(
         return {
             **body,
             **outcome,
+            "saved": True,
             "timing_ms": {"upload": upload_ms, "recognition": _elapsed_ms(waiting), "total": _elapsed_ms(started)},
         }
 
@@ -646,6 +670,19 @@ def add_dashboard(
                                          limit=limit, offset=offset, group=group, sort=sort)
         response.headers["X-Total-Count"] = str(total)
         return rows
+
+    # ":uuid", so that /dashboard/api/people/consent-missing and the like are not taken for a person.
+    @app.get("/dashboard/api/people/{identity_id:uuid}", dependencies=viewer)
+    def person(identity_id: uuid.UUID, settings: AppSettings = Depends(get_app_settings)) -> dict[str, Any]:
+        """One registered person, as in the list (groups, consent, photos, visits, first and last seen), with the
+        ``cameras`` that saw them most."""
+        with session_scope() as session:
+            rows, _ = history.people(session, model_name=get_embedder(settings).model_name, identity_id=identity_id,
+                                     limit=1)
+            cameras = history.cameras_of(session, identity_id) if rows else []
+        if not rows:
+            raise HTTPException(status_code=404, detail="person not found")
+        return {**rows[0], "cameras": cameras}
 
     def _put_in_groups(identity_id: uuid.UUID, keys: list[str]) -> dict[str, Any]:
         return _change_groups_of(identity_id, lambda session: live_settings.set_groups(session, identity_id, keys))

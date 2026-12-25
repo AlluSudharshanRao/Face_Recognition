@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Dashboard:** groups of your own. Administrators add, rename, order and delete groups on *Settings*, each with its own pop-up, sound and send rules; Blocked, VIP and Staff are there to begin with, and Blocked stays first. A person can be in several groups, and gets the alerts of the first of them. A **hidden** group is for people to ignore: no alerts, and left out of Activity, the overview and the live view, while their visits are still recorded (*Show hidden groups* in Activity). New `GET`/`POST`/`PATCH`/`DELETE /dashboard/api/groups` and `PUT /dashboard/api/people/{identity_id}/groups`; event rows and people carry `groups`. Migration 0014 moves each person's group and the changed alert rules of Blocked, VIP and Staff into the new `person_groups` and `identity_groups` tables
+- **Dashboard:** Activity finds people faster. One *Person* box to type a name in or pick from the registered people (with photo, groups, visits and when last seen). A chosen person gets a card with their visits in all, first and last seen and the cameras that saw them most, above their visits shown like a call log. A *Source* filter (cameras, photo checks, video checks, live view) and one-click days (*Today*, *Yesterday*, *Last 7 days*, *Last 30 days*). *Find by photo* searches by a face among the visits the filters show; Search by photo opens it. New `GET /dashboard/api/people/{identity_id}`; `GET /dashboard/api/events` takes `source` and its rows carry it; `POST /dashboard/api/search` takes `filtered=true` and the events filters
 
 ### Changed
 
@@ -17,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dashboard:** search by photo never found a photo tried on *Check a photo*, and such photos were not in Activity: a single photo was never confirmed by a second. Each is now a visit of one photo, kept in Activity as a *photo check*. *Save to Activity* (ticked to begin with) can be unticked to only try a photo out: nothing is stored and nobody is notified (`save=false`)
 - **Dashboard:** *Check a video* refused clips over 6 MB ("request body exceeds 6291456 bytes"): its uploads were held to the photo limit. They now get `VIDEO_MAX_UPLOAD_BYTES` (50 MB by default), like the cameras' videos
 - **Dashboard:** with a million visits, the alerts check (every 4 s on every open screen) takes 2 ms instead of 190 ms, one person's visits 6 ms instead of 2.2 s, and the 30-day overview 1.7 s instead of 32 s or more. Open home pages share one overview for 10 seconds. Ten people using the dashboard at once no longer make the cameras' results late (51 s before, 0.4 s now): the overview reads a short summary of each visit instead of all its data ([load test report](loadtest/REPORT.md#a-million-visits-december-2026))
 - **Recognition:** with 20,000 registered people the vector index sometimes missed the right person (47 of 50 in one load test, 98 of 100 in another). It now searches more widely and named the right one 100 times in 100, in 7 ms

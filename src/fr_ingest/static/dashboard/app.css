@@ -93,7 +93,7 @@ body {
 }
 
 /* Titles in a book face that every computer has: Iowan or Palatino on Mac, Palatino Linotype on Windows. */
-.page-title, .brand, .tile strong, dialog h2, .welcome .page-title {
+.page-title, .brand, .tile strong, dialog h2, .welcome .page-title, .person-name > span:first-child {
   font-family: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Palatino, Georgia, serif;
 }
 h1, h2, h3, h4 { margin: 0; font-weight: 600; letter-spacing: -0.005em; }
@@ -274,8 +274,68 @@ form#sign-in-form { display: grid; gap: 0.8rem; margin-top: 0.8rem; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: flex-end; margin: 0 0 0.6rem; }
 .toolbar > input[type="search"] { flex: 1 1 220px; max-width: 320px; }
 .toolbar > select { width: auto; min-width: 150px; }
-.toolbar.filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); align-items: end; }
+.toolbar.filters { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); align-items: end; }
 .toolbar.filters > .two { grid-column: span 2; }
+.toolbar.filters > .wide-row { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem; }
+.field { display: grid; gap: 0.3rem; }
+.field > label, .field-label { color: var(--muted); font-weight: 500; font-size: 0.86rem; }
+.wide-row .field-label { margin-right: -0.3rem; }
+label.inline { display: flex; align-items: center; gap: 0.4rem; }
+label.inline input { width: auto; }
+
+/* Activity's person box: type a name, or pick from the registered people */
+.combo { position: relative; }
+.combo input[type=search] { width: 100%; }
+.combo-list {
+  position: absolute; z-index: 30; left: 0; width: max(100%, min(28rem, 86vw)); top: calc(100% + 4px); margin: 0; padding: 0.3rem; list-style: none;
+  max-height: min(22rem, 60vh); overflow-y: auto; background: var(--panel); border: 1px solid var(--line-strong);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+}
+.combo-option {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 0.6rem;
+  padding: 0.4rem 0.55rem; border-radius: var(--radius-s); cursor: pointer;
+}
+.combo-option.any { grid-template-columns: minmax(0, 1fr) auto; border-bottom: 1px solid var(--line); border-radius: var(--radius-s) var(--radius-s) 0 0; margin-bottom: 0.2rem; }
+.combo-option:hover, .combo-option[aria-selected=true] { background: var(--accent-soft); }
+.combo-option[aria-selected=true] { box-shadow: inset 2px 0 0 var(--accent); }
+.combo-option .avatar { width: 28px; height: 28px; }
+.combo-name { display: flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; min-width: 0; }
+.combo-name strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.combo-meta { color: var(--muted); font-size: 0.8rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.combo-empty { padding: 0.45rem 0.6rem; color: var(--muted); font-size: 0.85rem; }
+
+/* Quick choices of days */
+.quick-dates { display: inline-flex; flex-wrap: wrap; gap: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-s); overflow: hidden; }
+.quick-dates button { margin: 0; border: 0; border-radius: 0; border-right: 1px solid var(--line); background: transparent; padding: 0.35rem 0.7rem; font-size: 0.86rem; }
+.quick-dates button:last-child { border-right: 0; }
+.quick-dates button[aria-pressed=true] { background: var(--primary-bg); color: var(--primary-text); }
+
+/* The chosen person, at the head of their visits */
+.person-card {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 1rem; align-items: center;
+  margin: 0.4rem 0 0.9rem; padding: 0.9rem 1rem; background: var(--panel-2); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.person-photo .avatar { width: 64px; height: 64px; font-size: 1.2rem; }
+.person-name { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+.person-name > span:first-child { font-size: 1.35rem; }
+.person-card .stats { display: flex; flex-wrap: wrap; gap: 0.4rem 1.6rem; margin-top: 0.35rem; }
+.person-card .stat { display: grid; }
+.person-card .stat strong { font-size: 1.02rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.person-card .stat > span { color: var(--muted); font-size: 0.8rem; }
+.person-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 0.3rem; }
+.person-actions button { margin: 0; }
+
+/* Activity as a log: the time first, under the day's heading */
+.log .event-card .log-time { font-weight: 600; font-variant-numeric: tabular-nums; }
+
+/* Activity's Find by photo */
+.photo-search { margin-top: 0.3rem; }
+.photo-search-head { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 0.9rem; align-items: center; margin-bottom: 0.6rem; }
+.photo-search-head h3 { margin: 0; }
+.photo-search-head .hint { margin: 0.15rem 0 0; }
+#search-people li.pick { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem 0.8rem; }
+#search-people li.pick button { margin: 0 0 0 auto; }
+.save-choice { margin-top: 0.8rem; }
 .toolbar.filters > label.check { padding-bottom: 0.55rem; }
 .toolbar.filters > button { justify-self: start; }
 .toolbar.filters > button.link { padding-bottom: 0.6rem; }
@@ -668,13 +728,21 @@ table.access tr.refused td:nth-child(4) { color: var(--blocked); }
 #search-people { margin: 0; }
 #users select { min-width: 9rem; }
 #import-report table { margin-top: 0.6rem; }
-#search-face { width: 96px; height: 96px; justify-self: end; }
+#search-face { width: 72px; height: 72px; border-radius: var(--radius-s); }
 #people-more, #history-more, #strangers-more, #access-more { margin-top: 0.8rem; }
 #event-canvas { max-height: 56vh; width: auto; max-width: 100%; margin: 0 auto; }
 
 /* ---- Narrow screens: the pages open from the menu button ---- */
 @media (min-width: 901px) { #menu-toggle { display: none !important; } }
 @media (max-width: 1280px) { .people-table .added { display: none; } }
+@media (max-width: 640px) {
+  .quick-dates { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; }
+  .quick-dates button { white-space: nowrap; flex: none; }
+  .person-card { grid-template-columns: auto minmax(0, 1fr); }
+  .person-actions { grid-column: 1 / -1; flex-direction: row; justify-content: flex-start; }
+  .photo-search-head { grid-template-columns: auto minmax(0, 1fr); }
+  .photo-search-head > button { grid-column: 1 / -1; justify-self: start; }
+}
 @media (max-width: 1100px) {
   .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .split { grid-template-columns: minmax(0, 1fr); }

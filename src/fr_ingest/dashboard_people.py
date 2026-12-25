@@ -13,7 +13,7 @@ from typing import Any
 
 import cv2
 import numpy as np
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 
@@ -118,7 +118,8 @@ def _visit_times(session: Any, hits: list[event_faces.Found]) -> dict[uuid.UUID,
     return found
 
 
-def search_by_photo(photo: bytes, settings: AppSettings) -> dict[str, Any]:
+def search_by_photo(photo: bytes, settings: AppSettings, filters: history.Filters | None = None) -> dict[str, Any]:
+    """The people a photo's face looks like, and the visits with a face like it: only those ``filters`` show."""
     embedder = get_embedder(settings)
     try:
         faces = embedder.embed_all(photo, max_faces=settings.embed_max_faces_per_frame)
@@ -132,7 +133,8 @@ def search_by_photo(photo: bytes, settings: AppSettings) -> dict[str, Any]:
     with session_scope() as session:
         people = search_matches(session, face.embedding, model_name=embedder.model_name, min_similarity=lowest)[:5]
         found = event_faces.search(session, face.embedding, model_name=embedder.model_name, min_similarity=lowest,
-                                   limit=SEARCH_EVENTS, people=[p.identity_id for p in people if p.similarity >= match])
+                                   limit=SEARCH_EVENTS, people=[p.identity_id for p in people if p.similarity >= match],
+                                   within=history.event_ids(filters) if filters is not None else None)
         rows = history.events_by_id(session, [hit.event_id for hit in found])
         timed = _visit_times(session, [hit for hit in found if hit.track_id])
     events = []
@@ -345,7 +347,8 @@ def import_people(
     return report
 
 
-def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: list[Any]) -> None:
+def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: list[Any], filters: Any) -> None:
+    """``filters`` reads Activity's filters from a request, as for the list of visits."""
     del viewer, admin  # everything here needs an operator at least
 
     @app.get("/dashboard/api/people/{identity_id}/consent", dependencies=operator)
@@ -388,6 +391,8 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
     @app.post("/dashboard/api/search", dependencies=operator)
     def search(
         request: Request, frame: UploadFile = File(...), settings: AppSettings = Depends(get_app_settings),
+        filtered: bool = Query(default=False, description="Only the visits Activity's filters (the same parameters) show."),
+        chosen: history.Filters = Depends(filters),
     ) -> dict[str, Any]:
         """Where a face was seen: the people it looks like, and the visits with a face like it."""
         try:
@@ -395,7 +400,7 @@ def add_routes(app: FastAPI, *, viewer: list[Any], operator: list[Any], admin: l
                                  settings.ingest_max_upload_bytes)
         except PhotoProblem as exc:
             raise HTTPException(status_code=415, detail=str(exc)) from exc
-        answer = search_by_photo(photo, settings)
+        answer = search_by_photo(photo, settings, chosen if filtered else None)
         note(request, people_found=len(answer["people"]), visits_found=len(answer["events"]))
         return answer
 

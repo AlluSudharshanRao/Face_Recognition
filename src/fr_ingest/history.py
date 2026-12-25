@@ -46,6 +46,10 @@ class Filters:
     include_ignored: bool = True
     group: str | None = None  # a group's key: visits of somebody now in that group
     include_hidden: bool = False  # visits of nobody but people of hidden groups too
+    source: str | None = None  # one of SOURCES: where the visits come from
+
+
+SOURCES = ("camera", "photo", "video", "live")
 
 
 def aware(moment: datetime | None) -> datetime | None:
@@ -68,6 +72,8 @@ def _conditions(filters: Filters) -> list[Any]:
         where.append(Event.id.in_(select(EventPerson.event_id).where(EventPerson.identity_id == filters.identity_id)))
     if filters.camera:
         where.append(Event.camera_name == filters.camera)
+    if filters.source is not None:
+        where.append(_from_source(filters.source))
     if filters.who == "known":
         where.append(Event.recognition_status == RecognitionStatus.MATCHED)
     elif filters.who == "strangers":
@@ -98,6 +104,26 @@ def _conditions(filters: Filters) -> list[Any]:
             Feedback.event_id == Event.id, Feedback.feedback_type == FeedbackType.IGNORE,
         ).exists())
     return where
+
+
+def _from_source(source: str) -> Any:
+    """As source_of, as a condition on events."""
+    visit_id = Event.metadata_json["visit_id"].astext
+    checked_photo = or_(visit_id.is_(None), visit_id == "", visit_id.startswith(PHOTO_VISIT_PREFIX, autoescape=True))
+    if source == "live":
+        return Event.device_id == LIVE_DEVICE
+    if source == "photo":
+        return and_(Event.device_id == DASHBOARD_DEVICE, checked_photo)
+    if source == "video":
+        return and_(Event.device_id == DASHBOARD_DEVICE, ~checked_photo)
+    if source == "camera":
+        return Event.device_id.not_in([DASHBOARD_DEVICE, LIVE_DEVICE])
+    raise ValueError(f"unknown source {source!r}")
+
+
+def event_ids(filters: Filters) -> Any:
+    """The events Activity shows with these filters, as a query of their ids."""
+    return select(Event.id).where(*_conditions(filters))
 
 
 def _corrections(session: Session, event_ids: list[uuid.UUID]) -> dict[uuid.UUID, dict[str, Any]]:
@@ -148,6 +174,22 @@ def _strangers(event: Event) -> int:
     return 1 if event.recognition_status == RecognitionStatus.UNKNOWN else 0
 
 
+# Where the dashboard's own visits come from: its Check a photo and Check a video, and its live view.
+DASHBOARD_DEVICE = "dashboard"
+LIVE_DEVICE = "dashboard-live"
+PHOTO_VISIT_PREFIX = "photo-"
+
+
+def source_of(event: Event, meta: dict[str, Any]) -> str:
+    """camera, photo (Check a photo), video (Check a video) or live (the live view, recorded)."""
+    if event.device_id == LIVE_DEVICE:
+        return "live"
+    if event.device_id == DASHBOARD_DEVICE:
+        visit_id = str(meta.get("visit_id") or "")
+        return "video" if visit_id and not visit_id.startswith(PHOTO_VISIT_PREFIX) else "photo"
+    return "camera"
+
+
 def _row(event: Event, name: str | None, correction: dict[str, Any] | None) -> dict[str, Any]:
     meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
     rejected = (correction or {}).get("rejected", set())
@@ -157,6 +199,7 @@ def _row(event: Event, name: str | None, correction: dict[str, Any] | None) -> d
         "device_id": event.device_id,
         "camera_name": event.camera_name,
         "kind": "visit" if meta.get("visit_id") else "photo",
+        "source": source_of(event, meta),
         "recognition_status": event.recognition_status.value,
         "people": _people(event, name, rejected),
         "strangers": _strangers(event),
@@ -315,7 +358,7 @@ NO_GROUP = "_none"
 
 def people(
     session: Session, *, model_name: str, search: str | None = None, limit: int | None = None, offset: int = 0,
-    group: str | None = None, sort: str = "name",
+    group: str | None = None, sort: str = "name", identity_id: uuid.UUID | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
     """Registered people with their number of photos, visits, and when they were seen first and last.
 
@@ -335,6 +378,8 @@ def people(
     if sort not in PEOPLE_SORTS:
         raise ValueError(f"unknown order {sort!r}")
     wanted = select(Identity).where(Identity.status == IdentityStatus.ACTIVE)
+    if identity_id is not None:
+        wanted = wanted.where(Identity.id == identity_id)
     if search and search.strip():
         pattern = "%" + search.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         wanted = wanted.where(func.lower(Identity.display_name).like(pattern, escape="\\"))
@@ -393,6 +438,22 @@ def people(
             "last_seen": visit.last_seen.isoformat() if visit else None,
         })
     return result, total
+
+
+def cameras_of(session: Session, identity_id: uuid.UUID, *, limit: int = 3) -> list[dict[str, Any]]:
+    """The cameras that saw this person most, with their number of visits; as _SEEN counts them."""
+    rejected = select(Feedback.id).where(
+        Feedback.event_id == EventPerson.event_id, Feedback.identity_id == EventPerson.identity_id,
+        Feedback.feedback_type == FeedbackType.REJECT_MATCH,
+    )
+    visits = func.count().label("visits")
+    rows = session.execute(
+        select(Event.camera_name, visits)
+        .join(EventPerson, EventPerson.event_id == Event.id)
+        .where(EventPerson.identity_id == identity_id, ~rejected.exists())
+        .group_by(Event.camera_name).order_by(visits.desc(), Event.camera_name).limit(limit)
+    )
+    return [{"camera": row.camera_name, "visits": row.visits} for row in rows]
 
 
 def latest_consents(session: Session, ids: list[uuid.UUID] | None = None) -> dict[uuid.UUID, dict[str, Any]]:

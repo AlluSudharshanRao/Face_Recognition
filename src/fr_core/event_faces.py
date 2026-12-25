@@ -73,7 +73,7 @@ CANDIDATES = 2000
 
 def search(
     session: Session, query: list[float], *, model_name: str, min_similarity: float, limit: int,
-    people: Sequence[uuid.UUID] = (),
+    people: Sequence[uuid.UUID] = (), within: Any = None,
 ) -> list[Found]:
     """Events with a face like this one, closest first.
 
@@ -84,19 +84,25 @@ def search(
 
     All faces recognised as one of ``people`` are compared exactly as well: give the people the photo
     looks like. Then their visits are found whatever the fingerprints say.
+
+    ``within``, a query of event ids, keeps the search to those events (such as Activity's filters): the
+    closest faces are looked for among theirs only, so that none is crowded out by faces elsewhere.
     """
     rough = EventFaceBits.bits.hamming_distance(
         cast(func.binary_quantize(cast(query, Vector(DIMENSIONS))), BIT(DIMENSIONS))
     )
-    closest = (
-        select(EventFaceBits.face_id).where(EventFaceBits.model_name == model_name).order_by(rough).limit(CANDIDATES)
-    ).subquery()
+    near: Any = select(EventFaceBits.face_id).where(EventFaceBits.model_name == model_name)
+    if within is not None:
+        near = near.join(EventFace, EventFace.id == EventFaceBits.face_id).where(EventFace.event_id.in_(within))
+    closest = near.order_by(rough).limit(CANDIDATES).subquery()
     exact = EventFace.embedding.cosine_distance(query).label("distance")
     candidates: Any = select(EventFace.event_id, EventFace.track_id, exact).join(closest, closest.c.face_id == EventFace.id)
     if people:
         theirs = select(EventFace.event_id, EventFace.track_id, exact).where(
             EventFace.model_name == model_name, EventFace.identity_id.in_(list(people)),
         )
+        if within is not None:
+            theirs = theirs.where(EventFace.event_id.in_(within))
         candidates = union_all(candidates, theirs)
     nearest = candidates.subquery()
     distance = func.min(nearest.c.distance).label("distance")

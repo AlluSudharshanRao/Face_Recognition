@@ -24,7 +24,7 @@ The pages are listed on the left, in five groups:
 
 - **Watch:** Overview, Live view and Alerts;
 - **Review:** Activity and Unknown visitors;
-- **Find and check:** Search by photo, Check a photo and Check a video (operators and administrators);
+- **Find and check:** Search by photo (which opens Activity's *Find by photo*), Check a photo and Check a video (operators and administrators);
 - **People:** People and Groups;
 - **Admin:** Settings, and for administrators Accounts and the Access record.
 
@@ -86,18 +86,21 @@ Visits of nobody but people in hidden groups are not counted, and neither are th
 
 ## Activity
 
-Everything the cameras saw, newest first by the camera's time, under a heading for each day (*Today*, *Yesterday*, then the date). There is one line per visit, not per photo: somebody is reported once several photos agree, and not again for a few minutes. A single photo checked on the dashboard therefore often adds no line here; a video does.
+Every visit, newest first by the camera's time, under a heading for each day (*Today*, *Yesterday*, then the date), with the time of day first on each line. There is one line per visit, not per photo: somebody is reported once several photos agree, and not again for a few minutes. Visits from the dashboard say where they came from: *photo check*, *video check*, or the camera *Live view*.
 
 Narrow the list down with:
 
+- **Person:** one box to type a name in or pick from. Click in it to see the registered people, the most recently seen first, each with their photo, groups, number of visits and when they were last seen; type a few letters to narrow the list. Arrow keys and Enter choose; *Anybody*, the box's *×* or *Esc* leave it. Once a person is chosen, a card at the top shows their photo, groups, visits in all, when they were first and last seen and the cameras that saw them most, with *Open in People*; their visits follow, like a call log;
 - **Who:** everyone, known people only, or visits with unknown people;
-- **Person:** one known person. Type a few letters of the name to find them: the list shows the first 50 by name;
 - **Group:** the visits of somebody now in that group, hidden groups included;
 - **Camera:** one camera;
-- **From** and **Until:** a range of days;
+- **Source:** everything, cameras only, photo checks, video checks or the live view;
+- **When:** *Any time*, *Today*, *Yesterday*, *Last 7 days* or *Last 30 days*, or a range of days in **From** and **Until**;
 - **Show hidden groups:** shown when a group is hidden. Visits of nobody but people in hidden groups are left out unless this is ticked. Visits with somebody else, or with an unknown person, are always shown.
 
 The filters in use are shown under them as chips: click a chip's *×* to take that filter away, or *Clear all* for every one. *Show more* loads the next 50.
+
+**Find by photo** (operators and administrators) looks for a face: see [Search by photo](#search-by-photo).
 
 **Download as a spreadsheet** saves what the filters show as a CSV file, at most 10,000 visits. Excel and Google Sheets open it with names in any language. A name that starts with `=`, `+`, `-` or `@` gets a `'` in front, so that a spreadsheet does not run it as a formula.
 
@@ -206,7 +209,10 @@ Choose a photo, drop it on the page, or take one with the computer's camera. The
 - the response time, split into upload and processing;
 - the full answer, under *Technical details*.
 
-The photo goes the same way as one from a camera: stored, queued and recognised by the worker. So the time is the real one, including waiting in the queue. It is recorded as camera "Dashboard", and is deleted after `FRAME_RETENTION_DAYS` like every other photo.
+**Save to Activity**, ticked to begin with, decides what happens to the photo:
+
+- **ticked:** it goes the same way as one from a camera: stored, queued and recognised by the worker, so the time is the real one, including waiting in the queue. It becomes a visit of one photo in Activity, as camera "Dashboard" (a *photo check*), can be found by [Search by photo](#search-by-photo), and raises alerts like a camera's photo would. It is deleted after `FRAME_RETENTION_DAYS` like every other photo;
+- **not ticked:** it is only recognised, at once, as on the live view: nothing is stored, nothing is added to Activity and nobody is notified. Use this to try a photo out.
 
 The page turns the photo into a JPEG of at most 2560 pixels on its longest side before sending it, so that photos from phones are upright and the boxes fit. A camera sends its photos unchanged.
 
@@ -289,10 +295,14 @@ This helps you keep the record; whether your use of face recognition is lawful i
 
 ## Search by photo
 
-Choose a photo of somebody. The largest face in it is compared with:
+On Activity, click **Find by photo** (or *Search by photo* on the left) and choose a photo of somebody. The search uses the filters chosen on Activity: a person, who, group, camera, source and days. Change a filter and it searches again. *Back to all visits*, or the chip *Face like your photo*, goes back to the list of visits.
+
+The largest face in the photo is compared with:
 
 - the **known people**: who it looks like;
-- the faces seen at **visits**: where and when somebody like this was seen, the most alike first.
+- the faces seen at **visits** of every kind (cameras, photo and video checks, the live view recorded): where and when somebody like this was seen, the most alike first.
+
+*Their history* next to a known person chooses them on Activity.
 
 "Probably the same person" means as alike as the [match needed to name somebody](#settings); "possibly" is down to 10 points below that. Each visit keeps the faces it saw for this, until the visit is deleted. Visits from before this was added cannot be searched.
 
