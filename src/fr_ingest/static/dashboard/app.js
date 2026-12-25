@@ -180,6 +180,7 @@ function showForRole() {
   $("account-role").textContent = me ? ROLE_NAMES[me.role] : "";
   $("account-initials").textContent = me ? initials(me.display_name) : "";
   for (const input of $("settings-form").querySelectorAll("input")) input.disabled = !can("admin");
+  for (const row of $("settings-things").children) showIgnored(row);  // an ignored row's ticks stay off
 }
 
 function signedOut(message = "") {
@@ -434,13 +435,73 @@ function faceLabel(face) {
   return face.clear === false ? "Not clear" : "Unknown";
 }
 
-function drawFaces(bitmap, faces) {
+function drawFaces(bitmap, faces, things = []) {
   const canvas = $("photo-canvas");
   canvas.width = bitmap.width;
   canvas.height = bitmap.height;
   const g = canvas.getContext("2d");
   g.drawImage(bitmap, 0, 0);
+  drawThings(g, bitmap.width, bitmap.height, things);
   drawBoxes(g, bitmap.width, bitmap.height, faces, faceLabel);
+}
+
+// ---- Things and animals: a dog, a car, a backpack, a person whose face is not seen ----
+
+function thingName(thing) {
+  const name = thing.name || String(thing.kind || "thing").replace(/_/g, " ");
+  return name[0].toUpperCase() + name.slice(1);
+}
+
+// "Dog", "Car ×2": how a kind is tagged in lists.
+function thingTag(thing) {
+  const most = Number(thing.most_at_once) || 1;
+  return thingName(thing) + (most > 1 ? ` ×${most}` : "");
+}
+
+// What a photo's things add up to: "dog, car ×2".
+function thingSummary(things) {
+  const counts = new Map();
+  for (const thing of things || []) {
+    const key = thing.name || thing.kind;
+    counts.set(key, (counts.get(key) || 0) + (Number(thing.most_at_once) || 1));
+  }
+  return [...counts].map(([name, count]) => (count > 1 ? `${name} ×${count}` : name)).join(", ");
+}
+
+// Dashed and in a colour of their own, so that they are not taken for faces; the tag sits at the bottom,
+// so that a person's box does not cover the name of their face.
+function drawThings(g, width, height, things) {
+  if (!things || !things.length) return;
+  const colour = getComputedStyle(document.documentElement).getPropertyValue("--box-thing").trim();
+  const line = Math.max(2, Math.round(Math.max(width, height) / 450));
+  const size = Math.max(12, Math.round(Math.max(width, height) / 62));
+  g.font = `600 ${size}px -apple-system, "Segoe UI", system-ui, sans-serif`;
+  g.textBaseline = "top";
+  for (const thing of things) {
+    if (!Array.isArray(thing.bbox) || thing.bbox.length !== 4) continue;
+    const [x1, y1, x2, y2] = thing.bbox;
+    g.strokeStyle = colour;
+    g.lineWidth = line;
+    g.setLineDash([line * 5, line * 2]);
+    g.strokeRect(x1, y1, x2 - x1, y2 - y1);
+    g.setLineDash([]);
+    const sure = typeof thing.confidence === "number" ? `  ${percent(thing.confidence)}` : "";
+    const text = (thing.name || thing.kind) + sure;
+    const tag = g.measureText(text).width + size * 0.6;
+    const top = y2 - size * 1.5 >= y1 ? y2 - size * 1.5 : y2;
+    g.fillStyle = colour;
+    g.fillRect(x1 - line / 2, top, tag, size * 1.5);
+    g.fillStyle = "#0b0f13";
+    g.fillText(text, x1 + size * 0.3, top + size * 0.25);
+  }
+}
+
+// One line of a list of what is in a photo.
+function thingItem(thing) {
+  const parts = [el("strong", {}, thingName(thing))];
+  if (typeof thing.confidence === "number") parts.push(el("span", { class: "detail" }, `${percent(thing.confidence)} sure`));
+  if (thing.category_name) parts.push(el("span", { class: "detail" }, thing.category_name));
+  return el("li", { class: "thing" }, ...parts);
 }
 
 function drawBoxes(g, width, height, faces, label) {
@@ -476,7 +537,7 @@ function describePhoto(result) {
       return ["Identified: " + names.join(", "), "success"];
     }
     case "unknown": return ["No known person in this photo.", ""];
-    case "no_face": return ["No face was found in this photo.", ""];
+    case "no_face": return [(result.things || []).length ? "No face in this photo." : "No face or known thing was found in this photo.", ""];
     case "failed": return ["The photo could not be processed.", "error"];
     case "timeout":
     case "pending": return ["Still processing…", ""];
@@ -486,10 +547,12 @@ function describePhoto(result) {
 
 function showPhotoResult(result, bitmap) {
   const faces = (result.faces || []).slice().sort((a, b) => ["known", "unknown", "unclear"].indexOf(faceKind(a)) - ["known", "unknown", "unclear"].indexOf(faceKind(b)));
-  drawFaces(bitmap, faces);
+  const things = result.things || [];
+  drawFaces(bitmap, faces, things);
   const [text, kind] = describePhoto(result);
+  const seen = things.length ? ` Also seen: ${thingSummary(things)}.` : "";
   const kept = result.saved === false ? " Not saved." : result.saved && !["timeout", "pending"].includes(result.match_status) ? " Saved to Activity." : "";
-  say("photo-status", text + kept, kind);
+  say("photo-status", text + seen + kept, kind);
   $("photo-faces").replaceChildren(...faces.map((face) => {
     const parts = [el("strong", {}, faceLabel(face))];
     if (face.matched && face.similarity != null) {
@@ -500,7 +563,7 @@ function showPhotoResult(result, bitmap) {
     }
     if (face.quality != null) parts.push(el("span", { class: "detail" }, `image quality ${percent(face.quality)}`));
     return el("li", { class: faceKind(face) }, ...parts);
-  }));
+  }), ...things.map(thingItem));
   const t = result.timing_ms;
   const timing = $("photo-timing");
   timing.replaceChildren();
@@ -703,17 +766,17 @@ async function liveLoop(session) {
     if (live !== session) return;
     const took = performance.now() - began;
     session.rate = session.rate ? session.rate * 0.8 + (1000 / took) * 0.2 : 1000 / took;
-    session.last = { ...frame, faces: result.faces || [] };
+    session.last = { ...frame, faces: result.faces || [], things: result.things || [] };
     showLive(session, result, took);
-    recordLive(session, frame.blob, session.last.faces);
+    recordLive(session, frame.blob, session.last.faces, session.last.things);
     // Each open live view gets its share of the server's live pictures; the answer says when.
     await sleep(Math.max(0, LIVE_MIN_GAP_MS - (performance.now() - began), Number(result.next_in_ms) || 0));
   }
 }
 
 // Sent like a camera's photo, without waiting: the live boxes do not slow down while it is stored.
-function recordLive(session, blob, faces) {
-  if (!$("live-record").checked || session.sending || !faces.length) return;
+function recordLive(session, blob, faces, things) {
+  if (!$("live-record").checked || session.sending || (!faces.length && !things.length)) return;
   const now = performance.now();
   if (now < (session.nextRecord || 0)) return;
   session.nextRecord = now + RECORD_EVERY_MS;
@@ -743,18 +806,19 @@ function showRecording() {
   tag.hidden = !(live && $("live-record").checked);
   if (tag.hidden) return;
   const count = live.recorded || 0;
-  tag.textContent = count ? `Recording · ${count} picture${count === 1 ? "" : "s"} sent` : "Recording · waiting for a face";
+  tag.textContent = count ? `Recording · ${count} picture${count === 1 ? "" : "s"} sent` : "Recording · waiting for a face, an animal or a thing";
 }
 
 $("live-record").addEventListener("change", showRecording);
 
 function showLive(session, result, took) {
-  const { bitmap, faces } = session.last;
+  const { bitmap, faces, things } = session.last;
   const canvas = $("live-boxes");
   canvas.width = bitmap.width;
   canvas.height = bitmap.height;
   const g = canvas.getContext("2d");
   g.clearRect(0, 0, canvas.width, canvas.height);
+  drawThings(g, bitmap.width, bitmap.height, things);
   drawBoxes(g, bitmap.width, bitmap.height, faces, liveLabel);
   clearTimeout(session.timer);
   session.timer = setTimeout(() => g.clearRect(0, 0, canvas.width, canvas.height), LIVE_STALE_MS);
@@ -764,7 +828,9 @@ function showLive(session, result, took) {
   const parts = [];
   if (known.length) parts.push("Identified: " + known.join(", "));
   if (strangers) parts.push(`${strangers} unknown`);
-  say("live-status", parts.length ? parts.join(" · ") : (faces.length ? "Faces not clear enough." : "No face in view."), known.length ? "success" : "");
+  const people = parts.length ? parts.join(" · ") : faces.length ? "Faces not clear enough" : "No face in view";
+  say("live-status", things.length ? `${people} · Seen: ${thingSummary(things)}` : parts.length ? people : `${people}.`,
+    known.length ? "success" : "");
 
   const t = result.timing_ms || {};
   $("live-timing").replaceChildren("Response time ", el("strong", {}, seconds(Math.round(took))),
@@ -778,7 +844,7 @@ function showLive(session, result, took) {
       parts.push(el("button", { class: "quiet", onclick: () => askToRegister(face) }, face.matched ? "Add this photo" : "Add person"));
     }
     return el("li", { class: faceKind(face) }, ...parts);
-  }));
+  }), ...things.map(thingItem));
 }
 
 $("live-boxes").addEventListener("click", (event) => {
@@ -957,10 +1023,23 @@ function videoPeople(visit) {
   return people;
 }
 
-// The sighting to show for a stretch: the best match, else a clear face, else its middle.
+// The things and animals of a video, a line each, as the people: a kind is one "track".
+function thingPeople(visit) {
+  return (visit.thing_times || []).map((times) => {
+    const track_id = `thing:${times.kind}`;
+    return {
+      kind: "thing", thing: times.kind, name: thingTag(times), tracks: [],
+      sightings: (times.sightings || []).map((s) => ({ ...s, track_id, clear: true })),
+      segments: (times.segments || []).map((g) => ({ ...g, track_id })),
+    };
+  });
+}
+
+// The sighting to show for a stretch: the best match, else a clear face, else its middle; for a thing, the surest.
 function bestSighting(person, segment) {
   const within = person.sightings.filter((s) => s.track_id === segment.track_id &&
     s.frame >= segment.first_frame && s.frame <= segment.last_frame);
+  if (person.kind === "thing") return within.reduce((a, b) => ((b.confidence || 0) > (a?.confidence || 0) ? b : a), null);
   const scored = within.filter((s) => typeof s.similarity === "number");
   if (scored.length) return scored.reduce((a, b) => (b.similarity > a.similarity ? b : a));
   const clear = within.filter((s) => s.clear);
@@ -1003,7 +1082,7 @@ function seenLine(visit, clip, person, people) {
   const times = person.segments.length;
   const parts = [head, timeline, el("div", { class: "detail" }, `On screen ${times} time${times === 1 ? "" : "s"}:`), moments, snaps];
   if (times > MAX_SNAPSHOTS) {
-    parts.push(el("span", { class: "detail" }, `Faces of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
+    parts.push(el("span", { class: "detail" }, `${person.kind === "thing" ? "Pictures" : "Faces"} of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
   }
   return el("li", { class: `${person.kind} seen`, "data-tracks": person.tracks.map((t) => t.track_id).join(" ") }, ...parts);
 }
@@ -1013,7 +1092,8 @@ function snapshot(visit, person, sighting, show) {
   const button = el("button", { title: `${person.name} at ${clock(sighting.offset_ms)}`, onclick: () => show(sighting, button) },
     holder, el("span", { class: "when" }, clock(sighting.offset_ms)));
   const shownFor = videoShown;
-  loadFace(holder, `/dashboard/api/events/${visit.event_id}/frames/${sighting.frame}/photo?track=${encodeURIComponent(sighting.track_id)}`,
+  const cut = person.kind === "thing" ? `thing=${encodeURIComponent(person.thing)}` : `track=${encodeURIComponent(sighting.track_id)}`;
+  loadFace(holder, `/dashboard/api/events/${visit.event_id}/frames/${sighting.frame}/photo?${cut}`,
     `${person.name} at ${clock(sighting.offset_ms)}`, () => videoShown === shownFor, () => videoUrls);
   return button;
 }
@@ -1033,7 +1113,8 @@ async function showMoment(visit, people, person, sighting, button) {
   const figure = $("video-moment");
   const caption = $("video-moment-caption");
   figure.hidden = false;
-  const match = typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "";
+  const match = person.kind === "thing" ? (typeof sighting.confidence === "number" ? `, ${percent(sighting.confidence)} sure` : "")
+    : typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "";
   const words = `${clock(sighting.offset_ms)} into the video · frame ${sighting.frame + 1} of ${visit.frame_count} · ${person.name}${match}`;
   caption.textContent = "Loading the frame…";
   const shownFor = videoShown;
@@ -1045,7 +1126,9 @@ async function showMoment(visit, people, person, sighting, button) {
     return;
   }
   if (videoShown !== shownFor || click !== momentClicks) return;
-  const faces = people.flatMap((someone) => someone.sightings.filter((s) => s.frame === sighting.frame).map((s) => ({
+  const things = people.filter((someone) => someone.kind === "thing").flatMap((someone) => someone.sightings
+    .filter((s) => s.frame === sighting.frame).map((s) => ({ bbox: s.bbox, name: thingName(someone), confidence: s.confidence })));
+  const faces = people.filter((someone) => someone.kind !== "thing").flatMap((someone) => someone.sightings.filter((s) => s.frame === sighting.frame).map((s) => ({
     bbox: s.bbox, matched: someone.kind === "known", clear: s.clear,
     display_name: someone.name, similarity: someone.kind === "known" ? s.similarity : null, label: someone.name,
   })));
@@ -1054,6 +1137,7 @@ async function showMoment(visit, people, person, sighting, button) {
   canvas.height = bitmap.height;
   const g = canvas.getContext("2d");
   g.drawImage(bitmap, 0, 0);
+  drawThings(g, bitmap.width, bitmap.height, things);
   drawBoxes(g, bitmap.width, bitmap.height, faces, (face) => face.label);
   caption.textContent = words;
   figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -1067,7 +1151,8 @@ function showVideoResult(visit, clip, started) {
   lastVideo = { visit, clip, people };
   $("video-found-box").hidden = true;
   updateRefButtons();
-  const lines = people.map((person) => seenLine(visit, clip, person, people));
+  const everyone = [...people, ...thingPeople(visit)];
+  const lines = everyone.map((person) => seenLine(visit, clip, person, everyone));
   if (!people.length) {
     // A visit saved before the times were kept: only who, and how often.
     lines.push(...(visit.identities || []).map((entry) => personLine(entry, false)));
@@ -1085,8 +1170,8 @@ function showVideoResult(visit, clip, started) {
   }
   $("video-people").replaceChildren(...lines);
   const hint = $("video-hint");
-  hint.hidden = !people.length;
-  hint.textContent = `The bars show when each person is on screen. Click a bar, a time or a face to see that frame and move the video there. ` +
+  hint.hidden = !everyone.length;
+  hint.textContent = `The bars show when each person, animal or thing is on screen. Click a bar, a time or a picture to see that frame and move the video there. ` +
     `One frame was checked every ${clip.sampled_every_seconds} s, so times are to within ${clip.sampled_every_seconds} s.`;
   const found = (visit.identities || []).length;
   say("video-status", visit.summary ? "Seen: " + visit.summary.replace(/\bunknowns\b/g, "unknown people") : (found ? "Done." : "No known person in this video."), found ? "success" : "");
@@ -1749,7 +1834,11 @@ function chips(row) {
     }
   }
   if (row.strangers) list.push(el("span", { class: "chip stranger" }, row.strangers === 1 ? "Unknown" : `${row.strangers} unknown`));
-  if (!list.length) list.push(el("span", { class: "chip" }, row.unclear ? "Faces not clear" : "No known person"));
+  const things = (row.things || []).map((thing) => el("span", { class: "chip thing", title: `${thingTag(thing)}: ${(thing.category_name || "").toLowerCase()}` }, thingTag(thing)));
+  if (!list.length && !things.length) {
+    list.push(el("span", { class: "chip" }, row.unclear ? "Faces not clear" : row.recognition_status === "no_face" ? "Nothing recognised" : "No known person"));
+  }
+  list.push(...things);
   if (row.ignored) list.push(el("span", { class: "chip done" }, "reviewed"));
   return list;
 }
@@ -1772,7 +1861,8 @@ function eventCard(row, { clock = false } = {}) {
 function eventTitle(row) {
   const names = row.people.filter((p) => !p.rejected).map((p) => p.display_name || "a removed person");
   if (row.strangers) names.push(row.strangers === 1 ? "an unknown person" : `${row.strangers} unknown people`);
-  if (!names.length) return "No known person";
+  if (!names.length && (row.things || []).length) return thingName({ name: thingSummary(row.things) });
+  if (!names.length) return row.recognition_status === "no_face" ? "Nothing recognised" : "No known person";
   const text = names.length > 1 ? `${names.slice(0, -1).join(", ")} and ${names.at(-1)}` : names[0];
   return text[0].toUpperCase() + text.slice(1);
 }
@@ -1792,6 +1882,7 @@ async function openEvent(row) {
     // The list has no times; the visit's own answer has. (A search result's ``seen`` is only the face searched for.)
     api(`/dashboard/api/events/${row.event_id}`).then((detail) => {
       row.visitSeen = detail.seen || [];
+      row.visitThings = detail.things_seen || [];
       if (shown === row) showEventSeen(row);
     }, () => { /* the visit still shows without its times */ });
   }
@@ -1843,19 +1934,21 @@ let eventSeenShown = null;
 function showEventSeen(row) {
   eventSeenShown = {};
   const seen = row.visitSeen || [];
+  const things = row.visitThings || [];
+  const all = [...seen, ...things];
   const box = $("event-seen");
   // A single photo, or a visit from before times were kept, has nothing to show here.
-  box.hidden = !seen.length || !seen.some((times) => (times.visit_frames || 0) > 1);
+  box.hidden = !all.length || !all.some((times) => (times.visit_frames || 0) > 1);
   if (box.hidden) return;
   const strangers = seen.filter((times) => !times.identity_id);
-  const length = Math.max(1, ...seen.map((times) => times.last_ms));
-  const frames = seen[0].visit_frames;
+  const length = Math.max(1, ...all.map((times) => times.last_ms));
+  const frames = all[0].visit_frames;
   $("event-seen-hint").textContent = `Times from the visit's first photo; the visit has ${frames} photo${frames === 1 ? "" : "s"}, ` +
-    `${clock(length)} from first to last. Click a bar, a time or a face to see that photo.`;
+    `${clock(length)} from first to last. Click a bar, a time or a ${things.length ? "picture" : "face"} to see that photo.`;
   $("event-seen-people").replaceChildren(...seen.map((times) => {
     const number = strangers.length > 1 ? strangers.indexOf(times) + 1 : 0;
     return eventSeenLine(row, times, trackPerson(row, times, number), length);
-  }));
+  }), ...things.map((times) => eventSeenLine(row, times, { name: thingTag(times), thing: times.kind }, length)));
 }
 
 function eventSeenLine(row, times, person, length) {
@@ -1885,13 +1978,16 @@ function eventSeenLine(row, times, person, length) {
     face.addEventListener("click", () => show(face));
     snaps.append(face);
     const mine = eventSeenShown;
-    loadFace(holder, `/dashboard/api/events/${row.event_id}/frames/${segment.best.frame}/photo?track=${encodeURIComponent(times.track_id)}`,
+    const cut = person.thing ? `thing=${encodeURIComponent(person.thing)}` : `track=${encodeURIComponent(times.track_id)}`;
+    loadFace(holder, `/dashboard/api/events/${row.event_id}/frames/${segment.best.frame}/photo?${cut}`,
       words, () => eventSeenShown === mine, () => eventUrls);
   });
   const count = segments.length;
   const parts = [head, timeline, el("div", { class: "detail" }, `Seen ${count} time${count === 1 ? "" : "s"}:`), moments, snaps];
-  if (count > MAX_SNAPSHOTS) parts.push(el("span", { class: "detail" }, `Faces of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
-  return el("li", { class: `${person.known ? "known" : "unknown"} seen` }, ...parts);
+  if (count > MAX_SNAPSHOTS) {
+    parts.push(el("span", { class: "detail" }, `${person.thing ? "Pictures" : "Faces"} of the first ${MAX_SNAPSHOTS} times are shown; click any time above for the others.`));
+  }
+  return el("li", { class: `${person.thing ? "thing" : person.known ? "known" : "unknown"} seen` }, ...parts);
 }
 
 async function showEventMoment(row, times, person, sighting, button) {
@@ -1903,7 +1999,8 @@ async function showEventMoment(row, times, person, sighting, button) {
   figure.hidden = false;
   const words = `${clock(sighting.offset_ms)} after the first photo · photo ${sighting.frame + 1} of ${times.visit_frames} · ` +
     `${fullTime.format(new Date(sighting.timestamp_ms))} · ${person.name}` +
-    (person.known && typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "");
+    (person.known && typeof sighting.similarity === "number" ? `, ${percent(sighting.similarity)} match` : "") +
+    (person.thing && typeof sighting.confidence === "number" ? `, ${percent(sighting.confidence)} sure` : "");
   caption.textContent = "Loading the photo…";
   let bitmap;
   try {
@@ -1918,8 +2015,12 @@ async function showEventMoment(row, times, person, sighting, button) {
   canvas.height = bitmap.height;
   const g = canvas.getContext("2d");
   g.drawImage(bitmap, 0, 0);
-  drawBoxes(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, matched: person.known, clear: sighting.clear,
-    display_name: person.name, similarity: person.known ? sighting.similarity : null }], () => person.name);
+  if (person.thing) {
+    drawThings(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, name: person.name, confidence: sighting.confidence }]);
+  } else {
+    drawBoxes(g, bitmap.width, bitmap.height, [{ bbox: sighting.bbox, matched: person.known, clear: sighting.clear,
+      display_name: person.name, similarity: person.known ? sighting.similarity : null }], () => person.name);
+  }
   caption.textContent = words;
   figure.scrollIntoView({ block: "nearest", behavior: "smooth" });
 }
@@ -2034,6 +2135,7 @@ async function showEventFaces(eventId, bitmap, { keepMessage = false } = {}) {
   const canvas = $("event-canvas");
   const g = canvas.getContext("2d");
   g.drawImage(bitmap, 0, 0);
+  drawThings(g, bitmap.width, bitmap.height, result.things);
   drawBoxes(g, bitmap.width, bitmap.height, result.faces, liveLabel);
   showComparison(shown, bitmap, result.faces);
   canvas.onclick = (event) => {
@@ -2044,9 +2146,10 @@ async function showEventFaces(eventId, bitmap, { keepMessage = false } = {}) {
   };
   if (!keepMessage) {
     const strangers = result.faces.filter((f) => !f.matched && f.clear !== false).length;
-    say("event-message", result.faces.length
+    const things = (result.things || []).length ? ` Also seen: ${thingSummary(result.things)}.` : "";
+    say("event-message", (result.faces.length
       ? `Boxes show who is in this photo, checked against the people known today.${strangers && can("operator") ? " Click a red box to add that person." : ""}`
-      : "No face found in this photo.");
+      : "No face found in this photo.") + things);
   }
 }
 
@@ -2215,10 +2318,29 @@ let historyShown = 0;
 
 
 async function fillFilterChoices() {
-  const cameras = await api("/dashboard/api/cameras");
+  const [cameras, things] = await Promise.all([api("/dashboard/api/cameras"), api("/dashboard/api/things")]);
   const select = $("filter-camera");
   const before = select.value;
   select.replaceChildren(select.options[0], ...cameras.map((name) => el("option", { value: name }, name)));
+  select.value = [...select.options].some((o) => o.value === before) ? before : "";
+  fillThingChoices(things);
+}
+
+// Things: any, a whole category, or one kind; only those seen so far, each with how many visits.
+function fillThingChoices({ kinds, categories }) {
+  const select = $("filter-thing");
+  const before = select.value;
+  const seenIn = new Set(kinds.map((k) => k.category));
+  const options = [select.options[0], el("option", { value: "any" }, "Any animal or thing")];
+  if (seenIn.size > 1) {
+    options.push(el("optgroup", { label: "A kind of thing" },
+      ...categories.filter((c) => seenIn.has(c.category)).map((c) => el("option", { value: c.category }, `All ${c.name.toLowerCase()}`))));
+  }
+  for (const category of categories.filter((c) => seenIn.has(c.category))) {
+    options.push(el("optgroup", { label: category.name }, ...kinds.filter((k) => k.category === category.category)
+      .map((k) => el("option", { value: k.kind }, `${thingName(k)} (${k.visits})`))));
+  }
+  select.replaceChildren(...options);
   select.value = [...select.options].some((o) => o.value === before) ? before : "";
 }
 
@@ -2231,6 +2353,7 @@ function historyQuery() {
   if ($("filter-group").value) query.set("group", $("filter-group").value);
   if ($("filter-hidden").checked) query.set("hidden", "true");
   if ($("filter-source").value) query.set("source", $("filter-source").value);
+  if ($("filter-thing").value) query.set("thing", $("filter-thing").value);
   if ($("filter-since").value) query.set("since", new Date(`${$("filter-since").value}T00:00`).toISOString());
   if ($("filter-until").value) {
     const end = new Date(`${$("filter-until").value}T00:00`);
@@ -2319,6 +2442,7 @@ function showHistoryChips() {
   if ($("filter-group").value) add(chosen("filter-group"), () => { $("filter-group").value = ""; });
   if ($("filter-camera").value) add(chosen("filter-camera"), () => { $("filter-camera").value = ""; });
   if ($("filter-source").value) add(chosen("filter-source"), () => { $("filter-source").value = ""; });
+  if ($("filter-thing").value) add(chosen("filter-thing").replace(/ \(\d+\)$/, ""), () => { $("filter-thing").value = ""; });
   const date = (id) => shortDate.format(new Date(`${$(id).value}T00:00`));
   const quick = document.querySelector(".quick-dates [aria-pressed=true]");
   const noDates = () => { $("filter-since").value = $("filter-until").value = ""; showQuickDates(); };
@@ -2791,9 +2915,17 @@ function showUnread() {
   $("alerts-open").setAttribute("aria-label", count ? `Alerts, ${count} new` : "Alerts");
 }
 
-function showToast(alert) {
+// What an alert is headed with: the most urgent of its people, or its first animal or thing that asked for it.
+function alertHead(alert) {
+  const thing = alert.thing_alerts?.[0];
+  if (alert.alert_by === "things" && thing) return { main: "thing", name: thing.category_name || thingName(thing), tone: "thing" };
   const main = alert.categories[0];
-  if (!["known", "unknown"].includes(main) && !groupOf(main)) loadGroups().catch(() => {});  // a group added since
+  return { main, name: categoryName(main), tone: BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom" };
+}
+
+function showToast(alert) {
+  const { main, name: headName, tone } = alertHead(alert);
+  if (main !== "thing" && !["known", "unknown"].includes(main) && !groupOf(main)) loadGroups().catch(() => {});  // a group added since
   const named = alert.people.find((p) => !p.rejected && p.display_name);
   const camera = el("span", { class: "face-box" });
   if (alert.has_photo) {
@@ -2811,9 +2943,9 @@ function showToast(alert) {
     });
     sides.push(el("figure", {}, registered, el("figcaption", {}, "Registered")));
   }
-  const toast = el("div", { class: `toast ${BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom"}`, role: "alert" },
+  const toast = el("div", { class: `toast ${tone}`, role: "alert" },
     el("div", { class: "toast-head" },
-      el("strong", {}, categoryName(main)),
+      el("strong", {}, headName),
       el("span", { class: "muted" }, `${alert.camera_name} · ${timeOfDay.format(new Date(alert.observed_at))}`)),
     el("p", {}, eventTitle(alert)),
     el("div", { class: "faces-side" }, ...sides),
@@ -2847,9 +2979,8 @@ $("alerts-open").addEventListener("click", async () => {
     say("alerts-message", answer.alerts.length ? "" : "No alerts today.");
     $("alerts-list").replaceChildren(...answer.alerts.map((alert) => {
       const card = eventCard(alert);
-      const main = alert.categories[0];
-      const kind = BUILT_IN_GROUPS.includes(main) || main === "known" || main === "unknown" ? main : "custom";
-      card.querySelector(".chips").prepend(el("span", { class: `chip category ${kind}` }, categoryName(main)));
+      const { name: headName, tone } = alertHead(alert);
+      card.querySelector(".chips").prepend(el("span", { class: `chip category ${tone}` }, headName));
       card.addEventListener("click", () => dialog.close(), { capture: true });
       return card;
     }));
@@ -2896,6 +3027,7 @@ function fillSettings(values, info) {
       box.disabled = !can("admin") || Boolean(group?.hidden);
       return el("td", {}, box);
     }))));
+  if (values.thing_alerts && info.thing_catalogue) fillThingRules(values.thing_alerts, info.thing_catalogue);
   $("settings-match").value = Math.round(values.match_min_similarity * 100);
   $("settings-days").value = values.frame_retention_days;
   $("settings-unknown").value = values.unknown_retention_days;
@@ -2945,11 +3077,143 @@ $("settings-form").addEventListener("submit", (event) => {
   }
   saveSettings({
     alerts,
+    ...(can("admin") && $("settings-things").children.length ? { thing_alerts: thingRulesChosen() } : {}),
     match_min_similarity: Number($("settings-match").value) / 100,
     frame_retention_days: Number($("settings-days").value),
     unknown_retention_days: Number($("settings-unknown").value),
   }, "Saved. It applies to every camera within a few seconds.");
 });
+
+// ---- Animals and things (Settings) ----
+
+const THING_FLAGS = ["popup", "sound", "send", "ignore"];
+const THING_FLAG_NAMES = { popup: "pop-up", sound: "sound", send: "send alert", ignore: "ignore" };
+
+// A row of the rules: four ticks. A kind's row follows its category's until one of its ticks is changed.
+function thingRuleRow(kind, label, rules, extra) {
+  const row = el("tr", { class: kind.category ? "kind-row" : "category-row" });
+  Object.assign(row.dataset, kind, { name: label });
+  row.append(el("th", { scope: "row" }, extra ? el("div", { class: "row" }, label, ...extra) : label),
+    ...THING_FLAGS.map((flag) => {
+      const box = el("input", { type: "checkbox", "data-flag": flag, "aria-label": `${label}: ${THING_FLAG_NAMES[flag]}` });
+      box.checked = Boolean(rules[flag]);
+      box.disabled = !can("admin");
+      return el("td", {}, box);
+    }));
+  showIgnored(row);
+  return row;
+}
+
+function rowRules(row) {
+  return Object.fromEntries(THING_FLAGS.map((flag) => [flag, row.querySelector(`[data-flag=${flag}]`).checked]));
+}
+
+function setRowRules(row, rules) {
+  for (const flag of THING_FLAGS) row.querySelector(`[data-flag=${flag}]`).checked = Boolean(rules[flag]);
+  showIgnored(row);
+}
+
+// An ignored row raises nothing: its other ticks are cleared and cannot be ticked.
+function showIgnored(row) {
+  const ignore = row.querySelector("[data-flag=ignore]").checked;
+  row.classList.toggle("ignored", ignore);
+  for (const flag of ["popup", "sound", "send"]) {
+    const box = row.querySelector(`[data-flag=${flag}]`);
+    if (ignore) box.checked = false;
+    box.disabled = ignore || !can("admin");
+  }
+}
+
+function fillThingRules(set, catalogue) {
+  const rows = [];
+  for (const category of catalogue) {
+    const own = category.kinds.filter((kind) => set.kinds[kind.key]);
+    const toggle = el("button", { type: "button", class: "quiet kinds-toggle", "aria-expanded": "false",
+      "aria-label": `Kinds of ${category.name.toLowerCase()}` }, `Kinds (${category.kinds.length})`);
+    const note = el("span", { class: "note" }, ownNote(own.length));
+    const head = thingRuleRow({ category_key: category.key }, category.name, set.categories[category.key], [toggle, note]);
+    rows.push(head);
+    const kinds = category.kinds.map((kind) => {
+      const row = thingRuleRow({ category: category.key, kind: kind.key }, thingName(kind),
+        set.kinds[kind.key] || set.categories[category.key]);
+      row.hidden = true;
+      markOwn(row, Boolean(set.kinds[kind.key]), category.name);  // its category's name, for the button
+      return row;
+    });
+    toggle.addEventListener("click", () => {
+      const open = toggle.getAttribute("aria-expanded") !== "true";
+      toggle.setAttribute("aria-expanded", String(open));
+      for (const row of kinds) row.hidden = !open;
+    });
+    rows.push(...kinds);
+  }
+  $("settings-things").replaceChildren(...rows);
+}
+
+function ownNote(count) {
+  return count ? `${count} ${count === 1 ? "kind has" : "kinds have"} own rules` : "";
+}
+
+// Whether a kind has rules of its own; if so, a button puts it back to its category's.
+function markOwn(row, own, categoryName) {
+  row.classList.toggle("own", own);
+  row.dataset.own = own ? "1" : "";
+  const th = row.querySelector("th");
+  th.querySelector(".follow")?.remove();
+  if (own && can("admin")) {
+    th.append(" ", el("button", { type: "button", class: "quiet follow",
+      "aria-label": `${row.dataset.name}: follow ${categoryName.toLowerCase()} again` }, `Like ${categoryName.toLowerCase()}`));
+  }
+}
+
+function categoryRow(key) {
+  return $("settings-things").querySelector(`tr.category-row[data-category_key="${key}"]`);
+}
+
+function kindRows(key) {
+  return [...$("settings-things").querySelectorAll(`tr.kind-row[data-category="${key}"]`)];
+}
+
+function refreshOwnNote(key) {
+  categoryRow(key).querySelector(".note").textContent = ownNote(kindRows(key).filter((row) => row.dataset.own).length);
+}
+
+$("settings-things").addEventListener("change", (event) => {
+  const box = event.target;
+  const row = box.closest("tr");
+  const get = (flag) => row.querySelector(`[data-flag=${flag}]`);
+  // As for people: a sound comes with the pop-up.
+  if (box.dataset.flag === "sound" && box.checked) get("popup").checked = true;
+  if (box.dataset.flag === "popup" && !box.checked) get("sound").checked = false;
+  showIgnored(row);
+  if (row.classList.contains("category-row")) {
+    const rules = rowRules(row);
+    for (const kind of kindRows(row.dataset.category_key)) if (!kind.dataset.own) setRowRules(kind, rules);
+  } else {
+    const head = categoryRow(row.dataset.category);
+    markOwn(row, THING_FLAGS.some((flag) => rowRules(row)[flag] !== rowRules(head)[flag]), head.dataset.name);
+    refreshOwnNote(row.dataset.category);
+  }
+});
+
+$("settings-things").addEventListener("click", (event) => {
+  const button = event.target.closest(".follow");
+  if (!button) return;
+  const row = button.closest("tr");
+  const head = categoryRow(row.dataset.category);
+  setRowRules(row, rowRules(head));
+  markOwn(row, false, "");
+  refreshOwnNote(row.dataset.category);
+});
+
+// The rules as ticked: every category's, and each kind's own (null: it follows its category).
+function thingRulesChosen() {
+  const categories = {};
+  const kinds = {};
+  for (const row of $("settings-things").querySelectorAll("tr.category-row")) categories[row.dataset.category_key] = rowRules(row);
+  for (const row of $("settings-things").querySelectorAll("tr.kind-row")) kinds[row.dataset.kind] = row.dataset.own ? rowRules(row) : null;
+  return { categories, kinds };
+}
 
 // ---- Groups (Settings) ----
 

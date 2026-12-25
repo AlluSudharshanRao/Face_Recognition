@@ -82,6 +82,28 @@ Full specification: **[Multi-identity video](future/multi-identity-video.md)**.
 | Check a correction made from Search by photo | Fixed by reading the code, not yet tried in the browser: the test visits have no known person to correct. With a visit that names a known person, search by a photo of them, open the visit from the result, mark *Not …*, close it: the result must still show the times and faces of the face searched for, and its frames must say *frame n of N*. |
 | Visits open while upgrading to the times | A visit still in progress when the worker first runs with the times kept (migration 20261224_0013) has no sightings for its earlier frames, so its times count from its first frame after the restart. One-off. Better: mark such a visit's times as partial (for example `times_from_frame` in the event) and say so on the page, instead of showing times that start late. |
 
+## Animals and things
+
+| Step | Status |
+| ---- | ------ |
+| 1 Find them on every photo: YOLOX-s, 80 kinds in 12 categories, the seen-twice rule for cameras without visits, `no_face` visits | Done |
+| 2 Rules per category and per kind: pop-up, sound, send, or ignore | Done |
+| 3 On the dashboard: boxes, times on screen, Activity's tags and filter, the spreadsheet column | Done |
+| 4 Tests and a check in the browser | Done |
+
+Full description: **[Things and animals](how-to/things-and-animals.md)**.
+
+### Next to do: animals and things
+
+| To do | Detail |
+| ----- | ------ |
+| Parcels and delivery boxes | YOLOX-s does not know them. Needs a second model that finds things named in words (such as OWLv2), run on the photos of a visit, not on every photo |
+| Movement with nothing recognised | A visit whose camera saw nothing the models know already says *Nothing recognised*. Telling what moved (a chair, a gate) needs comparing frames, best within restricted areas |
+| Restricted areas | Areas drawn on each camera's picture, with alerts only for what is inside them. Parcels and movement need them too |
+| Telling pets apart | Like faces: a fingerprint of each animal (such as DINOv2), registered like a person. Works for pets that look different, poorly for look-alikes |
+| Every box of a kind in a video frame | A frame of a video shows the surest of each kind only (*Dog ×2*, one box) |
+| Real sending | Alerts still go to the server's log only: no SMS, email or app message |
+
 ## Liveness detection (planned)
 
 A photo of a registered person is recognised as that person, so a match must not unlock anything. Detecting this needs an extra model, which has not been downloaded.

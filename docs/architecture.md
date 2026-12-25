@@ -38,7 +38,7 @@ flowchart LR
 | --------- | -------------- | -------------- |
 | Shared library | `fr_core` | Settings, schemas, DB models, embeddings, voting, notifications |
 | Ingestion API | `fr_ingest` | `POST /ingest/frame` or `/ingest/video` → MinIO + Kafka; visit poll; `/identities*` |
-| ML worker | `fr_worker` | Consume → fetch → `embed_all` match → temporal vote **or** visit aggregate → event → notify |
+| ML worker | `fr_worker` | Consume → fetch → `embed_all` match and things found → temporal vote **or** visit aggregate → event → notify |
 | Object store | MinIO (local) | Raw frames (`S3_BUCKET_RAW`) |
 | Database | Postgres 16 + pgvector | Persistent state (identities + embeddings written by register/enroll) |
 | Cache | Redis 7 | Ingest idempotency, recent faces and cooldowns per camera (`fr:camera:*`), visit aggregates (`fr:visit:*`) |
@@ -50,8 +50,9 @@ Each Kafka message triggers one `process_incoming()` call:
 | Order | Audit stage | Function |
 | ----- | ----------- | -------- |
 | 1 | `stage4.worker` | Fetch JPEG from MinIO |
-| 2 | `stage5.match` | Embed + pgvector search |
+| 2 | `stage5.match` | Embed + pgvector search; things and animals found ([how-to](how-to/things-and-animals.md)) |
 | 3 | `stage6.voting` | Redis consensus per person; maybe insert `events` |
+| 3b | `stage6.things` | Photos without a visit: a kind seen in enough photos is reported once, as an `object_detection` event |
 | 4 | `stage7.notify` | One `notifications` row + log dispatch (new events only) |
 
 ## Shared library: `fr_core`
@@ -61,7 +62,7 @@ Single source of truth for:
 - **Settings** — `AppSettings` / `DatabaseSettings`
 - **Wire formats** — `FrameIncomingMessage`
 - **Persistence models** — `src/fr_core/db/models.py`
-- **Cross-cutting domains** — `embeddings/`, `voting/`, `notifications/`
+- **Cross-cutting domains** — `embeddings/`, `detection/` (things and animals), `voting/`, `notifications/`
 
 Application services import these types instead of duplicating field names.
 

@@ -8,7 +8,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from fr_core.db.models import Event
-from fr_core.visit.aggregate import VisitStore, appearances
+from fr_core.detection.kinds import shown
+from fr_core.visit.aggregate import VisitStore, appearances, thing_times
 from fr_worker.db import session_scope
 
 
@@ -41,6 +42,8 @@ def format_visit_outcome(visit_id: str, event: Event | None) -> dict[str, Any]:
         "unknown_face_sightings": meta.get("unknown_face_sightings"),
         "max_unknowns_in_one_frame": meta.get("max_unknowns_in_one_frame"),
         "unclear_face_sightings": meta.get("unclear_face_sightings"),
+        "things": [shown(t) for t in meta.get("things") or [] if isinstance(t, dict)],
+        "thing_times": thing_times(meta),
     }
 
 

@@ -240,6 +240,48 @@ class AppSettings(DatabaseSettings):
         description="Minimum cosine similarity (0–1) to accept a known identity match. "
         "Use ~0.40 for InsightFace; ~0.92 for the deterministic stub.",
     )
+    object_detection: Literal["auto", "off", "yolox", "deterministic"] = Field(
+        default="auto",
+        validation_alias="OBJECT_DETECTION",
+        description="Looking for animals, vehicles, things people carry and people whose face is not seen: auto "
+        "(the model when the face model is real and the file is there, the stand-in with the stand-in face model), "
+        "off, yolox (the file must be there) or deterministic (tests).",
+    )
+    object_model_path: str = Field(
+        default="",
+        validation_alias="OBJECT_MODEL_PATH",
+        description="The YOLOX-s file; empty = models/yolox_s/yolox_s.onnx beside the face model "
+        "(python -m fr_ops model downloads it there).",
+    )
+    object_detection_size: int = Field(
+        default=640,
+        ge=320,
+        le=1280,
+        multiple_of=32,
+        validation_alias="OBJECT_DETECTION_SIZE",
+        description="Size of the square the photo is scaled to for finding things.",
+    )
+    object_min_confidence: float = Field(
+        default=0.5,
+        gt=0,
+        lt=1,
+        validation_alias="OBJECT_MIN_CONFIDENCE",
+        description="How sure the model must be (0–1) that something is there.",
+    )
+    object_min_frames: int = Field(
+        default=2,
+        gt=0,
+        validation_alias="OBJECT_MIN_FRAMES",
+        description="Photos without a visit: in how many photos within VOTE_WINDOW_SECONDS a kind must be seen "
+        "before it is reported (at most VOTE_WINDOW_SIZE).",
+    )
+    object_quiet_seconds: int = Field(
+        default=300,
+        gt=0,
+        validation_alias="OBJECT_QUIET_SECONDS",
+        description="Photos without a visit: a kind is reported again only after not being seen for this long, "
+        "so that a dog asleep at the door is one visit.",
+    )
     embed_max_faces_per_frame: int = Field(
         default=20,
         gt=0,
@@ -400,6 +442,11 @@ class AppSettings(DatabaseSettings):
     @model_validator(mode="after")
     def _settings_fit_together(self) -> AppSettings:
         """Refuse combinations that start without an error but can never work."""
+        if self.object_min_frames > self.vote_window_size:
+            raise ValueError(
+                f"OBJECT_MIN_FRAMES ({self.object_min_frames}) is more than VOTE_WINDOW_SIZE "
+                f"({self.vote_window_size}) can hold, so nothing would ever be reported"
+            )
         if self.vote_min_matches > self.vote_window_size:
             raise ValueError(
                 f"VOTE_MIN_MATCHES ({self.vote_min_matches}) is more than VOTE_WINDOW_SIZE "
@@ -485,6 +532,10 @@ class AppSettings(DatabaseSettings):
             "embedding_dim": str(self.embedding_dim),
             "embedding_threads": str(self.embedding_threads),
             "embed_max_faces_per_frame": str(self.embed_max_faces_per_frame),
+            "object_detection": self.object_detection,
+            "object_min_confidence": str(self.object_min_confidence),
+            "object_min_frames": str(self.object_min_frames),
+            "object_quiet_seconds": str(self.object_quiet_seconds),
             "match_min_similarity": str(self.match_min_similarity),
             "visit_max_frames": str(self.visit_max_frames),
             "video_sample_fps": str(self.video_sample_fps),

@@ -7,6 +7,7 @@ import time
 from typing import Any
 
 from fr_core.db.models import AuditStatus
+from fr_core.detection.kinds import shown
 from fr_worker.db import latest_audit_detail, session_scope
 
 STAGE_MATCH = "stage5.match"
@@ -42,6 +43,7 @@ def format_match_outcome(detail: dict[str, Any]) -> dict[str, Any]:
         "unknown_count": detail.get("unknown_count"),
         "unclear_count": detail.get("unclear_count"),
         "faces": faces,
+        "things": [shown(t) for t in detail.get("things") or [] if isinstance(t, dict)],
     }
 
 

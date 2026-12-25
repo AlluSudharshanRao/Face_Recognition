@@ -23,28 +23,45 @@ from pathlib import Path
 from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi import Path as PathPart
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
+from redis.exceptions import RedisError
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
-from redis.exceptions import RedisError
 
 from fr_core import camera_lag, live_settings
 from fr_core.db.models import AuditLog, Event, FeedbackType, Identity, IdentityStatus
+from fr_core.detection import get_detector, things_in
+from fr_core.detection.kinds import BY_KEY, CATEGORY_NAMES, name, shown
+from fr_core.detection.kinds import CATEGORIES as THING_CATEGORIES
 from fr_core.embeddings import get_embedder
 from fr_core.embeddings.embedder import FaceEmbedding, FaceNotFoundError
 from fr_core.embeddings.matching import match_faces
 from fr_core.embeddings.quality import PhotoNotUsableError, check_reference_face
 from fr_core.embeddings.registration import add_photo, register_face
+from fr_core.retention import apply_frame_retention
 from fr_core.schemas import NO_NUL_PATTERN
 from fr_core.settings import AppSettings, get_settings
 from fr_core.visit.aggregate import VisitStore
-from fr_core.retention import apply_frame_retention
-from fr_ingest import face_photos, history, naming
-from fr_ingest import dashboard_accounts, dashboard_people
-from fr_ingest import accounts
+from fr_ingest import (
+    accounts,
+    dashboard_accounts,
+    dashboard_people,
+    face_photos,
+    history,
+    naming,
+)
 from fr_ingest.accounts import allow
 from fr_ingest.deps import (
     get_app_settings,
@@ -53,10 +70,14 @@ from fr_ingest.deps import (
     get_s3_client,
     get_visit_store,
 )
-from fr_ingest.identities import conflicts_as_http
 from fr_ingest.idempotency import IdempotencyStore
+from fr_ingest.identities import conflicts_as_http
 from fr_ingest.jpeg import JpegValidationError, read_and_validate_jpeg
-from fr_ingest.results import STAGE_FETCH, fetch_match_outcome, wait_for_match_outcome_async
+from fr_ingest.results import (
+    STAGE_FETCH,
+    fetch_match_outcome,
+    wait_for_match_outcome_async,
+)
 from fr_ingest.visits import fetch_visit_outcome
 from fr_worker.db import session_scope
 
@@ -155,9 +176,13 @@ def _filters(
     hidden: bool = Query(default=False, description="Also visits of nobody but people of hidden groups."),
     source: str | None = Query(default=None, pattern=f"^(?:{'|'.join(history.SOURCES)})$",
                                description="camera, photo (Check a photo), video (Check a video) or live (the live view)."),
+    thing: str | None = Query(default=None, max_length=40, pattern=r"^[a-z_]+$",
+                              description='Visits with things: "any", a category such as "animal", or a kind such as "dog".'),
 ) -> history.Filters:
+    if thing is not None and not history.thing_choice(thing):
+        raise HTTPException(status_code=422, detail=f"{thing!r} is not a kind or a category of things")
     return history.Filters(identity_id=identity_id, camera=camera, who=who, since=since, until=until,
-                           include_ignored=not new_only, group=group, include_hidden=hidden, source=source)
+                           include_ignored=not new_only, group=group, include_hidden=hidden, source=source, thing=thing)
 
 
 def _event(event_id: uuid.UUID) -> tuple[Event, dict[str, Any]]:
@@ -202,6 +227,15 @@ def _sighting_box(event: Event, frame: int, track_id: str) -> list[float]:
         if len(row) > 3 and row[1] == frame and len(row[3] or []) == 4:
             return [float(v) for v in row[3]]
     raise HTTPException(status_code=404, detail="this person was not seen in that frame")
+
+
+def _thing_box(event: Event, frame: int, kind: str) -> list[float]:
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    sightings = meta.get("thing_sightings")
+    for row in (sightings.get(kind) if isinstance(sightings, dict) else None) or []:
+        if isinstance(row, list) and len(row) > 4 and row[1] == frame and len(row[4] or []) == 4:
+            return [float(v) for v in row[4]]
+    raise HTTPException(status_code=404, detail="this was not seen in that frame")
 
 
 def _face_of(photo: bytes, box: list[float]) -> bytes:
@@ -305,6 +339,18 @@ class LiveShare:
 _live_share = LiveShare()
 
 
+def _things_in(photo: bytes, settings: AppSettings, faces: list[FaceEmbedding]) -> list[dict[str, Any]]:
+    """Things and animals besides the faces, as the worker finds them; none if it cannot look."""
+    try:
+        detector = get_detector(settings)
+    except FileNotFoundError:
+        logger.warning("the things model is missing; showing faces only")
+        return []
+    rules = live_settings.cached_thing_rules(session_scope)  # an ignored kind is not shown either
+    return [shown(thing.as_dict()) for thing in things_in(detector, photo, [face.bbox for face in faces])
+            if not live_settings.ignored(thing, rules)]
+
+
 def _recognise(photo: bytes, settings: AppSettings, *, hide_hidden: bool = True) -> dict[str, Any]:
     if not _LIVE_AT_ONCE.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="busy recognising other pictures; try again in a moment",
@@ -313,6 +359,8 @@ def _recognise(photo: bytes, settings: AppSettings, *, hide_hidden: bool = True)
         started = time.perf_counter()
         faces, model_name = _faces_in(photo, settings)
         found = time.perf_counter()
+        things = _things_in(photo, settings, faces)
+        looked = time.perf_counter()
         with session_scope() as session:
             rows = match_faces(session, faces, model_name=model_name, min_similarity=settings.match_min_similarity)
             named = hide_hidden and any(row.get("identity_id") for row in rows)
@@ -322,9 +370,10 @@ def _recognise(photo: bytes, settings: AppSettings, *, hide_hidden: bool = True)
         _LIVE_AT_ONCE.release()
     return {
         "faces": rows,
+        "things": things,
         "min_similarity": settings.match_min_similarity,
-        "timing_ms": {"faces": round((found - started) * 1000), "names": _elapsed_ms(found),
-                      "total": _elapsed_ms(started)},
+        "timing_ms": {"faces": round((found - started) * 1000), "things": round((looked - found) * 1000),
+                      "names": _elapsed_ms(looked), "total": _elapsed_ms(started)},
     }
 
 
@@ -403,6 +452,16 @@ def _check_group_keys(keys: list[str]) -> None:
         raise HTTPException(status_code=422, detail="a group is given by its key")
 
 
+def _thing_catalogue() -> list[dict[str, Any]]:
+    """Every category of things, in order, with its kinds by name: what the rules can be set for."""
+    return [
+        {"key": category, "name": CATEGORY_NAMES[category],
+         "kinds": sorted(({"key": kind.key, "name": name(kind.key)} for kind in BY_KEY.values() if kind.category == category),
+                         key=lambda k: k["name"].lower())}
+        for category in THING_CATEGORIES
+    ]
+
+
 def _settings_answer(settings: AppSettings) -> dict[str, Any]:
     """The settings in force, what each may be, and the ones only the environment sets."""
     with session_scope() as session:
@@ -422,7 +481,9 @@ def _settings_answer(settings: AppSettings) -> dict[str, Any]:
             "frame_retention_days": get_settings().frame_retention_days,
             "unknown_retention_days": get_settings().unknown_retention_days,
             "alerts": live_settings.DEFAULT_ALERTS,
+            "thing_alerts": live_settings.DEFAULT_THING_ALERTS,
         },
+        "thing_catalogue": _thing_catalogue(),
         "fixed": {
             "notification_channel": settings.notification_channel.value,
             "notification_destination": settings.notification_destination,
@@ -499,7 +560,7 @@ def add_dashboard(
             faces = answer["faces"]
             named = [face for face in faces if face.get("matched")]
             return {
-                "request_id": None, "saved": False, "faces": faces, "face_count": len(faces),
+                "request_id": None, "saved": False, "faces": faces, "things": answer["things"], "face_count": len(faces),
                 "match_status": "matched" if named else ("unknown" if faces else "no_face"), "matched": bool(named),
                 "min_similarity": answer["min_similarity"],
                 "timing_ms": {"upload": uploaded, "recognition": answer["timing_ms"]["total"], "total": _elapsed_ms(started)},
@@ -661,6 +722,12 @@ def add_dashboard(
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="history.csv"', **_SECURITY_HEADERS},
         )
+
+    @app.get("/dashboard/api/things", dependencies=viewer)
+    def things_seen() -> dict[str, Any]:
+        """The kinds of things seen so far, with how many visits each, and the categories: for the filter."""
+        with session_scope() as session:
+            return {"kinds": history.things_seen(session), "categories": history.thing_categories()}
 
     @app.get("/dashboard/api/cameras", dependencies=viewer)
     def camera_names() -> list[str]:
@@ -888,12 +955,14 @@ def add_dashboard(
         frame: int,
         size: str = Query(default="full", pattern="^(full|small)$"),
         track: str | None = Query(default=None, pattern=r"^t[0-9]{1,6}$", description="Cut out this person's face."),
+        thing: str | None = Query(default=None, pattern=r"^[a-z_]{1,40}$", description="Cut out this kind of thing."),
         settings: AppSettings = Depends(get_app_settings),
         s3: Any = Depends(get_s3_client),
     ) -> Response:
-        """One frame of a visit, such as the moment somebody was seen in a video; with ``track``, their face only."""
+        """One frame of a visit, such as the moment somebody was seen in a video; with ``track``, their face only,
+        and with ``thing`` that kind of thing only (a dog)."""
         found = _event(event_id)[0]
-        box = _sighting_box(found, frame, track) if track else None
+        box = _sighting_box(found, frame, track) if track else _thing_box(found, frame, thing) if thing else None
         photo = _frame_photo(found, frame, settings, s3)
         if box is not None:
             photo = _face_of(photo, box)

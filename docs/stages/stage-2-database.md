@@ -72,6 +72,9 @@ erDiagram
 | `20261223_0010` | `face_fingerprints_and_visit_counts.py` | `event_face_bits` (a 512-bit fingerprint of each face seen, for search by photo) and `event_summary` (what the overview counts of each event), both kept up to date by triggers and filled from the rows there are; drops the vector index on `event_faces` of an earlier 0008 |
 | `20261223_0011` | `old_unknown_indexes.py` | Two small indexes of unknown visits and faces only, so that deleting them after `UNKNOWN_RETENTION_DAYS` finds the oldest without reading every visit and face. 3 s with a million visits |
 | `20261223_0012` | `warm_up.py` | The extension `pg_prewarm`, with which a starting worker reads what photos need into the database's memory. Skipped with a warning where the database does not allow it |
+| `20261224_0013` | `event_face_tracks.py` | `event_faces.track_id`: which person of a visit each kept face belongs to, so search by photo can say when they were on screen |
+| `20261224_0014` | `person_groups.py` | `person_groups` and `identity_groups`: groups named on the dashboard, with their alert rules; a person can be in several |
+| `20261225_0015` | `event_things.py` | `event_things` (one row a kind at each event, kept by a trigger on `events`), and the values `no_face` and `object_detection` |
 
 ```powershell
 .\.venv\Scripts\python -m alembic upgrade head
@@ -96,7 +99,9 @@ erDiagram
 | `event_face_bits` | Dashboard | A fingerprint of each of those faces: the photo is compared with all of them, then the closest exactly |
 | `event_summary` | Dashboard | Time, unknown faces and people named of each event, for the overview |
 | `event_people` | Dashboard | Who was at each event, one row a person; written by the database itself, never by the app |
-| `app_settings` | Dashboard | Settings changed on the dashboard |
+| `app_settings` | Dashboard | Settings changed on the dashboard, including the rules for animals and things (`thing_alerts`) |
+| `person_groups`, `identity_groups` | Dashboard | Groups of people with their alert rules, and who is in which |
+| `event_things` | Dashboard | Each kind of thing or animal at each event, for Activity's filter; written by the database itself |
 | `users`, `user_sessions` | Dashboard | Accounts, and who is signed in (only a hash of each session) |
 | `access_log` | Dashboard | Who viewed or changed what |
 | `person_consents` | Dashboard | Consent given or withdrawn, per person; never changed |

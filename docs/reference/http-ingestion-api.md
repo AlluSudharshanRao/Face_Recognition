@@ -105,9 +105,10 @@ Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED
 | `POST /dashboard/api/video` (`video`) | Sends the clip as camera `dashboard`; answers `202` like `POST /ingest/video`, plus `timing_ms.upload` |
 | `GET /dashboard/api/video/{visit_id}?request_id=` | The visit, or `pending` with `frames_done` |
 | `GET /dashboard/api/overview?since=&hours=24` | Counts from `since` for `hours` (1 to 744): `totals` (`visits`, `known_visits`, `stranger_visits`, `strangers`, `people_seen`, `people_registered`), `hours` with `known` and `strangers` visits per hour, the `latest` 8 events, and `photo_days` |
-| `GET /dashboard/api/events?limit=50&offset=0` | Events, newest first by the camera's time. Filters: `identity_id`, `camera`, `who` (`all`, `known`, `strangers`), `group` (visits of somebody now in that group, by its key), `hidden=true` (also the visits of nobody but people in hidden groups, which are left out otherwise), `since`, `until`, `source` (`camera`, `photo` for Check a photo, `video` for Check a video, `live` for the live view recorded), and `new_only=true` to leave out events marked as reviewed. `limit` is 1 to 200. Each row has its `source`, and lists `people` (with `similarity` and `rejected`), `strangers`, `unclear`, `has_photo` and `ignored` |
+| `GET /dashboard/api/events?limit=50&offset=0` | Events, newest first by the camera's time. Filters: `identity_id`, `camera`, `who` (`all`, `known`, `strangers`), `group` (visits of somebody now in that group, by its key), `thing` (visits with things: `any`, a category such as `animal`, or a kind such as `dog`), `hidden=true` (also the visits of nobody but people in hidden groups, which are left out otherwise), `since`, `until`, `source` (`camera`, `photo` for Check a photo, `video` for Check a video, `live` for the live view recorded), and `new_only=true` to leave out events marked as reviewed. `limit` is 1 to 200. Each row has its `source`, and lists `people` (with `similarity` and `rejected`), `strangers`, `unclear`, `has_photo` and `ignored` |
 | `GET /dashboard/api/events.csv` | The same filters as a CSV file, at most 10,000 rows. Cells that start with `=`, `+`, `-`, `@`, tab or carriage return get a `'` in front |
 | `GET /dashboard/api/cameras` | The camera names in the events |
+| `GET /dashboard/api/things` | The kinds of things seen so far (`kinds`: `kind`, `category`, `name`, `category_name`, `visits`) and the 12 `categories`: for Activity's filter. Each event of `GET /dashboard/api/events` has its `things`, and `events.csv` a last column *animals and things* |
 | `GET /dashboard/api/people` (optional `search`, `group`, `sort`, `limit` 1–500, `offset`) | Active people by name, with `photos`, `registered_at`, `visits`, `first_seen` and `last_seen`. Events marked wrong for a person do not count. `search` keeps those whose name holds it, ignoring capitals. `group` keeps the people in that group, or with `_none` those in none. `sort` is `name` (the default), `recent` (seen most recently first, never seen last), `visits` (most first) or `added` (newest first). With `limit`, one page; without it, everybody (6 MB with 20,000 people). `X-Total-Count` says how many match |
 | `GET /dashboard/api/events/{event_id}` | One event, as in the list; `404` when there is none |
 | `GET /dashboard/api/events/{event_id}/photo?size=full` | The event's photo as JPEG; `size=small` is at most 480 pixels on its longest side. `404` when the photo was deleted, `503` when storage cannot be reached |
@@ -124,9 +125,9 @@ Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED
 | `PATCH /dashboard/api/groups/{key}` (JSON with any of `name`, `popup`, `sound`, `send`, `hidden`, `position`) | Changes a group. `position` 1 is just after Blocked, which cannot move or be hidden (`422`). Answers every group; `404` for a group that does not exist |
 | `DELETE /dashboard/api/groups/{key}` | Deletes a group; its people stay in their other groups. Blocked cannot be deleted (`422`). Answers every group |
 | `GET /dashboard/api/people/{identity_id}/photo` | The face photo kept from their first registration photo, at most 256 pixels. `404` when none is kept |
-| `GET /dashboard/api/alerts?since=&limit=50` | Events saved after `since` that the alert rules show as a pop-up, newest first, with `categories` (as when the alert was made) and `sound`. `now` is the server's time, for the next ask |
-| `GET /dashboard/api/settings` | The settings in force (`alerts`: the rules of each group by key and of `known` and `unknown`; `groups`, as `GET /dashboard/api/groups` gives them; `match_min_similarity`, `frame_retention_days`), their `limits`, the server's own values (`environment`) and those only the environment sets (`fixed`) |
-| `PUT /dashboard/api/settings` (JSON) | Changes some of them; the others stay. `422` for an unknown setting or a value out of range. A new `frame_retention_days` is given to the photo storage first: `503` and nothing changed when it cannot be reached |
+| `GET /dashboard/api/alerts?since=&limit=50` | Events saved after `since` that the alert rules show as a pop-up, newest first, with `categories` (as when the alert was made) and `sound`. `now` is the server's time, for the next ask. `alert_by` says whether people or things asked for the pop-up (`people` when both did), and `thing_alerts` lists the things that did |
+| `GET /dashboard/api/settings` | The settings in force (`alerts`: the rules of each group by key and of `known` and `unknown`; `thing_alerts`: the rules of animals and things, by `categories` and by `kinds`, and `thing_catalogue`, the 12 categories with their kinds; `groups`, as `GET /dashboard/api/groups` gives them; `match_min_similarity`, `frame_retention_days`), their `limits`, the server's own values (`environment`) and those only the environment sets (`fixed`) |
+| `PUT /dashboard/api/settings` (JSON) | Changes some of them; the others stay. `422` for an unknown setting or a value out of range. `thing_alerts` changes rules of animals and things, for example `{"categories": {"animal": {"sound": true}}, "kinds": {"car": {"ignore": true, "popup": false, "sound": false, "send": false}}}`: a kind needs all four, or `null` to follow its category again. A new `frame_retention_days` is given to the photo storage first: `503` and nothing changed when it cannot be reached |
 | `DELETE /dashboard/api/settings` | Removes the changes: the environment's values and the default alert rules apply again |
 | `POST /dashboard/api/sign-in` (JSON `username`, `password`) | Sets the session cookie `fr_session` (HttpOnly, SameSite=Strict, Secure over HTTPS) and returns who signed in. `401` for a wrong name or password, the same for both; wrong ones count towards `RATE_LIMIT_ADMIN_FAILURES` |
 | `POST /dashboard/api/sign-out` | Ends the session |
@@ -143,8 +144,8 @@ Laptop webcam page + same-origin enroll submit. Gated by `TOOLS_REGISTER_ENABLED
 Roles: everything needs **viewer**, except checking photos and videos, recording the live view, adding people and photos, groups, consent, corrections, search, import and `events.csv`, which need **operator**, and changing settings, accounts, the access record and `DELETE /identities/{id}`, which need **admin**. The same applies to `/identities`: reading needs viewer, adding operator, removing admin. `ADMIN_API_TOKEN` (as `X-Admin-Token` or `Authorization: Bearer`) counts as an admin called `access key`, for programs.
 
 Changes, and requests that show photos or many visits, are added to the access record with who made them.
-| `POST /dashboard/api/live` (`frame`, optional `viewer`: the same id for every picture of one live view, at most 64 characters) | Who is in the picture, recognised at once by the API. Keeps nothing. Answers `faces` (as in `GET /ingest/result`), `min_similarity`, `timing_ms` with `faces`, `names` and `total`, and `next_in_ms`: how long to wait before the next picture, this viewer's share of `LIVE_VIEW_PICTURES_PER_SECOND`. `503` with `Retry-After` when the second's pictures are taken or two are being recognised (`busy`), or while the cameras' photos are more than `LIVE_VIEW_CAMERA_DELAY_SECONDS` late (`cameras`) |
-| `POST /dashboard/api/live/record` (`frame`) | Sends the picture as camera `dashboard-live` ("Live view"), like `POST /ingest/frame` without waiting. Answers `202` with `request_id` and `camera_name`. The page sends at most one a second, only with a face in view |
+| `POST /dashboard/api/live` (`frame`, optional `viewer`: the same id for every picture of one live view, at most 64 characters) | Who is in the picture, recognised at once by the API. Keeps nothing. Answers `faces` (as in `GET /ingest/result`), `things` (likewise, without ignored kinds), `min_similarity`, `timing_ms` with `faces`, `names` and `total`, and `next_in_ms`: how long to wait before the next picture, this viewer's share of `LIVE_VIEW_PICTURES_PER_SECOND`. `503` with `Retry-After` when the second's pictures are taken or two are being recognised (`busy`), or while the cameras' photos are more than `LIVE_VIEW_CAMERA_DELAY_SECONDS` late (`cameras`) |
+| `POST /dashboard/api/live/record` (`frame`) | Sends the picture as camera `dashboard-live` ("Live view"), like `POST /ingest/frame` without waiting. Answers `202` with `request_id` and `camera_name`. The page sends at most one a second, only with a face, an animal or a thing in view |
 | `POST /dashboard/api/live/register` (`frame`, `box`, and `display_name` or `identity_id`) | Registers the face at `box` (`x1,y1,x2,y2`, as in `faces`) as somebody new, or adds it to `identity_id`. `separate_person=true` as in `POST /identities/register`. `422` when the face is not found there or is not good enough, `409` when it belongs to somebody else |
 
 `DASHBOARD_ENABLED=false` answers all of them with `404`.
@@ -190,6 +191,9 @@ Poll the worker match outcome for a frame that was already accepted. Uses the sa
   "face_count": 2,
   "unknown_count": 1,
   "unclear_count": 0,
+  "things": [
+    { "kind": "dog", "category": "animal", "confidence": 0.874, "bbox": [300.0, 180.0, 460.0, 330.0], "name": "Dog", "category_name": "Animals" }
+  ],
   "faces": [
     {
       "bbox": [10.0, 20.0, 110.0, 140.0],
@@ -218,6 +222,7 @@ Top-level `matched` / `identity_id` / `similarity` describe the **largest recogn
 
 - `clear` is false for a face too small, blurred or uncertain to recognise anybody by. `sharpness` is present with InsightFace only.
 - `unknown_count` is the number of clear faces that match nobody; `unclear_count` the number of unrecognised faces that are not clear.
+- `things` lists the animals, vehicles and other things found, surest first: `kind`, `category`, `confidence` (0–1), `bbox`, and the names the dashboard shows, `name` and `category_name`. People whose face was found are not in it, nor kinds set to **Ignore** on the dashboard; it is empty with `OBJECT_DETECTION=off`. See [Things and animals](../how-to/things-and-animals.md).
 
 ### `GET /ingest/visit/{visit_id}`
 
@@ -238,6 +243,8 @@ A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES` (further frames conti
 
 **Response when finalized:** includes `summary`, `identities`, `possible_identities`, `tracks`, `frame_count`, `unknown_track_count`, `unclear_face_sightings`, `recognition_status`, and primary `matched_identity_id` (the person recognised in the most frames).
 
+`things` lists each kind of thing seen in the visit, animals first: `kind`, `category`, `most_at_once` (the most in one frame), `frames`, `best_confidence`, `best_frame`, `best_bbox`, `first_ts_ms` and `last_ts_ms`, with `name` and `category_name`. `thing_times` gives each kind's times on screen, as `appearances` does for a person, each stretch with its surest sighting (`best`).
+
 `appearances` says when each track (person) was seen, one entry per track:
 
 | Field | Meaning |
@@ -247,7 +254,7 @@ A visit is finalized by `visit_end`, by `VISIT_MAX_FRAMES` (further frames conti
 | `segments` | Stretches on screen: `start_ms`, `end_ms`, `first_frame`, `last_frame`, `frames`. A gap of more than 2 frames starts a new one |
 | `sightings` | Every frame the track was seen in: `offset_ms`, `timestamp_ms` (the frame's own time), `frame` (0 is the visit's first), `similarity` (when the face matched the person, else `null`), `bbox`, `clear` |
 
-Visits saved before this was added have an empty list. The frame itself is `GET /dashboard/api/events/{event_id}/frames/{frame}/photo` (any dashboard role; `?size=small` for a smaller copy, `?track=t1` for that person's face only), while the photo is kept (`FRAME_RETENTION_DAYS`).
+Visits saved before this was added have an empty list. The frame itself is `GET /dashboard/api/events/{event_id}/frames/{frame}/photo` (any dashboard role; `?size=small` for a smaller copy, `?track=t1` for that person's face only, `?thing=dog` for that kind's box only), while the photo is kept (`FRAME_RETENTION_DAYS`).
 
 `POST /dashboard/api/events/{event_id}/compare` (operator) compares reference photos with the people of a visit: multipart `photos` (JPEG or PNG, at most 20) with one `labels` entry each; photos with the same label are one person. For each label it answers `photos` (`file`, `used`, `problem`) and `matches`: the tracks at least `lowest_shown` alike, most alike first, each with `similarity` and `likely` (at least `match_min_similarity`). Join them to `appearances` by `track_id` for the times. The photos are not stored. A visit that is not one gives 404; a visit with people but no faces kept to compare with (recorded before this was added, or with another face model) gives 409 rather than an empty answer.
 

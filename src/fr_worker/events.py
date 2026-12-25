@@ -19,6 +19,9 @@ from fr_core.visit.aggregate import (
     possible_identities,
     primary_identity,
     sightings_for_event,
+    summary_text,
+    thing_sightings,
+    things_for_event,
     tracks_for_event,
     unknown_track_count,
     visit_summary,
@@ -116,6 +119,11 @@ def persist_visit_event(
     if identity_id is not None:
         status = RecognitionStatus.MATCHED
         confidence = Decimal(str(round(float(similarity or 0.0), 4)))
+    elif not aggregate.tracks and not aggregate.unclear_face_sightings:
+        # Nobody's face, clear or not: things, animals, or nothing the models know. Still kept and sent,
+        # but not an unknown visitor to review, or to delete with them.
+        status = RecognitionStatus.NO_FACE
+        confidence = None
     else:
         status = RecognitionStatus.UNKNOWN
         confidence = None
@@ -135,6 +143,9 @@ def persist_visit_event(
         "max_unknowns_in_one_frame": aggregate.max_unknowns_in_one_frame,
         "unclear_face_sightings": aggregate.unclear_face_sightings,
     }
+    if aggregate.things:
+        metadata["things"] = things_for_event(aggregate)
+        metadata["thing_sightings"] = thing_sightings(aggregate)
 
     event = Event(
         request_id=commit_request_id,
@@ -158,5 +169,46 @@ def persist_visit_event(
         existing = session.execute(
             select(Event).where(Event.request_id == commit_request_id)
         ).scalar_one()
+        return existing.id, False
+    return event.id, True
+
+
+def thing_event_request_id(request_id: str) -> str:
+    """Event.request_id for the things of one photo without a visit; apart from its people's events."""
+    return f"things:{request_id}"
+
+
+def persist_thing_event(
+    session: Session,
+    incoming: FrameIncomingMessage,
+    *,
+    things: list[dict[str, Any]],
+) -> tuple[uuid.UUID, bool]:
+    """One event for the things a camera without visits has now seen often enough (idempotent per photo).
+
+    ``things`` are the kinds due, as a visit's event has them; the photo is the one they were reported in.
+    """
+    commit_request_id = thing_event_request_id(incoming.request_id)
+    existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one_or_none()
+    if existing is not None:
+        return existing.id, False
+    event = Event(
+        request_id=commit_request_id,
+        device_id=incoming.device_id,
+        camera_name=incoming.camera_name,
+        observed_at=datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=incoming.timestamp_ms),
+        event_type=EventType.OBJECT_DETECTION,
+        recognition_status=RecognitionStatus.NO_FACE,
+        raw_s3_key=incoming.s3_key,
+        location=incoming.location,
+        quality_hints=incoming.quality_hints,
+        metadata_json={"summary": summary_text(incoming.camera_name, {"things": things}), "things": things},
+    )
+    try:
+        with session.begin_nested():
+            session.add(event)
+            session.flush()
+    except IntegrityError:
+        existing = session.execute(select(Event).where(Event.request_id == commit_request_id)).scalar_one()
         return existing.id, False
     return event.id, True

@@ -15,6 +15,7 @@ Scoped per **device** so two devices can reuse the same idempotency key safely.
 | Key | Type | TTL | Value |
 | --- | ---- | --- | ----- |
 | `fr:camera:["{device_id}", "{camera_name}"]` | string | 24 hours after the last frame (longer if a window or cooldown is) | JSON state of one camera |
+| `fr:things:["{device_id}", "{camera_name}"]` | string | twice `OBJECT_QUIET_SECONDS` (or `VOTE_WINDOW_SECONDS`, if longer) after the last photo with things | Things one camera without visits saw lately, and when each kind it reported was last seen |
 
 **State JSON shape** (embeddings shortened):
 

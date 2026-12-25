@@ -81,6 +81,10 @@ ORDER BY n.created_at DESC
 LIMIT 5;
 ```
 
+## Things and animals
+
+Whether an event is sent depends on its people and on its things: it is sent if any of them asks for it. Each category of thing, or one kind on its own, has its pop-up, sound and send rules (*Settings → Animals and things* on the dashboard). The payload then has `things` (the kinds not ignored) and `alerted_by_things` (those whose rules said send). An event with no people and no things is sent, as before. See [the rules](../how-to/things-and-animals.md#rules-watch-keep-or-ignore).
+
 ## Configuration
 
 | Variable | Default | Notes |

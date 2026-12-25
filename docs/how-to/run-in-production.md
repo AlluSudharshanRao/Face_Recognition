@@ -29,7 +29,7 @@ Start everything:
 docker compose up -d
 ```
 
-The first start downloads the face model (about 280 MB). To use one you have already, add `MODEL_DIR=/Users/you/.insightface` to `.env`. Check that everything works:
+The first start downloads the face model (about 280 MB) and the model for things and animals (34 MB). To use ones you have already, add `MODEL_DIR=/Users/you/.insightface` to `.env`. Check that everything works:
 
 ```bash
 curl --cacert tls/ca.crt https://localhost:8443/healthz

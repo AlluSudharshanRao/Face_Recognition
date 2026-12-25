@@ -105,6 +105,10 @@ Only **active** identities participate (`identity_status = active`).
 }
 ```
 
+## Things and animals
+
+The same photo also goes to the model for things and animals (YOLOX-s), unless `OBJECT_DETECTION=off`. What it finds is in `stage5.match` as `things` (each with `kind`, `category`, `confidence`, `bbox`), and in the frame's result. A person whose face was found is left to the face model; kinds set to **Ignore** on the dashboard are dropped here, as if they were not there. A photo with no face at all has the status `no_face`. See [Things and animals](../how-to/things-and-animals.md).
+
 ## Configuration
 
 | Variable | Default | Notes |

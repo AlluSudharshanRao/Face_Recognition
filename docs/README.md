@@ -42,6 +42,7 @@ Reference PDFs and Word sources live under [references/](references/README.md).
 | [Liveness detection (planned)](future/liveness-detection.md) | Plan | Telling a live face from a photo; why a match must not unlock anything yet |
 | [Multi-identity video](future/multi-identity-video.md) | Explanation | Design + status for multi-person visit / clip ingest |
 | [Multi-identity visit and video](how-to/multi-identity-video.md) | How-to | Visit bursts, `POST /ingest/video`, tunnel testing |
+| [Things and animals](how-to/things-and-animals.md) | How-to | What is found besides faces, what is kept, the dashboard, and the rules to watch or ignore each kind |
 | [references/README.md](references/README.md) | Reference | PDF/DOCX specifications |
 
 ## How-to guides
@@ -54,6 +55,7 @@ Reference PDFs and Word sources live under [references/](references/README.md).
 | [Run worker](how-to/run-worker.md) | 4–7 |
 | [Enroll and match](how-to/enroll-and-match.md) | 5 |
 | [Register identities (HTTP)](how-to/register-identities.md) | 5+ |
+| [Things and animals](how-to/things-and-animals.md) | 5–7 |
 | [**Use the dashboard**](how-to/use-the-dashboard.md) | — |
 | [**Run in production**](how-to/run-in-production.md) | — |
 | [Observability](how-to/observability.md) | — |

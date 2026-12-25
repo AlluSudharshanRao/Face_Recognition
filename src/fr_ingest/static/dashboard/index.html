@@ -155,7 +155,7 @@
           <video id="live-video" autoplay playsinline muted></video>
           <canvas id="live-boxes"></canvas>
         </div>
-        <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown <span class="key unclear"></span> face not clear enough</p>
+        <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown <span class="key unclear"></span> face not clear enough <span class="key thing"></span> animal or thing</p>
         <ul id="live-faces" class="faces"></ul>
       </div>
     </section>
@@ -190,7 +190,7 @@
         <p id="photo-status" role="status"></p>
         <div class="picture"><canvas id="photo-canvas"></canvas></div>
         <ul id="photo-faces" class="faces"></ul>
-        <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown <span class="key unclear"></span> face not clear enough</p>
+        <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown <span class="key unclear"></span> face not clear enough <span class="key thing"></span> animal or thing</p>
         <details><summary>Technical details</summary><pre id="photo-raw"></pre></details>
       </div>
     </section>
@@ -364,6 +364,9 @@
             <option value="video">Video checks</option>
             <option value="live">Live view</option>
           </select></label>
+          <label>Animals and things <select id="filter-thing">
+            <option value="">With or without</option>
+          </select></label>
           <div class="field wide-row dates">
             <span class="field-label" id="dates-label">When</span>
             <div class="quick-dates" role="group" aria-labelledby="dates-label">
@@ -425,6 +428,7 @@
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="Settings sections">
           <button type="button" data-section="settings-sec-alerts">Alerts</button>
+          <button type="button" data-section="settings-sec-things">Animals and things</button>
           <button type="button" data-section="settings-sec-match">Recognition</button>
           <button type="button" data-section="settings-sec-photos">Camera photos</button>
           <button type="button" data-section="settings-sec-unknown">Unknown visitors</button>
@@ -441,6 +445,18 @@
               </table>
             </div>
             <p class="hint">A visit with several people gets every alert that applies to one of them. Groups are set on the Groups page; a hidden group has no alerts.</p>
+          </section>
+
+          <section class="card" id="settings-sec-things">
+            <h3>Animals and things</h3>
+            <p class="hint">What happens when the cameras see each kind of animal or thing. <strong>Ignore</strong>: as if it were not there, not saved with the visit and no alert; for things that are always in view, such as a parked car or a plant.</p>
+            <div class="table-scroll">
+              <table class="rules things-rules">
+                <thead><tr><th>Animal or thing</th><th>Pop-up</th><th>Sound</th><th>Send alert</th><th>Ignore</th></tr></thead>
+                <tbody id="settings-things"></tbody>
+              </table>
+            </div>
+            <p class="hint">Each kind follows its category unless you change it: open a category with <strong>Kinds</strong>, for example to ignore your own cat but keep every other animal. A visit gets every alert that applies to one of its people or things. Already saved visits keep their tags.</p>
           </section>
 
           <section class="card" id="settings-sec-match">
@@ -568,9 +584,9 @@
     <div class="picture"><canvas id="event-canvas" width="0" height="0"></canvas></div>
     <p id="event-message" role="status"></p>
     <div id="event-others" class="others" hidden></div>
-    <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown: click to add <span class="key unclear"></span> face not clear enough</p>
+    <p class="legend"><span class="key known"></span> known <span class="key unknown"></span> unknown: click to add <span class="key unclear"></span> face not clear enough <span class="key thing"></span> animal or thing</p>
     <div id="event-seen" hidden>
-      <h3>When each person was seen</h3>
+      <h3>When each person and thing was seen</h3>
       <p class="legend" id="event-seen-hint"></p>
       <ul id="event-seen-people" class="faces"></ul>
       <figure class="picture moment" id="event-moment" hidden>

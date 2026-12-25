@@ -87,6 +87,10 @@ LIMIT 5;
 | `commit_unknown` | Event created for unknown face |
 | `cooldown` | Would have committed but suppressed |
 
+## Things and animals
+
+In a visit, every kind of thing seen is collected across its photos and saved with the visit's event (`things` and `thing_sightings`). From a camera without visits, a kind must be seen in `OBJECT_MIN_FRAMES` photos within `VOTE_WINDOW_SECONDS`; it is then reported once, as an `object_detection` event (audit stage `stage6.things`), and not again until it was gone for `OBJECT_QUIET_SECONDS`. See [Things and animals](../how-to/things-and-animals.md).
+
 ## Configuration
 
 | Variable | Default |

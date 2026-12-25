@@ -25,3 +25,8 @@ Domain and infrastructure terms used across this repository.
 | **`feedback`** | Human correction on an event (confirm/reject/label/ignore). Table exists; API and processing loops are [planned](future/feedback-and-retraining.md). |
 | **Re-embedding loop** | Updating `identity_embeddings` from confirmed crops or feedback (not implemented). |
 | **Retraining loop** | Offline train → deploy new model artifact (not implemented). |
+| **Thing** | Anything found besides faces: an animal, a vehicle, something people carry, an everyday thing, or a person whose face was not seen. See [Things and animals](how-to/things-and-animals.md). |
+| **Kind / category (of a thing)** | One of the 80 things the model knows (`dog`, `car`), and one of the 12 groups they are in (`animal`, `vehicle`). Alert rules are set for a category, or for one kind on its own. |
+| **Ignore (a kind)** | A rule under which a kind is treated as not there: not saved, no box on the dashboard, no alert. For things always in view, such as a parked car. |
+| **`no_face`** | Recognition status of a photo or visit with no face in it at all (only things, or nothing the models know). Such a visit is kept and sent, but it is not an unknown visitor. |
+| **YOLOX-s** | The model for things and animals (Megvii, Apache 2.0), run with ONNX Runtime; about 40 ms a photo. |

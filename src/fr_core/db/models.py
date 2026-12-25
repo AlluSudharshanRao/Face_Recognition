@@ -9,7 +9,9 @@ from decimal import Decimal
 from typing import Any
 
 from pgvector.sqlalchemy import BIT, Vector
-from sqlalchemy import BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Integer, Numeric, String, Text, func, text
+from sqlalchemy import (
+    BigInteger, Boolean, DateTime, Enum, ForeignKey, Index, Integer, Numeric, SmallInteger, String, Text, func, text,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -43,6 +45,7 @@ class EventType(str, enum.Enum):
     FACE_RECOGNITION = "face_recognition"
     MOTION = "motion"
     DOORBELL = "doorbell"
+    OBJECT_DETECTION = "object_detection"  # things or animals in photos without a visit (migration 0015)
 
 
 class RecognitionStatus(str, enum.Enum):
@@ -50,6 +53,7 @@ class RecognitionStatus(str, enum.Enum):
     MATCHED = "matched"
     UNKNOWN = "unknown"
     REJECTED = "rejected"
+    NO_FACE = "no_face"  # no face at all: things, animals or nothing known; nobody to recognise (migration 0015)
 
 
 class NotificationChannel(str, enum.Enum):
@@ -407,6 +411,20 @@ class EventPerson(Base):
 
     event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), primary_key=True)
     identity_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("identities.id", ondelete="CASCADE"), primary_key=True)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class EventThing(Base):
+    """A kind of thing or animal at an event: kept by the database itself from the event's ``things``
+    (migration 20261225_0015). Read only."""
+
+    __tablename__ = "event_things"
+    __table_args__ = (Index("ix_event_things_kind_observed_at", "kind", "observed_at"),)
+
+    event_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("events.id", ondelete="CASCADE"), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(32), primary_key=True)
+    category: Mapped[str] = mapped_column(String(16))
+    most_at_once: Mapped[int] = mapped_column(SmallInteger)
     observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

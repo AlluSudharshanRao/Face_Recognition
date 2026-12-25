@@ -31,7 +31,7 @@ def _parser() -> argparse.ArgumentParser:
     for command in (setup, certificate):
         command.add_argument("--example", type=Path, default=Path("infra/production/alertmanager.example.yml"))
 
-    commands.add_parser("model", help="download the face model if it is missing, and check it")
+    commands.add_parser("model", help="download the face model and the model for things if missing, and check them")
     backup = commands.add_parser("backup", help="make a backup now, or keep making them")
     backup.add_argument("--every-hours", type=float)
     restore = commands.add_parser("restore", help="replace the database by a backup")
@@ -97,9 +97,10 @@ def _new_camera_key(args: argparse.Namespace) -> None:
 
 
 def _model(_args: argparse.Namespace) -> None:
-    from fr_ops.model import ensure_model
+    from fr_ops.model import ensure_model, ensure_object_model
 
     ensure_model(Path.home() / ".insightface")
+    ensure_object_model(Path.home() / ".insightface")
 
 
 def _backup(args: argparse.Namespace) -> None:

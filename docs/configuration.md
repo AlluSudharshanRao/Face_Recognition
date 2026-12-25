@@ -57,6 +57,12 @@ Related: [Technical reference](reference/README.md) (HTTP API, Kafka, Redis keys
 | `VISIT_MAX_FRAMES` | No | `300` | Finalize a visit after this many frames; later frames continue in a new visit. Also caps the frames taken from one video. |
 | `VISIT_MIN_MATCHES` | No | `2` | Frames in which someone must be recognised before a visit is named after them (`1` if the visit has only one frame with faces). |
 | `VISIT_IDLE_TIMEOUT_SECONDS` | No | `60` | Finalize a visit when no frame has arrived for this long and `visit_end` was not sent. |
+| `OBJECT_DETECTION` | No | `auto` | Looking for animals, vehicles, things people carry and people whose face is not seen, beside the faces. `auto`: with the real face model, the YOLOX-s model when its file is there (otherwise a warning, and faces only); with the stand-in face model, the stand-in. `off`, `yolox` (refuses to start without the file) or `deterministic` (tests: finds what a photo says, as `FR-THINGS:dog,2*car;` in its bytes). See [Things and animals](how-to/things-and-animals.md). |
+| `OBJECT_MODEL_PATH` | No | (empty) | The YOLOX-s file; empty means `models/yolox_s/yolox_s.onnx` beside the face model, where `python -m fr_ops model` downloads it. |
+| `OBJECT_DETECTION_SIZE` | No | `640` | Side of the square a photo is scaled to for finding things (320–1280, a multiple of 32). |
+| `OBJECT_MIN_CONFIDENCE` | No | `0.5` | How sure the model must be (0–1) that something is there. |
+| `OBJECT_MIN_FRAMES` | No | `2` | Cameras that send photos without a visit: in how many photos within `VOTE_WINDOW_SECONDS` a kind must be seen before it is reported (at most `VOTE_WINDOW_SIZE`). |
+| `OBJECT_QUIET_SECONDS` | No | `300` | Cameras that send photos without a visit: a kind is reported again only after it was not seen for this long, so that a dog asleep at the door is one visit. |
 | `VISIT_REDIS_TTL_SECONDS` | No | `300` | How long a finalized visit is remembered so late frames are ignored. |
 | `VISIT_TRACK_IOU_THRESHOLD` | No | `0.25` | Min bbox IoU to link faces into one visit track. |
 | `VISIT_TRACK_EMB_THRESHOLD` | No | `0.40` | Min embedding cosine to link faces into one visit track. |
@@ -153,6 +159,7 @@ Each processed frame writes rows to `audit_log` with these `stage` values, about
 | `stage4.worker` | Object store fetch |
 | `stage5.match` | Embedding + pgvector search |
 | `stage6.voting` | Redis vote / event commit / cooldown |
+| `stage6.things` | Things reported from a photo without a visit (only when there were any) |
 | `stage7.notify` | Notification dispatch |
 
 See [Stage reference](stages/README.md) for behavior and idempotency rules.

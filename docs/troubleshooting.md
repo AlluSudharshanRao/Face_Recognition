@@ -56,6 +56,11 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | No `events` row | Not enough votes | Ingest `VOTE_MIN_MATCHES` frames; check `stage6.voting` audit |
 | No visit `events` with `visit_id` | Looking at wrong API | Poll `GET /ingest/visit/{visit_id}` (not only per-frame result) |
 | `vote_result: cooldown` | Expected after first event | Wait `EVENT_COOLDOWN_SECONDS` or use new device id in tests |
+| Log: `things and animals are not looked for: … is missing` | Is the model file there? | `python -m fr_ops model` downloads it (34 MB); or set `OBJECT_DETECTION=off` to look for faces only |
+| No animals or things in results, and no such warning | `OBJECT_DETECTION`; is the kind set to **Ignore**? | `auto` uses YOLOX-s only with the real face model. Check *Settings → Animals and things* on the dashboard |
+| A parked car, a bench or a plant is named in every visit | Always in view of that camera | *Settings → Animals and things*: open its category's *Kinds* and tick **Ignore** for it |
+| A camera without visits does not report a dog it sees | Seen in `OBJECT_MIN_FRAMES` photos within `VOTE_WINDOW_SECONDS`? Already reported in the last `OBJECT_QUIET_SECONDS`? | Expected: a kind is reported once while it stays. See [Things and animals](how-to/things-and-animals.md#what-is-kept) |
+| A visit with only an animal is not on *Unknown visitors* | Its status is `no_face` | Expected: it is in Activity. Filter by *Animals and things* to find it |
 
 ## Tests
 
@@ -65,6 +70,7 @@ For **why** these issues appeared during implementation and permanent fixes in c
 | `(FAIL_ON_SKIP=1)` in CI | A test was skipped, for example because a package is missing. Install what it needs |
 | Many `no_face` failures locally | `.env` uses the real face model. Set `EMBEDDING_BACKEND=deterministic EMBEDDING_MODEL_NAME=deterministic-v1 MATCH_MIN_SIMILARITY=0.92` for the test run, and stop the worker |
 | Kafka consumer hang (old) | Use `WORKER_MAX_MESSAGES` + `request_id_filter` in tests |
+| Test visits or people appear on your own dashboard after an integration test run | The tests and your running worker used the same topic and database. Stop the worker first, or give the tests their own: `DATABASE_URL=…/fr_scratch_tests` (an empty database, migrated), `KAFKA_TOPIC_FRAMES_INCOMING=scratch.in`, `KAFKA_TOPIC_FRAMES_FAILED=scratch.failed`. Then delete the test data from your database |
 
 ## E2E (Stage 8)
 

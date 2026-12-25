@@ -33,6 +33,8 @@
   --box-known: #5fd3a0;
   --box-unknown: #f27c7f;
   --box-unclear: #a8a49a;
+  --box-thing: #8fd3f4;
+  --thing: #8fcbe4;
   /* The chart: told apart by colour-blind readers too, as strangers are also striped. */
   --chart-known: #3fa77e;
   --chart-stranger: #e5696b;
@@ -64,6 +66,7 @@
   --shadow: 0 1px 2px rgb(60 48 24 / 0.05), 0 8px 24px rgb(60 48 24 / 0.05);
   --known: #1b6e4d;
   --unknown: #a9373a;
+  --thing: #1e6680;
   --blocked: #8e1f2a;
   --blocked-solid: #8e1f2a;
   --vip: #9c5410;
@@ -410,6 +413,8 @@ details.help p { font-size: 0.86rem; color: var(--muted); max-width: 75ch; }
 }
 .faces li.known { border-left-color: var(--known); }
 .faces li.unknown { border-left-color: var(--unknown); }
+.faces li.thing { border-left-color: var(--thing); border-left-style: dashed; }
+.faces li.thing .timeline button { background: var(--thing); }
 .faces .detail { color: var(--muted); font-size: 0.85rem; }
 .faces li button { margin-left: auto; }
 
@@ -473,6 +478,7 @@ details.help p { font-size: 0.86rem; color: var(--muted); max-width: 75ch; }
 .key.known { border-color: var(--box-known); }
 .key.unknown { border-color: var(--box-unknown); }
 .key.unclear { border-color: var(--box-unclear); border-style: dashed; }
+.key.thing { border-color: var(--box-thing); border-style: dashed; }
 .swatch { display: inline-block; width: 0.8rem; height: 0.8rem; border-radius: 3px; margin-left: 0.4rem; }
 .swatch.known { background: var(--chart-known); }
 .swatch.stranger { background: repeating-linear-gradient(45deg, var(--chart-stranger) 0 3px, color-mix(in srgb, var(--chart-stranger) 62%, #000) 3px 5px); }
@@ -605,6 +611,7 @@ dialog::backdrop { background: var(--scrim); backdrop-filter: blur(2px); }
 }
 .chip.known, .chip.category.known, .chip.ref { --tone: var(--known); }
 .chip.stranger, .chip.category.unknown { --tone: var(--unknown); }
+.chip.thing { --tone: var(--thing); border-style: dashed; }
 .chip.ref.possible { --tone: var(--muted); background: transparent; }
 .chip.wrong { text-decoration: line-through; }
 .chip.done { --tone: var(--muted); background: transparent; }
@@ -637,7 +644,7 @@ details.group-picker .choices {
   box-shadow: 0 14px 40px rgb(0 0 0 / 0.3);
 }
 /* A wide table scrolls inside its card on a narrow screen, instead of widening the page. */
-.table-scroll { overflow-x: auto; min-width: 0; }
+.table-scroll { overflow-x: auto; min-width: 0; position: relative; }  /* hidden labels in it stay inside, not widening the page */
 table.groups-table { max-width: 720px; }
 .groups-table input[type="text"] { width: 100%; min-width: 7rem; }
 .groups-table .order { display: flex; gap: 0.3rem; }
@@ -696,7 +703,7 @@ table.groups-table { max-width: 720px; }
 }
 .settings-nav button:hover, .settings-nav button.here { background: var(--raised); color: var(--text); }
 .settings-nav button.here { color: var(--accent); font-weight: 600; }
-#settings-form { gap: 1rem; }
+#settings-form { gap: 1rem; grid-template-columns: minmax(0, 1fr); }  /* a wide table scrolls in its card */
 #settings-form > .card { margin: 0; scroll-margin-top: 80px; }
 .save-bar {
   position: sticky; bottom: 0.8rem; z-index: 4;
@@ -710,6 +717,15 @@ table.rules { max-width: 620px; }
 table.rules td { width: 6.5rem; }
 table.rules tbody th { text-transform: none; letter-spacing: 0; font-size: 0.92rem; color: var(--text); font-weight: 500; white-space: normal; }
 table.rules input { width: 1.05rem; height: 1.05rem; }
+table.things-rules { max-width: 760px; }
+table.things-rules tr.kind-row th { padding-left: 1.6rem; font-weight: 400; color: var(--muted); }
+table.things-rules tr.kind-row.own th { color: var(--text); }
+table.things-rules tr.category-row th .row { gap: 0.5rem; align-items: center; flex-wrap: wrap; }
+table.things-rules tr.ignored th { color: var(--muted); }
+table.things-rules .kinds-toggle, table.things-rules .follow { padding: 0.15rem 0.55rem; font-size: 0.8rem; min-height: 0; }
+table.things-rules .note { font-size: 0.78rem; color: var(--muted); font-weight: 400; }
+.toast.thing { --tone: var(--thing); }
+.chip.category.thing { --tone: var(--thing); border-style: dashed; }
 .unit { display: inline-flex; align-items: center; gap: 0.5rem; color: var(--text); }
 .unit input { width: 6.5rem !important; }
 .facts { display: grid; grid-template-columns: max-content 1fr; gap: 0.45rem 1.5rem; margin: 0.3rem 0 0; }
@@ -754,8 +770,14 @@ table.access tr.refused td:nth-child(4) { color: var(--blocked); }
 @media (min-width: 901px) { #menu-toggle { display: none !important; } }
 @media (max-width: 1280px) { .people-table .added { display: none; } }
 @media (max-width: 640px) {
-  .quick-dates { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; }
-  .quick-dates button { white-space: nowrap; flex: none; }
+  /* Every choice in view on a phone: two rows of three, not a row scrolled sideways. */
+  .quick-dates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--line); width: 100%; }
+  .quick-dates button { white-space: nowrap; border-right: 0; background: var(--panel); padding: 0.45rem 0.3rem; }
+  /* The ticks of a rule fit beside its name on a phone, without scrolling the table. */
+  table.rules td { width: 2.9rem; padding-left: 4px; padding-right: 4px; }
+  table.rules thead th { white-space: normal; padding-left: 4px; padding-right: 4px; letter-spacing: 0; }
+  table.rules tbody th { padding-left: 6px; padding-right: 6px; }
+  table.things-rules tr.kind-row th { padding-left: 1rem; }
   .person-card { grid-template-columns: auto minmax(0, 1fr); }
   .person-actions { grid-column: 1 / -1; flex-direction: row; justify-content: flex-start; }
   .photo-search-head { grid-template-columns: auto minmax(0, 1fr); }

@@ -95,6 +95,7 @@ Narrow the list down with:
 - **Group:** the visits of somebody now in that group, hidden groups included;
 - **Camera:** one camera;
 - **Source:** everything, cameras only, photo checks, video checks or the live view;
+- **Animals and things:** visits with any animal or thing, a whole category such as *All animals*, or one kind, such as *Dog*: only kinds seen so far are listed, with how many visits each (see [Things and animals](things-and-animals.md));
 - **When:** *Any time*, *Today*, *Yesterday*, *Last 7 days* or *Last 30 days*, or a range of days in **From** and **Until**;
 - **Show hidden groups:** shown when a group is hidden. Visits of nobody but people in hidden groups are left out unless this is ticked. Visits with somebody else, or with an unknown person, are always shown.
 
@@ -114,7 +115,8 @@ The boxes on the photo are worked out again when you open it, against the people
 
 - **green** with the name and the match: a known person;
 - **red**: somebody unknown. Click the box to add them (see below);
-- **grey and dashed**: a face too small, blurred or turned away.
+- **grey and dashed**: a face too small, blurred or turned away;
+- **light blue and dashed**, with the name and how sure the model is (*dog 87%*): an animal or a thing.
 
 So a person added after the visit already gets a green box, although the visit itself still says unknown.
 
@@ -128,7 +130,7 @@ Photos are deleted after `FRAME_RETENTION_DAYS` (30 by default), and when a pers
 
 A visit with several photos, such as a video or somebody standing at the door for a while, also shows **when each person was seen** in it, the first seen first:
 
-- a bar from the first photo of the visit to the last, coloured where they are in it: green for a known person, red for somebody unknown;
+- a bar from the first photo of the visit to the last, coloured where they are in it: green for a known person, red for somebody unknown, light blue for an animal or a thing (each kind has its own line);
 - the times, such as `0:03.5–0:09.0`, counted from the visit's first photo, and in how many of its photos they were;
 - their face at each time (the first eight).
 
@@ -138,7 +140,7 @@ Click a bar, a time or a face to see that photo, with a box on them, its number 
 
 When somebody arrives that the alert rules ask for, a **pop-up** appears in the corner of every open dashboard page, whatever page you are on:
 
-- what kind of visitor it is (*Blocked person*, *VIP*, …), the camera and the time;
+- what kind of visitor it is (*Blocked person*, *VIP*, …), or for an animal or a thing its category (*Animals*), the camera and the time;
 - the camera photo next to the registered photo;
 - *Open* shows the visit; *Dismiss* closes it.
 
@@ -201,7 +203,7 @@ Good to know:
 
 Tick **Record to Activity** to use this computer's camera like a real one. While the camera runs, *Recording* shows how many pictures were sent, and:
 
-- one picture a second is sent the way a camera sends its photos, as camera **Live view**. Pictures without a face are not sent;
+- one picture a second is sent the way a camera sends its photos, as camera **Live view**. Pictures with no face, animal or thing in them are not sent;
 - the worker recognises them, so visits appear in Activity, in *Unknown visitors* and on the Overview, and alerts are sent;
 - a person is reported once several pictures agree, and not again for a few minutes, as with any camera. Sitting in front of the camera for an hour therefore gives a few visits, not thousands;
 - the pictures are stored and deleted after `FRAME_RETENTION_DAYS`, like every camera photo.
@@ -245,7 +247,7 @@ To find out whether, and when, particular people are in a video, add photos of t
 - a name for each person (or leave it empty: *Person 1*, *Person 2*, …) and one or more photos of them, with *Add photos*. *Add another person* adds the next one; at most 20 photos in all;
 - once the video is checked, everybody seen in it is compared with the photos. With several photos of one person, the one most alike counts.
 
-**Your photos**, above the people of the video, then says for each person whether they were found, as whom (*Unknown person 2*, or the name of a known person), how alike, and when they are on screen: click a time to see that frame. Their row below is marked *Matches your photos of …*. *Possibly …* means a little less alike than the [match needed to name somebody](#settings). A photo without a face is named, and left out.
+**Your photos**, above the people of the video, then says for each person whether they were found, as whom (*Unknown person 2*, or the name of a known person), how alike, and when they are on screen: click a time to see that frame. Their row below is marked *Matches your photos of …*. *Possibly …* means a little less alike than the [match needed to name somebody](#settings). A photo without a face is named, and left out. A photo that looks like none of the other photos given for the same person is still used, but named with *check it is the same person*: a photo of somebody else among them would find that person too.
 
 Changed the photos? *Look for them in this video* compares again, without sending the video again.
 
@@ -343,6 +345,7 @@ The **Groups** page lists:
 Settings has:
 
 - **Alerts:** for each group and for people in no group or unknown, whether there is a pop-up, a sound, and whether the alert is sent. Ticking *Sound* ticks *Pop-up* too. A hidden group's rules are kept but greyed out until it is shown again. *Use the server's values* resets the rules of Blocked, VIP, Staff, people in no group and unknown people; the groups you added keep theirs.
+- **Animals and things:** the same pop-up, sound and send for each category of things, and **Ignore**, for things always in view such as a parked car or a plant: an ignored kind is not saved with visits and draws no box. *Kinds* opens a category to give one kind rules of its own, such as ignoring your own cat; *Like animals* puts it back. See [Things and animals](things-and-animals.md#rules-watch-keep-or-ignore).
 - **Match needed to name somebody:** `MATCH_MIN_SIMILARITY`, as a percentage. Higher gives fewer wrong names but more people shown as unknown. It applies to new photos; visits already recorded keep their names.
 - **Keep camera photos for:** `FRAME_RETENTION_DAYS`. The photo storage deletes older photos itself, once a day. 0 keeps them forever.
 - **Delete visits of unknown people after:** `UNKNOWN_RETENTION_DAYS`. Visits where nobody was recognised are deleted with their photos and face data, once an hour; in visits with a known person too, only the unknown people's face data goes. 0, the default, keeps them forever. Somebody never named gave no consent, so a short time, such as 30 days, is safer.

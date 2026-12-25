@@ -76,7 +76,15 @@ def persist_and_dispatch_notification(
         people, live_settings.groups_of(session, people), live_settings.has_strangers(event), urgency,
     )
     payload["categories"] = found
-    send = live_settings.decide(found, rules)["send"]
+    meta = event.metadata_json if isinstance(event.metadata_json, dict) else {}
+    things = [t for t in meta.get("things") or [] if isinstance(t, dict)]
+    if things:
+        thing_rules = live_settings.thing_rules(live_settings.stored(session))
+        payload["things"] = [t for t in things if not live_settings.ignored(t, thing_rules)]
+        payload["alerted_by_things"] = [t.get("kind") for t in live_settings.alerting_things(things, thing_rules, "send")]
+        send = live_settings.decide(found, rules, things, thing_rules)["send"]
+    else:
+        send = live_settings.decide(found, rules)["send"]
     if not send:
         row = Notification(
             event_id=event_id,

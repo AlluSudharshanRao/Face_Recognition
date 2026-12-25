@@ -28,19 +28,24 @@ def without_person(state: dict[str, Any], identity_id: str) -> dict[str, Any]:
     return cleaned
 
 
-def _camera_key(device_id: str, camera_name: str) -> str:
+FACES = "fr:camera"  # the people seen by each camera
+THINGS = "fr:things"  # the things and animals seen by each camera
+
+
+def _camera_key(device_id: str, camera_name: str, prefix: str = FACES) -> str:
     # JSON keeps ("a:b", "c") and ("a", "b:c") apart.
-    return f"fr:camera:{json.dumps([device_id, camera_name])}"
+    return f"{prefix}:{json.dumps([device_id, camera_name])}"
 
 
 class RedisVotingStore:
-    def __init__(self, client) -> None:
+    def __init__(self, client, prefix: str = FACES) -> None:
         self._client = client
+        self._prefix = prefix
 
     def update(
         self, device_id: str, camera_name: str, change: Callable[[dict[str, Any]], T], *, ttl_seconds: int,
     ) -> T:
-        key = _camera_key(device_id, camera_name)
+        key = _camera_key(device_id, camera_name, self._prefix)
 
         def apply(pipe) -> T:
             raw = pipe.get(key)
@@ -61,7 +66,7 @@ class RedisVotingStore:
             if raw:
                 pipe.set(key, json.dumps(without_person(json.loads(raw), identity_id)), keepttl=True)
 
-        for key in self._client.scan_iter("fr:camera:*", count=500):
+        for key in self._client.scan_iter(f"{self._prefix}:*", count=500):
             if identity_id in (self._client.get(key) or ""):
                 self._client.transaction(apply, key)
 
@@ -69,14 +74,15 @@ class RedisVotingStore:
 class InMemoryVotingStore:
     """Test double for voting without Redis."""
 
-    def __init__(self) -> None:
+    def __init__(self, prefix: str = FACES) -> None:
         self._states: dict[str, str] = {}
+        self._prefix = prefix
 
     def update(
         self, device_id: str, camera_name: str, change: Callable[[dict[str, Any]], T], *, ttl_seconds: int,
     ) -> T:
         _ = ttl_seconds
-        key = _camera_key(device_id, camera_name)
+        key = _camera_key(device_id, camera_name, self._prefix)
         state = json.loads(self._states.get(key, "{}"))
         result = change(state)
         self._states[key] = json.dumps(state)

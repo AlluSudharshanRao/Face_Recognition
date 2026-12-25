@@ -14,6 +14,7 @@ Canonical docs: [`docs/README.md`](docs/README.md).
 | End-to-end sequence | [Full pipeline](docs/reference/full-pipeline-sequence.md) |
 | Hands-on tutorial | [Getting started](docs/getting-started.md) |
 | Multi-person visit / video | [Multi-identity visit and video](docs/how-to/multi-identity-video.md) |
+| Animals, vehicles and things besides faces | [Things and animals](docs/how-to/things-and-animals.md) |
 | Env vars and wire formats | [Configuration](docs/configuration.md) |
 | Trying it out in a browser | [Use the dashboard](docs/how-to/use-the-dashboard.md) at `/dashboard` |
 | Running it for real | [Run in production](docs/how-to/run-in-production.md) |
@@ -61,6 +62,7 @@ See [Getting started](docs/getting-started.md) for curl examples and verificatio
 | `src/fr_ingest/` | FastAPI — frame/video ingest, visit poll, `/identities*` registration |
 | `src/fr_worker/` | Kafka worker — fetch, multi-face match, vote or visit aggregate, notify |
 | `src/fr_core/visit/` | Visit Redis aggregate + within-visit tracks |
+| `src/fr_core/detection/` | Animals, vehicles and other things (YOLOX-s): the 80 kinds, their 12 categories and names |
 | `src/fr_ops/` | Setup, camera tokens, backups and restoring (`python -m fr_ops`) |
 | `alembic/` | Database migrations |
 | `constraints.txt` | The exact package versions the project is tested with |
@@ -83,6 +85,7 @@ See [Getting started](docs/getting-started.md) for curl examples and verificatio
 | 7 – Notifications (log stub) | Done |
 | 8 – E2E & failure drills | Done |
 | Multi-identity visit / video (Phases 1–4 start) | Done — see [how-to](docs/how-to/multi-identity-video.md) |
+| Things and animals (80 kinds), with alert rules per kind | Done — see [how-to](docs/how-to/things-and-animals.md) |
 
 ## License
 
