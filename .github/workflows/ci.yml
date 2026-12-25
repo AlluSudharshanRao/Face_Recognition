@@ -25,6 +25,14 @@ jobs:
           cache-dependency-path: constraints.txt
       - name: Install
         run: python -m pip install -c constraints.txt -e ".[test,ml]"
+      # YOLOX-s, for animals and things (Megvii, Apache 2.0); fr_ops checks it is the one tested with.
+      - name: Keep the model for things between runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.insightface/models/yolox_s
+          key: things-model-${{ hashFiles('src/fr_ops/model.py') }}
+      - name: Download the model for things
+        run: python -c "from pathlib import Path; from fr_ops.model import ensure_object_model; ensure_object_model(Path.home() / '.insightface')"
       - name: Unit tests
         run: python -m pytest -m unit
 
@@ -55,6 +63,14 @@ jobs:
           python -c "from insightface.utils.storage import ensure_available; ensure_available('models', 'buffalo_l')"
           checksums="$PWD/src/fr_ops/buffalo_l.sha256"
           cd ~/.insightface/models/buffalo_l && sha256sum --check --strict "$checksums"
+      # YOLOX-s, for animals and things (Megvii, Apache 2.0); fr_ops checks it is the one tested with.
+      - name: Keep the model for things between runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.insightface/models/yolox_s
+          key: things-model-${{ hashFiles('src/fr_ops/model.py') }}
+      - name: Download the model for things
+        run: python -c "from pathlib import Path; from fr_ops.model import ensure_object_model; ensure_object_model(Path.home() / '.insightface')"
       - name: Start local stack
         run: docker compose -f infra/docker-compose.yml up -d
       - name: Verify Stage 1 gate
@@ -94,5 +110,13 @@ jobs:
           python -c "from insightface.utils.storage import ensure_available; ensure_available('models', 'buffalo_l')"
           checksums="$PWD/src/fr_ops/buffalo_l.sha256"
           cd ~/.insightface/models/buffalo_l && sha256sum --check --strict "$checksums"
+      # YOLOX-s, for animals and things (Megvii, Apache 2.0); fr_ops checks it is the one tested with.
+      - name: Keep the model for things between runs
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.insightface/models/yolox_s
+          key: things-model-${{ hashFiles('src/fr_ops/model.py') }}
+      - name: Download the model for things
+        run: python -c "from pathlib import Path; from fr_ops.model import ensure_object_model; ensure_object_model(Path.home() / '.insightface')"
       - name: Crashes, restoring a backup, alerts
         run: python -m pytest -m production
